@@ -1343,14 +1343,16 @@ def _capture(fn, *args, **kwargs):
 def h_spec_row_save(qs, body):
     """Writes this row's spec -- non-blank fields save verbatim, any
     blank required field is composed by AI automatically (see
-    write_row_spec). No separate 'enable AI' flag."""
+    write_row_spec). text_only is the Manage table's "Save text": the AI
+    is never called, and a blank field is refused instead."""
     _project_from_body(body)
     number = int(body["number"])
     workflow = ds.TYPE_TO_WORKFLOW.get((body.get("type") or "t2v").strip().lower(), "fp8_t2v")
     fields = body.get("fields") or {}
     note = (body.get("note") or "").strip() or None
     verbose = bool(body.get("verbose"))
-    ok, log = _capture(ds.write_row_spec, number, workflow, fields, note, verbose=verbose)
+    ok, log = _capture(ds.write_row_spec, number, workflow, fields, note, verbose=verbose,
+                       text_only=bool(body.get("text_only")))
     return {"ok": ok, "log": log}
 
 
@@ -1369,14 +1371,15 @@ def h_manage_clear_content(qs, body):
 def h_keyframes_row_save(qs, body):
     """Writes this row's keyframe prompt(s) -- non-blank fields save
     verbatim, any still-needed blank prompt is composed by AI
-    automatically (see write_row_keyframes). No separate 'enable AI'
-    flag."""
+    automatically (see write_row_keyframes), unless text_only is set --
+    same meaning as in h_spec_row_save."""
     _project_from_body(body)
     number = int(body["number"])
     workflow = ds.TYPE_TO_WORKFLOW.get((body.get("type") or "t2v").strip().lower(), "fp8_t2v")
     fields = body.get("fields") or {}
     verbose = bool(body.get("verbose"))
-    ok, log = _capture(ds.write_row_keyframes, number, workflow, fields, verbose=verbose)
+    ok, log = _capture(ds.write_row_keyframes, number, workflow, fields, verbose=verbose,
+                       text_only=bool(body.get("text_only")))
     return {"ok": ok, "log": log}
 
 
@@ -1389,7 +1392,7 @@ def h_image_upload(qs, body):
     if ext not in ds.IMAGE_EXTENSIONS:
         raise ValueError(f"unsupported image extension: {ext!r}")
     data = base64.b64decode(body["data_base64"])
-    path = ds.save_uploaded_image(number, slot, data, ext)
+    path = ds.replace_slot_image(number, slot, data, ext)
     return {"ok": True, "path": str(path)}
 
 
@@ -1405,9 +1408,9 @@ def h_manage_reference_photo(qs, body):
 
 
 def h_manage_generate_keyframe_image(qs, body):
-    """The manage table's "Generate new" button for a keyframe slot --
-    stages one on-demand candidate image (never touches the current
-    image, see ds.generate_keyframe_image_to_slot). prompt_text is
+    """Manage's "Generate now" for one keyframe slot -- one new picture
+    that replaces the slot's picture (see ds.generate_keyframe_image_to_slot
+    for which picture it is drawn from). prompt_text is
     whatever's LIVE in that slot's textarea right now, even if unsaved
     -- same as h_manage_reference_photo's scene_prompt, so a human can
     tweak the prompt and try it immediately without a separate Save
@@ -2617,11 +2620,11 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def _serve_staged_slot_image(self, project, number, slot):
-        """The manage table's "New (staged)" thumbnail -- the file
-        currently sitting in uploads staging for this slot, shown
-        alongside _serve_slot_image's "current" thumbnail so a human can
-        compare before rendering, instead of the staged file silently
-        replacing what's displayed only once nothing else resolves."""
+        """The file currently sitting in uploads staging for this slot.
+        Manage no longer shows it as a separate "New" thumbnail
+        (2026-12-18: one picture per slot, the one the next render uses,
+        served by _serve_slot_image); kept for anything else that reads
+        staging directly."""
         try:
             ds.resolve_project_globals(urllib.parse.unquote(project))
             path = ds.staged_upload_path(int(number), urllib.parse.unquote(slot))
@@ -2822,7 +2825,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.0.5</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.1.0</span></h1>
   <div class="w-auto row">
     <button onclick="openHelp()">&#128214; Help</button>
     <button onclick="openSettings()">&#9881; Settings</button>
@@ -4540,7 +4543,7 @@ function esc(s) {
 // real action ever ran. A custom in-page modal isn't a native dialog, so
 // it isn't affected by that at all, and reads better in a normal browser
 // too. Returns a Promise<boolean> -- callers do `if (!await confirmModal(...)) return;`.
-function confirmModal(message) {
+function confirmModal(message, okLabel = 'Continue') {
   return new Promise((resolve) => {
     const overlay = document.createElement('div');
     overlay.className = 'mf-confirm-overlay';
@@ -4549,7 +4552,7 @@ function confirmModal(message) {
         <p class="mf-confirm-message">${esc(message)}</p>
         <div class="row row-end">
           <button type="button" id="confirm-modal-cancel">Cancel</button>
-          <button type="button" id="confirm-modal-ok" class="btn-primary">Continue</button>
+          <button type="button" id="confirm-modal-ok" class="btn-primary">${esc(okLabel)}</button>
         </div>
       </div>`;
     document.body.appendChild(overlay);
@@ -4557,6 +4560,26 @@ function confirmModal(message) {
     overlay.querySelector('#confirm-modal-ok').onclick = () => finish(true);
     overlay.querySelector('#confirm-modal-cancel').onclick = () => finish(false);
     overlay.onclick = (ev) => { if (ev.target === overlay) finish(false); };
+  });
+}
+
+// Same overlay/card structure as confirmModal, with one button: for a
+// message that stops an action rather than asking to go ahead.
+function noticeModal(message, closeLabel = 'Close') {
+  return new Promise((resolve) => {
+    const overlay = document.createElement('div');
+    overlay.className = 'mf-confirm-overlay';
+    overlay.innerHTML = `
+      <div class="card mf-confirm-card">
+        <p class="mf-confirm-message">${esc(message)}</p>
+        <div class="row row-end">
+          <button type="button" id="notice-modal-close" class="btn-primary">${esc(closeLabel)}</button>
+        </div>
+      </div>`;
+    document.body.appendChild(overlay);
+    const finish = () => { overlay.remove(); resolve(); };
+    overlay.querySelector('#notice-modal-close').onclick = finish;
+    overlay.onclick = (ev) => { if (ev.target === overlay) finish(); };
   });
 }
 
@@ -6273,8 +6296,8 @@ async function loadManageTable() {
     // changed at any time and there's no cheap invalidation hook for it
     // here, so just re-fetch fresh on every table load (cheap, and this
     // isn't a hot path). Used by manageSlotHtml to decide whether
-    // "Online photo" still adds anything beyond what "Generate new"
-    // already does for the first frame -- see its own comment.
+    // "Online photo" still adds anything beyond what Generate already
+    // does for the first frame -- see its own comment.
     try {
       const cfg = await api('GET', '/api/config');
       state.kfBackend = cfg.kf_backend || 'all_local';
@@ -6542,7 +6565,7 @@ function renderManageTable() {
                 <option value="i2v">i2v</option>
                 <option value="fml">fml</option>
               </select>
-              <button type="button" style="font-size:0.75em;padding:0 0.4em" title="Set the Graph type column for every SELECTED row (checkbox column) to the value above. Doesn't save on its own -- click the button below (Auto-generate missing content / Render video) after."
+              <button type="button" style="font-size:0.75em;padding:0 0.4em" title="Set the Graph type column for every SELECTED row (checkbox column) to the value above. Doesn't save on its own -- click a button below (Save text / Auto-generate missing content / Render video) after."
                       onclick="applyBulkGraphType()">Set</button>
             </div>
           </th>
@@ -6555,6 +6578,8 @@ function renderManageTable() {
     <div class="my-5 row">
       <button id="manage-run-video-btn" class="btn-primary" onclick="handleManagePrimaryClick()">Render video</button>
       <span class="mf-help" title="One button, two modes depending on the SELECTED+visible rows: if any of them still has a blank field, this reads 'Auto-generate missing content' -- fields you've already filled in are used exactly as-is, only blanks get AI-composed, then the table refreshes so you can review before rendering. Once every selected row is fully filled in, it reads 'Render video' -- renders for the first time if a row has no video yet, or RE-RENDERS and overwrites the existing one if it does. Always confirms what it's about to do first.">?</span>
+      <button id="manage-save-text-btn" style="display:none" onclick="saveManageText(manageEditedNumbers())"
+              title="Saves every row with unsaved edits, ticked or not, exactly as typed. Never calls the AI and never renders. If a video is already on YouTube, use Update metadata in the Upload tab afterwards to change it there.">Save text</button>
       <button id="manage-clear-btn" class="btn-danger" onclick="runManageClearContent()">Clear content</button>
       <span class="mf-help" title="Wipes spec content (and any staged reference images) for every selected+visible row back to a blank 'new' state, ready for a completely fresh generation. Never touches an already-rendered video -- use Delete video for that.">?</span>
       <label class="w-auto gap-3 ml-auto row" title="Also show the exact prompt sent to the AI and its raw response, for every attempt.">
@@ -6667,6 +6692,8 @@ function manageRowHtml(row) {
       <td><input type="checkbox" class="mf-select" ${manageIsDeselected(n) ? '' : 'checked'}
                   onchange="setManageRowSelected(${n}, this.checked)"></td>
       <td>#${n}<br>${badges}<br>
+        <button type="button" class="mf-save-text-btn" data-number="${n}" style="font-size:0.7em;padding:0 0.35em;margin-top:0.2rem;display:none" onclick="saveManageText([${n}])"
+                title="Save what you typed in THIS row, exactly as it is. Never calls the AI and never renders.">Save text</button>
         <button type="button" class="mf-revert-btn" data-number="${n}" style="font-size:0.7em;padding:0 0.35em;margin-top:0.2rem;display:${state.manageRowSnapshots && state.manageRowSnapshots[n] ? '' : 'none'}" onclick="reloadManageRow(${n})"
                 title="Reload just THIS row from what's actually saved on disk, discarding any unsaved edits to it -- other rows are untouched. Use this to back out of a generate/edit you didn't want, without losing work on other rows.">Revert row</button>
       </td>
@@ -6710,11 +6737,10 @@ function getRowImageItems(row, type) {
 
 function manageSlotsHtml(row, type) {
   if (type === 't2v') return '<span class="muted">n/a</span>';
-  // real_images_present distinguishes "the resolved image below came
-  // from an actual render" from "nothing's rendered yet and it's just
-  // the staged file" -- only the former makes a separate "New (staged)"
-  // comparison thumbnail meaningful (see get_manage_row's own comment).
-  const showStaged = slot => row.real_images_present && !!(row.staged_slots || {})[slot];
+  // One picture per slot, and it is the one the next render uses
+  // (2026-12-18, the human's rule): choosing or generating a picture
+  // replaces it, so there is no separate "Current"/"New" pair to show --
+  // see ds.replace_slot_image / resolve_slot_image_lenient.
   const rowItems = getRowImageItems(row, type);
   // Only shown once there's more than one populated slot -- for a
   // single-slot row (i2v, or fml2v with just one image so far) this
@@ -6728,7 +6754,7 @@ function manageSlotsHtml(row, type) {
     : '';
   if (type === 'i2v') {
     return deleteAllBtn + manageSlotHtml(row.number, 'i2v', 'image', row.image_status.single, row.i2v_prompt,
-      'i2v_generate_image_prompt', showStaged('image'), undefined, true);
+      'i2v_generate_image_prompt', undefined);
   }
   // 2026-08-12: per-slot now, not row.image_status.triple -- that flag
   // is deliberately all-or-nothing (render-readiness), which used to
@@ -6737,9 +6763,16 @@ function manageSlotsHtml(row, type) {
   // shows whatever's actually in each slot independently.
   const slotHas = row.slot_has_image || {};
   const guideStrengths = row.guide_strengths || {};
+  // One "Generate now" below all three pictures, for whichever of F/M/L
+  // are ticked under their pictures -- see generateTickedKeyframes.
+  const generateBtn = `<button type="button" class="text-xs w-full mt-3 mf-generate-ticked-btn"
+       onclick="generateTickedKeyframes(${row.number})"
+       title="Generates every frame ticked above from its prompt, F first, with the service Settings' kf_backend selects. Each new picture replaces that frame's picture. Asks before it starts.">
+       Generate now
+     </button>`;
   return deleteAllBtn + ['first', 'middle', 'last'].map(slot =>
-    manageSlotHtml(row.number, 'fml2v', slot, !!slotHas[slot], row.fml_prompts[slot], slot, showStaged(slot),
-      guideStrengths[slot], !!slotHas.first)).join('');
+    manageSlotHtml(row.number, 'fml2v', slot, !!slotHas[slot], row.fml_prompts[slot], slot,
+      guideStrengths[slot])).join('') + generateBtn;
 }
 
 // "Online photo" only applies to the FIRST frame of a workflow ('image'
@@ -6750,8 +6783,9 @@ function manageSlotsHtml(row, type) {
 const ONLINE_PHOTO_ELIGIBLE_SLOTS = new Set(['image', 'first']);
 
 const FML2V_SLOTS = ['first', 'middle', 'last'];
+const SLOT_LETTER = { first: 'F', middle: 'M', last: 'L' };
 
-function manageSlotHtml(number, workflow, slot, hasImage, promptValue, promptField, showStaged, guideStrength, firstFrameExists) {
+function manageSlotHtml(number, workflow, slot, hasImage, promptValue, promptField, guideStrength) {
   // Weight (2026-08-12): fml2v_guide_strengths exposed per-slot -- how
   // strongly this keyframe anchors the video's motion at that point.
   // Middle tends to need a lower value than boundary slots (first/last)
@@ -6779,7 +6813,7 @@ function manageSlotHtml(number, workflow, slot, hasImage, promptValue, promptFie
        </select>`
     : '';
   const thumb = hasImage
-    ? `<div class="text-xs muted">${showStaged ? 'Current' : ''}
+    ? `<div class="text-xs muted">
          <button type="button" style="font-size:0.9em;padding:0 0.3em" title="Delete this rendered image permanently -- it'll need to be regenerated (locally, or via Gemini if 'online' sourcing is set) before the next render can use this slot again."
                  onclick="deleteSlotImage(${number}, '${slot}')">&times;</button>
        </div>
@@ -6799,38 +6833,26 @@ function manageSlotHtml(number, workflow, slot, hasImage, promptValue, promptFie
   const promptSection = hasImage
     ? `<details class="mt-2"><summary class="text-xs pointer">Edit prompt</summary>${promptField_html}</details>`
     : promptField_html;
-  // Only rendered once nothing's actually resolved yet -- a fresh
-  // upload/fetch would otherwise show as "current" the instant it lands
-  // (see fetchSlotReferencePhoto/uploadSlotImageFile's own comments),
-  // silently overstating that anything has actually been rendered.
-  const stagedThumb = showStaged
-    ? `<div class="text-xs mt-3 muted">New &mdash; not rendered yet
-         <button type="button" style="font-size:0.9em;padding:0 0.3em" title="Discard this staged replacement"
-                 onclick="clearStagedSlotImage(${number}, '${slot}')">&times;</button>
-       </div>
-       <img src="/staged-slot-image/${encodeURIComponent(state.project)}/${number}/${slot}?t=${Date.now()}"
-            style="width:48px;height:48px;object-fit:cover;border-radius:4px;display:block;outline:2px solid var(--accent, #5b8def);cursor:zoom-in" onclick="enlargeSlotImage(this.src)" title="Click to enlarge">`
-    : '';
   // Hidden entirely (not just disabled) when no Gemini key is
   // configured -- there's no free fallback source anymore (see
   // gemini_image.py's docstring on why the CC0-photo lookup and
   // Hugging Face were both removed), so offering a button that would
   // just error on click is worse than not showing it. ALSO hidden when
-  // Settings' kf_backend already sends this slot's own "Generate new"
+  // Settings' kf_backend already sends this slot's own Generate
   // through Gemini (kf_backend in all_gemini/first_gemini_rest_local --
   // see generate_dream.py's force_first_gemini) -- Online photo's whole
   // point is giving the LOCAL checkpoint a correct real-world reference
   // it can't otherwise produce (see gemini_image.py's module docstring:
   // a flying squirrel's patagium came out right straight from Gemini,
   // wrong from every local/CC0 source tried). If Gemini is already
-  // generating this slot directly, "Generate new" already gets that same
+  // generating this slot directly, Generate already gets that same
   // accuracy without a separate reference-photo step first -- offering
   // both here would just be two buttons doing overlapping work.
   const firstFrameIsGemini = ['all_gemini', 'first_gemini_rest_local'].includes(state.kfBackend);
   const onlineBtn = (ONLINE_PHOTO_ELIGIBLE_SLOTS.has(slot) && state.geminiEnabled && !firstFrameIsGemini)
     ? `<button type="button" class="text-xs w-full mt-2 mf-online-photo-btn"
          onclick="fetchSlotReferencePhoto(${number}, '${slot}')"
-         title="Generate a reference image via Gemini (a real, billed API call) as a seed instead of a blank placeholder -- for animals the local model tends to draw wrong. Only replaces the STAGED image; the active render is untouched until you render/rework.">
+         title="Generate a reference image via Gemini (a real, billed API call) as a seed instead of a blank placeholder -- for animals the local model tends to draw wrong. Replaces this slot's picture, which the next render then uses.">
          Online photo (Gemini)&hellip;
        </button>`
     : '';
@@ -6840,34 +6862,29 @@ function manageSlotHtml(number, workflow, slot, hasImage, promptValue, promptFie
   // middle/last need the first frame as their I2I/image-edit base, so
   // hidden entirely (not just disabled) until one exists -- same
   // precedent as onlineBtn being hidden rather than offered-then-errors.
-  const generateBtn = (slot === 'image' || slot === 'first' || firstFrameExists)
-    ? `<button type="button" class="text-xs w-full mt-2 mf-generate-keyframe-btn"
+  // fml2v: a tick under the picture, used by the row's one "Generate
+  // now" button (manageSlotsHtml). i2v has a single slot, so it keeps
+  // its own button.
+  const generateBtn = workflow === 'fml2v'
+    ? `<label class="text-xs row gap-2 items-center pointer" title="Tick, then press Generate now below the pictures">
+         <input type="checkbox" class="mf-gen-tick" data-slot="${slot}"> Generate ${SLOT_LETTER[slot]}
+       </label>`
+    : `<button type="button" class="text-xs w-full mt-2 mf-generate-keyframe-btn"
          onclick="generateSlotKeyframeImage(${number}, '${slot}', '${workflowToType(workflow)}')"
-         title="Generate a new candidate image for this slot from its own prompt, via whichever backend Settings' kf_backend currently selects (local ComfyUI or Gemini image-edit). Stages the result for Current/New comparison -- the active render is untouched until you keep it.">
+         title="Generate a new picture for this slot from its own prompt, via whichever backend Settings' kf_backend currently selects (local ComfyUI or Gemini). Replaces this slot's picture, which the next render then uses.">
          Generate new
-       </button>`
-    : '';
-  // Current + New shown side by side, not stacked -- the whole point of
-  // keeping both visible at once is comparing them directly against each
-  // other before deciding whether to keep or discard the replacement;
-  // stacked, that comparison needs scrolling/eye movement instead of a
-  // glance. Only wrap in the row when there's actually a staged image to
-  // compare against -- a lone "Current" thumbnail doesn't need a row.
-  const thumbsRow = (thumb && stagedThumb)
-    ? `<div class="gap-5 items-start nowrap row">
-         <div class="flex-none">${thumb}</div>
-         <div class="flex-none">${stagedThumb}</div>
-       </div>`
-    : `${thumb}${stagedThumb}`;
+       </button>`;
+  const tick = workflow === 'fml2v' ? generateBtn : '';
   return `
     <div class="mf-slot" data-slot="${slot}">
-      <div class="muted">${slot}</div>
-      ${thumbsRow}
+      <div class="muted">${slot}${workflow === 'fml2v' ? ` (${SLOT_LETTER[slot]})` : ''}</div>
+      ${thumb}
+      ${tick}
       ${promptSection}
       ${weightInput}
-      <input type="file" accept="image/*" class="text-xxs" onchange="uploadSlotImage(${number}, '${slot}', this)">
+      <input type="file" accept="image/*" class="text-xxs" onchange="uploadSlotImage(${number}, '${slot}', this)" title="Choose a picture for this slot. It replaces the current one and the next render uses it.">
       ${onlineBtn}
-      ${generateBtn}
+      ${workflow === 'fml2v' ? '' : generateBtn}
     </div>`;
 }
 
@@ -6881,19 +6898,9 @@ async function saveGuideStrength(number, slot, value) {
   }
 }
 
-async function clearStagedSlotImage(number, slot) {
-  try {
-    await api('POST', '/api/manage/clear-staged-image', { project: state.project, number, slot });
-    const data = await api('GET', `/api/manage-rows?project=${encodeURIComponent(state.project)}&numbers=${number}`);
-    const idx = state.manageRows.findIndex(r => r.number === number);
-    if (idx >= 0) state.manageRows[idx] = data.rows[0];
-    renderManageRowSlots(number);
-  } catch (e) { alert(e.message); }
-}
-
 // Permanently deletes the CURRENT (already-rendered, or manually
-// dropped) image for a slot -- distinct from clearStagedSlotImage,
-// which only discards a not-yet-rendered staged replacement. Real
+// dropped) image for a slot -- every copy of it, staged or rendered
+// (see ds.delete_slot_image). Real
 // deletion, no undo -- confirms first. After this, the slot has
 // nothing until the next render regenerates it (locally, or via
 // Gemini if "online" sourcing is set for this row).
@@ -7069,21 +7076,16 @@ async function renameSlotImage(number, workflow, fromSlot, toSlot) {
   } catch (e) { alert(e.message); }
 }
 
-// Confirms only when a staged replacement ALREADY exists for this slot
-// (via confirmModal, not native confirm() -- see its own comment on
-// why: this app's automated browser driver silently no-ops native
-// confirm()) -- each click is a real, billed Gemini API call, so a
-// repeat click means paying for a second generation on top of
-// discarding the first one's staged (never-rendered) result.
+// Confirms when the slot already has a picture (via confirmModal, not
+// native confirm() -- see its own comment on why: this app's automated
+// browser driver silently no-ops native confirm()) -- each click is a
+// real, billed Gemini API call, and its result overwrites that picture.
 async function fetchSlotReferencePhoto(number, slot) {
   const row = (state.manageRows || []).find(r => r.number === number);
-  const alreadyStaged = !!(row && row.staged_slots && row.staged_slots[slot]);
-  if (alreadyStaged) {
+  if (slotHasPicture(row, slot)) {
     const ok = await confirmModal(
-      `This will generate a NEW image via Gemini (a real, billed API call) and ` +
-      `REPLACE the already-staged, not-yet-rendered ${slot} image for #${number}. ` +
-      `The staged copy can't be recovered after that (the active/rendered image, ` +
-      `if any, isn't touched). Continue?`);
+      `This will generate a new picture via Gemini (a real, billed API call) and ` +
+      `overwrite the current ${slot} picture for #${number}. Continue?`);
     if (!ok) return;
   }
   const tr = document.querySelector(`tr[data-number="${number}"]`);
@@ -7124,20 +7126,18 @@ async function fetchSlotReferencePhoto(number, slot) {
 // says for this role (local ComfyUI or Gemini image-edit) -- never a
 // per-click override, so it can't drift from what an actual render would
 // do. Always the LIVE (possibly unsaved) textarea value, matching
-// fetchSlotReferencePhoto's own scene-prompt handling. Stages the result
-// (Current/New comparison) -- never touches the active image.
+// fetchSlotReferencePhoto's own scene-prompt handling. The result
+// replaces the slot's picture. i2v's single slot only -- fml2v rows use
+// generateTickedKeyframes.
 async function generateSlotKeyframeImage(number, slot, type) {
   const tr = document.querySelector(`tr[data-number="${number}"]`);
   const liveTextarea = tr.querySelector(`.mf-slot[data-slot="${slot}"] .mf-slot-prompt`);
   const promptText = liveTextarea ? liveTextarea.value.trim() : '';
   if (!promptText) { alert(`Type a prompt for the ${slot} slot first.`); return; }
   const row = (state.manageRows || []).find(r => r.number === number);
-  const alreadyStaged = !!(row && row.staged_slots && row.staged_slots[slot]);
-  if (alreadyStaged) {
+  if (slotHasPicture(row, slot)) {
     const ok = await confirmModal(
-      `This will generate a NEW ${slot} image and REPLACE the already-staged, ` +
-      `not-yet-rendered candidate for #${number}. The staged copy can't be recovered ` +
-      `after that (the active/rendered image, if any, isn't touched). Continue?`);
+      `This will generate a new ${slot} picture for #${number} and overwrite the current one. Continue?`);
     if (!ok) return;
   }
   const btn = tr.querySelector(`.mf-slot[data-slot="${slot}"] .mf-generate-keyframe-btn`);
@@ -7151,7 +7151,7 @@ async function generateSlotKeyframeImage(number, slot, type) {
     if (idx >= 0) state.manageRows[idx] = data.rows[0];
     renderManageRowSlots(number);
     const results = document.getElementById('manage-results');
-    if (results) results.innerHTML = `<pre>#${number} (${slot}): new candidate generated -- review it above.</pre>`;
+    if (results) results.innerHTML = `<pre>#${number} (${slot}): new picture generated -- the next render uses it.</pre>`;
   } catch (e) {
     alert(e.message);
   } finally {
@@ -7159,11 +7159,120 @@ async function generateSlotKeyframeImage(number, slot, type) {
   }
 }
 
+// Keeps whatever is typed (saved or not) in the slot prompts across the
+// re-render -- a new picture landing must not wipe an edit the human
+// hasn't saved yet, least of all mid-way through a Generate now run.
 function renderManageRowSlots(number) {
   const row = (state.manageRows || []).find(r => r.number === number);
   const tr = document.querySelector(`tr[data-number="${number}"]`);
   const type = tr.querySelector('.mf-type').value;
+  const typed = {};
+  tr.querySelectorAll('.mf-images .mf-slot-prompt').forEach(el => { typed[el.dataset.field] = el.value; });
   tr.querySelector('.mf-images').innerHTML = manageSlotsHtml(row, type);
+  tr.querySelectorAll('.mf-images .mf-slot-prompt').forEach(el => {
+    if (el.dataset.field in typed) el.value = typed[el.dataset.field];
+  });
+}
+
+async function refreshManageRow(number) {
+  const data = await api('GET', `/api/manage-rows?project=${encodeURIComponent(state.project)}&numbers=${number}`);
+  const idx = state.manageRows.findIndex(r => r.number === number);
+  if (idx >= 0) state.manageRows[idx] = data.rows[0];
+  renderManageRowSlots(number);
+}
+
+function slotHasPicture(row, slot) {
+  if (!row) return false;
+  return slot === 'image' ? !!(row.image_status || {}).single : !!(row.slot_has_image || {})[slot];
+}
+
+// Which service Generate now will use for each frame -- the same
+// kf_backend decision generate_dream.generate_one_keyframe_candidate
+// makes (Gemini only once a key is saved), said up front because Gemini
+// is billed per picture.
+function keyframeServiceText(slots) {
+  const backend = state.kfBackend || 'all_local';
+  const viaGemini = slot => !!state.geminiEnabled && (slot === 'first'
+    ? ['all_gemini', 'first_gemini_rest_local'].includes(backend)
+    : ['all_gemini', 'first_local_rest_gemini'].includes(backend));
+  const letters = list => list.map(s => SLOT_LETTER[s]).join(', ');
+  const gemini = slots.filter(viaGemini);
+  const local = slots.filter(s => !viaGemini(s));
+  if (!gemini.length) return 'local ComfyUI';
+  if (!local.length) return 'Gemini (billed per picture)';
+  return `Gemini (billed) for ${letters(gemini)} and local ComfyUI for ${letters(local)}`;
+}
+
+// "Generate now" (2026-12-18, the human's design): tick F, M and/or L
+// under their pictures, then this generates them in order, F first --
+// M and L are drawn from F when they have no picture of their own, so F
+// must exist before them; ticking M or L with no F picture and F not
+// ticked is refused with a notice. Each frame is drawn from its own current picture when it has
+// one (see ds.generate_keyframe_image_to_slot) and the result replaces
+// that picture. One request per frame, so each new picture shows as
+// soon as it lands.
+async function generateTickedKeyframes(number) {
+  const tr = document.querySelector(`tr[data-number="${number}"]`);
+  const row = (state.manageRows || []).find(r => r.number === number);
+  const ticked = new Set([...tr.querySelectorAll('.mf-gen-tick:checked')].map(el => el.dataset.slot));
+  if (!ticked.size) { alert('Tick Generate under F, M or L first.'); return; }
+  // A blocker, not something to fix silently (the human's rule): with no
+  // F picture and F not ticked, nothing runs until they tick F too or
+  // generate F on its own first.
+  if (!ticked.has('first') && !slotHasPicture(row, 'first')) {
+    await noticeModal('You must first generate the F frame.\n\n' +
+      'Close this, then tick Generate F as well, or generate F on its own first.');
+    return;
+  }
+  const lines = [];
+  const slots = FML2V_SLOTS.filter(s => ticked.has(s));
+  const prompts = {};
+  for (const slot of slots) {
+    const textarea = tr.querySelector(`.mf-slot[data-slot="${slot}"] .mf-slot-prompt`);
+    prompts[slot] = textarea ? textarea.value.trim() : '';
+    if (!prompts[slot]) {
+      alert(`Type a prompt for ${SLOT_LETTER[slot]} first (under its picture: Edit prompt).`);
+      return;
+    }
+  }
+  const letters = list => list.map(s => SLOT_LETTER[s]).join(', ');
+  lines.push(`You will now generate ${slots.length > 1 ? 'frames' : 'frame'} ${letters(slots)}, ` +
+    `using ${keyframeServiceText(slots)}.`);
+  const overwritten = slots.filter(s => slotHasPicture(row, s));
+  if (overwritten.length) {
+    lines.push(`This will overwrite the current ${overwritten.length > 1 ? 'images' : 'image'} ` +
+      `for ${letters(overwritten)}.`);
+  }
+  lines.push('Click Proceed, or Cancel to go back.');
+  if (!(await confirmModal(lines.join('\n\n'), 'Proceed'))) return;
+  const results = document.getElementById('manage-results');
+  // Re-rendering after each frame replaces the button and the ticks, so
+  // the button is looked up again each time.
+  const showProgress = (text) => {
+    const btn = tr.querySelector('.mf-generate-ticked-btn');
+    if (btn) { btn.disabled = true; btn.textContent = text; }
+  };
+  const done = [];
+  try {
+    for (let i = 0; i < slots.length; i++) {
+      showProgress(`Generating ${SLOT_LETTER[slots[i]]} (${i + 1} of ${slots.length})...`);
+      await api('POST', '/api/manage/generate-keyframe-image', {
+        project: state.project, number, type: 'fml', slot: slots[i], prompt_text: prompts[slots[i]],
+      });
+      done.push(slots[i]);
+      await refreshManageRow(number);
+      // keep the not-yet-done frames ticked, so the run reads as one
+      slots.slice(i + 1).forEach(s => {
+        const tick = tr.querySelector(`.mf-gen-tick[data-slot="${s}"]`);
+        if (tick) tick.checked = true;
+      });
+    }
+    if (results) results.innerHTML = `<pre>#${number}: generated ${letters(done)} -- the next render uses them.</pre>`;
+  } catch (e) {
+    alert(`#${number}: generating ${SLOT_LETTER[slots[done.length]]} failed` +
+      (done.length ? ` (${letters(done)} done)` : '') + `.\n\n${e.message}`);
+    try { await refreshManageRow(number); } catch (_) { /* keep the alert's message */ }
+  }
 }
 
 async function uploadSlotImage(number, slot, input) {
@@ -7454,16 +7563,23 @@ async function restoreManageRowSnapshot(number, snapshot, tr) {
       const type = workflowToType(snapshot.workflow);
       const fields = { title: snapshot.title, premise: snapshot.premise, positive_prompt: snapshot.positive_prompt,
                         negative_prompt: snapshot.negative_prompt, description: snapshot.description, tags: snapshot.tags };
-      await api('POST', '/api/manage/spec', { project: state.project, number, type, fields, note: '', verbose: false });
-      if (type === 'i2v') {
-        await api('POST', '/api/manage/keyframes', {
-          project: state.project, number, type, fields: { i2v_generate_image_prompt: snapshot.i2v_prompt }, verbose: false });
-      } else if (type === 'fml') {
-        await api('POST', '/api/manage/keyframes', {
-          project: state.project, number, type, fields: snapshot.fml_prompts, verbose: false });
+      // text_only: an undo must never be answered with a fresh AI draft.
+      const post = async (path, postFields) => {
+        const r = await api('POST', path, { project: state.project, number, type, fields: postFields, note: '', text_only: true });
+        if (!r.ok) throw new Error(r.log);
+      };
+      await post('/api/manage/spec', fields);
+      // Only when the undone save really changed them -- writing image
+      // prompts deletes the images made from them, so sending unchanged
+      // ones back would cost a row its approved keyframes.
+      const now = state.manageRows.find(r => r.number === number);
+      const kfFields = type === 'i2v' ? { i2v_generate_image_prompt: snapshot.i2v_prompt } : snapshot.fml_prompts;
+      const hadPrompts = Object.values(kfFields).every(v => (v || '').trim());
+      if (type !== 't2v' && hadPrompts && kfFieldsDirty(now, { type, kfFields })) {
+        await post('/api/manage/keyframes', kfFields);
       }
     }
-  } catch (e) { alert(e.message); return; }
+  } catch (e) { alert(`Could not restore #${number}: ${e.message}`); return; }
   delete state.manageRowSnapshots[number];
   await reloadManageRowFromDisk(number, tr);
 }
@@ -7532,15 +7648,101 @@ function manageSelectionHasMissingContent(selected) {
 // a fresh Auto-generate it appears (a snapshot now exists), and right
 // after Revert restores/reloads it disappears again (nothing left to
 // undo until the next save).
+//
+// "Save text" follows the same rule, minus the snapshot: it's only there
+// while something typed is still unsaved.
 function updateManageRevertButtons() {
+  const edited = new Set(manageEditedNumbers());
   document.querySelectorAll('.mf-revert-btn').forEach(btn => {
     const number = parseInt(btn.dataset.number, 10);
-    const tr = btn.closest('tr');
-    const row = state.manageRows.find(r => r.number === number);
-    const dirty = row && tr && rowHasUnsavedChanges(row, tr);
     const hasSnapshot = !!(state.manageRowSnapshots && state.manageRowSnapshots[number]);
-    btn.style.display = (dirty || hasSnapshot) ? '' : 'none';
+    btn.style.display = (edited.has(number) || hasSnapshot) ? '' : 'none';
   });
+  document.querySelectorAll('.mf-save-text-btn').forEach(btn => {
+    btn.style.display = edited.has(parseInt(btn.dataset.number, 10)) ? '' : 'none';
+  });
+  const saveAll = document.getElementById('manage-save-text-btn');
+  if (saveAll) {
+    saveAll.style.display = edited.size ? '' : 'none';
+    saveAll.textContent = edited.size > 1 ? `Save text (${edited.size} rows)` : 'Save text';
+  }
+}
+
+// Every loaded row with typed, unsaved edits -- ticked or not, filtered
+// out or not. The checkboxes choose what gets generated or rendered; text
+// someone typed should never be left behind because a box wasn't ticked.
+function manageEditedNumbers() {
+  return (state.manageRows || []).filter(r => {
+    const tr = document.querySelector(`tr[data-number="${r.number}"]`);
+    return tr && rowHasUnsavedChanges(r, tr);
+  }).map(r => r.number);
+}
+
+// "Save text" -- writes what's typed and does nothing else: no AI call
+// (text_only makes the server refuse a blank field rather than compose
+// it) and no render. Before this existed the only way to save a complete
+// row was Render video, so fixing a typo in a description meant
+// re-rendering the video.
+//
+// Leaves the row's DOM alone instead of reloading the table, so the
+// scroll position and any "AI direction" note stay put.
+async function saveManageText(numbers) {
+  const jobs = numbers.map(number => {
+    const row = state.manageRows.find(r => r.number === number);
+    const current = readManageRow(document.querySelector(`tr[data-number="${number}"]`));
+    return { number, row, current, kfDirty: kfFieldsDirty(row, current) };
+  });
+  // Both of these follow from the new text, and neither is obvious from a
+  // button called "Save text".
+  const warnings = [];
+  jobs.forEach(({ number, row, current, kfDirty }) => {
+    const hasImages = current.type === 'i2v' ? row.image_status.single : row.image_status.triple;
+    if (kfDirty && hasImages) {
+      warnings.push(`#${number}: its image prompts changed, so the current images made from the old prompts will be deleted.`);
+    }
+    if (row.rendered && (row.title || '') !== current.fields.title) {
+      warnings.push(`#${number}: its finished video is filed under the old title, so the tool will no longer find it to upload.`);
+    }
+  });
+  if (warnings.length && !await confirmModal(`${warnings.join(' ')} Save anyway?`)) return;
+
+  const buttons = [...document.querySelectorAll('.mf-save-text-btn, #manage-save-text-btn')];
+  buttons.forEach(b => { b.disabled = true; });
+  const saved = [], failed = [];
+  try {
+    for (const { number, row, current, kfDirty } of jobs) {
+      const body = { project: state.project, number, type: current.type, text_only: true };
+      let error = '', wrote = false;
+      try {
+        if (specFieldsDirty(row, current)) {
+          const r = await api('POST', '/api/manage/spec', { ...body, fields: current.fields, note: '' });
+          if (r.ok) wrote = true; else error = r.log;
+        }
+        if (!error && kfDirty) {
+          const r = await api('POST', '/api/manage/keyframes', { ...body, fields: current.kfFields });
+          if (r.ok) wrote = true; else error = r.log;
+        }
+        if (wrote) {
+          state.manageRowSnapshots[number] = row;
+          const data = await api('GET', `/api/manage-rows?project=${encodeURIComponent(state.project)}&numbers=${number}`);
+          state.manageRows[state.manageRows.findIndex(r => r.number === number)] = data.rows[0];
+          if (kfDirty && !error) renderManageRowSlots(number);
+        }
+      } catch (e) { error = e.message; }
+      if (error) failed.push(error.replace(/^\[dream_step\] /gm, '').trim());
+      else saved.push(number);
+    }
+  } finally {
+    buttons.forEach(b => { b.disabled = false; });
+    updateManagePrimaryButton();
+    updateManageRevertButtons();
+  }
+  const onYouTube = saved.filter(n => state.manageRows.find(r => r.number === n).uploaded);
+  document.getElementById('manage-results').innerHTML = `<div class="card">
+    ${saved.length ? `<div>Saved #${fmtRanges(saved)}. Nothing was rendered and the AI was not used.</div>` : ''}
+    ${onYouTube.length ? `<div class="muted mt-2">#${fmtRanges(onYouTube)} ${onYouTube.length === 1 ? 'is' : 'are'} already on YouTube. To change the text there too, use Update metadata in the Upload tab.</div>` : ''}
+    ${failed.map(f => `<div class="mt-2">${esc(f)}</div>`).join('')}
+  </div>`;
 }
 
 function updateManagePrimaryButton() {

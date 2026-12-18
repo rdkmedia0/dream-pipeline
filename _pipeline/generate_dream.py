@@ -836,7 +836,7 @@ def generate_one_keyframe_attempt(role, prompt_text, dest_path, comfyui_base=Non
     return dest_path
 
 
-def generate_one_keyframe_candidate(spec, role, prompt_text, dest_path, first_frame_path=None,
+def generate_one_keyframe_candidate(spec, role, prompt_text, dest_path, reference_path=None,
                                      comfyui_base=None, comfyui_output_dir=None):
     """Generates ONE keyframe image (no review/retry loop). Picks local
     ComfyUI vs Gemini per config.json's kf_backend, the SAME 2x2 decision
@@ -847,18 +847,34 @@ def generate_one_keyframe_candidate(spec, role, prompt_text, dest_path, first_fr
     is (a real Dream folder, or a staging location for a preview-before-
     commit action).
 
-    role == "first": no first_frame_path needed -- T2I from a blank
-    placeholder (local) or Gemini text-to-image (online), matching
+    reference_path: the picture to condition on (the caller picks it, see
+    dream_step.generate_keyframe_image_to_slot: the slot's own current
+    picture, else the first frame).
+
+    role == "first" with no reference_path: T2I from a blank placeholder
+    (local) or Gemini text-to-image (online), matching
     try_online_first_frame's own online/local decision (per-Tale
     first_frame_source=="online", or kf_backend's global force). Also
-    covers i2v's single frame -- same graph, same decision.
+    covers i2v's single frame -- same graph, same decision. With a
+    reference_path (regenerating a first frame that already exists): the
+    same local I2I or Gemini image-edit the other roles use, on that
+    picture, by the same online/local decision.
 
-    role in ("middle", "last"): first_frame_path is REQUIRED -- both are
-    always conditioned on the actual first frame, never each other or a
-    blank placeholder (local I2I or Gemini image-edit, whichever
-    kf_backend calls for)."""
+    role in ("middle", "last"): reference_path is REQUIRED -- local I2I or
+    Gemini image-edit, whichever kf_backend calls for, never a blank
+    placeholder."""
     comfyui_base = comfyui_base or find_comfyui_base_url()
     kf_backend = dream_step.load_config().get("kf_backend", "all_local")
+
+    if role == "first" and reference_path is not None:
+        force_first_gemini = kf_backend in ("all_gemini", "first_gemini_rest_local")
+        if (force_first_gemini or spec.get("first_frame_source") == "online") and gemini_image.is_enabled():
+            return generate_one_keyframe_attempt(role, prompt_text, dest_path,
+                                                  gemini_reference_image_path=reference_path)
+        reference_filename = f"t2i_frame1_regen_{spec['number']}.png"
+        upload_image_to_comfyui(comfyui_base, reference_path, reference_filename)
+        return generate_one_keyframe_attempt(role, prompt_text, dest_path, comfyui_base, comfyui_output_dir,
+                                              reference_filename=reference_filename)
 
     if role == "first":
         force_first_gemini = kf_backend in ("all_gemini", "first_gemini_rest_local")
@@ -871,14 +887,14 @@ def generate_one_keyframe_candidate(spec, role, prompt_text, dest_path, first_fr
         return generate_one_keyframe_attempt(role, prompt_text, dest_path, comfyui_base, comfyui_output_dir,
                                               reference_filename=blank_filename)
 
-    if first_frame_path is None:
-        raise ValueError(f"generate_one_keyframe_candidate: role={role!r} requires first_frame_path")
+    if reference_path is None:
+        raise ValueError(f"generate_one_keyframe_candidate: role={role!r} requires reference_path")
     use_gemini_for_rest = kf_backend in ("all_gemini", "first_local_rest_gemini")
     if use_gemini_for_rest:
         return generate_one_keyframe_attempt(role, prompt_text, dest_path,
-                                              gemini_reference_image_path=first_frame_path)
+                                              gemini_reference_image_path=reference_path)
     reference_filename = f"t2i_frame1_regen_{spec['number']}.png"
-    upload_image_to_comfyui(comfyui_base, first_frame_path, reference_filename)
+    upload_image_to_comfyui(comfyui_base, reference_path, reference_filename)
     return generate_one_keyframe_attempt(role, prompt_text, dest_path, comfyui_base, comfyui_output_dir,
                                           reference_filename=reference_filename)
 

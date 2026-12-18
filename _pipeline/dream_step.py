@@ -1972,13 +1972,28 @@ def build_row_spec_payload(number, locked_fields, note, workflow, show_existing_
     return payload
 
 
-def write_row_spec(number, workflow, fields, note, verbose=False, show_existing_for_note=False):
+def _text_only_refusal(number, blank):
+    """Why a text-only save wrote nothing, worded for the person clicking."""
+    names = ", ".join(k.replace("_", " ") for k in blank)
+    return (f"[dream_step] #{number}: nothing was saved -- still blank: {names}. Fill it in, or "
+            f"use \"Auto-generate missing content\" to have the AI write it.")
+
+
+def write_row_spec(number, workflow, fields, note, verbose=False, show_existing_for_note=False,
+                   text_only=False):
     """One manage-table row's spec write -- fields is every editable base
     field as currently shown in the table (blank string for "not filled
     in"). Non-blank fields are locked verbatim; blank ones are always
     AI-composed -- there is no manual on/off switch. If every base field
-    is already non-blank, nothing is generated and this degenerates to a
-    plain verbatim save (see the `payload is None` branch below).
+    is already non-blank and there's no note, nothing is generated and
+    this degenerates to a plain verbatim save (see the `payload is None`
+    branch below). Keyframe prompts are deliberately not considered: they
+    have their own save (write_row_keyframes), so a missing one is never a
+    reason to call the AI from here.
+
+    text_only: the Manage table's "Save text" -- a promise that the AI is
+    not called whatever the row looks like. A blank field is refused by
+    name instead of composed, and the note is ignored.
 
     do_write_spec does a full overwrite (spec_path.write_text), so
     building the new spec dict from scratch (just naive_locked_fields +
@@ -1997,6 +2012,11 @@ def write_row_spec(number, workflow, fields, note, verbose=False, show_existing_
     spec_path = DATA_DIR / f"spec_{number:03d}.json"
     existing_on_disk = json.loads(spec_path.read_text(encoding="utf-8")) if spec_path.exists() else {}
     naive_locked_fields = {k: v for k, v in fields.items() if k in ROW_SPEC_FIELDS and (v or "").strip()}
+    blank = [k for k in ROW_SPEC_FIELDS if k not in naive_locked_fields]
+    if text_only:
+        note = None
+        if blank:
+            raise SystemExit(_text_only_refusal(number, blank))
     code_owned, error = determine_code_owned_spec_fields(number, workflow)
     if error:
         raise SystemExit(error)
@@ -2010,8 +2030,13 @@ def write_row_spec(number, workflow, fields, note, verbose=False, show_existing_
     else:
         locked_fields = naive_locked_fields
 
-    payload = build_row_spec_payload(number, locked_fields, note, workflow,
-                                      show_existing_for_note=show_existing_for_note)
+    # Decided here rather than left to build_row_spec_payload, which also
+    # asks for fml2v_keyframe_prompts whenever it can't find the three
+    # keyframe images. It only looks in the active folder, so correcting a
+    # typo in a Tale already moved to Reviewed paid for an AI call and
+    # replaced its keyframe prompts.
+    payload = None if not blank and not note else build_row_spec_payload(
+        number, locked_fields, note, workflow, show_existing_for_note=show_existing_for_note)
     if payload is None:
         spec = dict(existing_on_disk)
         spec.update(locked_fields)
@@ -2188,7 +2213,7 @@ def accept_feedback_revision(number, content):
     do_write_spec(number, json.dumps(content))
 
 
-def write_row_keyframes(number, workflow, fields, verbose=False):
+def write_row_keyframes(number, workflow, fields, verbose=False, text_only=False):
     """One manage-table row's keyframe-prompt write. `fields` carries
     whatever prompt text the human typed for slots that don't already have
     an image (uploaded or found): i2v -- {"i2v_generate_image_prompt": ...};
@@ -2208,7 +2233,16 @@ def write_row_keyframes(number, workflow, fields, verbose=False):
     prompt (never when the human typed it verbatim), it sets
     "first_frame_source": "online" on the spec, so a real CC0 photo seeds
     the same T2I/I2I graph instead of the blank placeholder -- fixes the
-    species accuracy an AI-authored image prompt alone can't guarantee."""
+    species accuracy an AI-authored image prompt alone can't guarantee.
+
+    text_only: see write_row_spec -- a blank prompt is refused, never
+    composed. Checked before anything below can delete an image."""
+    if text_only:
+        needed = {"i2v": ("i2v_generate_image_prompt",), "fml2v": ("first", "middle", "last")}
+        blank = [k for k in needed.get(workflow, ()) if not (fields.get(k) or "").strip()]
+        if blank:
+            raise SystemExit(_text_only_refusal(number, [f"{k} image prompt" if workflow == "fml2v"
+                                                         else "image prompt" for k in blank]))
     images = find_reference_images(number)
 
     if workflow == "i2v":
@@ -2319,8 +2353,20 @@ def resolve_slot_image_lenient(number, workflow, slot):
     render-ready" is right for deciding whether a render can proceed,
     wrong for deciding what a human editing this row gets to see -- so
     this lookup is the only one the manage table uses; render-readiness
-    is checked separately where it actually matters."""
+    is checked separately where it actually matters.
+
+    A staged upload for the slot wins over the Dream folder's own file:
+    the next render moves it in over that file (migrate_uploaded_images),
+    so it is the picture that will be used, and the picture a human sees
+    must be the one used (2026-12-18). replace_slot_image normally moves
+    a new picture straight into the folder, so the two only coexist for
+    an upload made before that, or before the folder existed. Without
+    this a Tale whose rendered keyframes had been deleted showed nothing
+    at all after three files were chosen for it."""
     if workflow == "i2v":
+        staged = staged_upload_path(number, "image")
+        if staged is not None:
+            return staged
         images = find_reference_images(number)
         return images[0] if len(images) == 1 else None
     if workflow != "fml2v":
@@ -2328,6 +2374,9 @@ def resolve_slot_image_lenient(number, workflow, slot):
     stem = {"first": "1", "middle": "2", "last": "3"}.get(slot)
     if stem is None:
         return None
+    staged = staged_upload_path(number, slot)
+    if staged is not None:
+        return staged
     for folder_name in existing_dream_folders(number):
         folder = DREAMS_ROOT / folder_name
         matches = sorted(p for p in folder.glob(f"{stem}.*") if p.suffix.lower() in IMAGE_EXTENSIONS)
@@ -2352,6 +2401,9 @@ def rename_slot_image(number, workflow, from_slot, to_slot):
         raise SystemExit("[dream_step] rename_slot_image only applies to fml2v (first/middle/last).")
     if from_slot == to_slot:
         return False
+    # Gather staged pictures into the Dream folder first, so both slots'
+    # files sit in one place and a swap can't move a file between them.
+    _move_staged_into_folder(number)
     src = resolve_slot_image_lenient(number, workflow, from_slot)
     if src is None:
         return False
@@ -3993,6 +4045,17 @@ def fml2v_images_satisfied(number):
     return len(images) == 3 and {p.stem for p in images} == {"1", "2", "3"}
 
 
+def _dream_folder_images(number):
+    """Every non-internal image file in this number's Dream folder(s) --
+    the "has anything been rendered or dropped in here" test that decides
+    whether staged uploads stand in (find_reference_images,
+    resolve_slot_image_lenient). A leading underscore marks a
+    pipeline-internal file, see find_reference_images."""
+    return [p for folder_name in existing_dream_folders(number)
+            for p in (DREAMS_ROOT / folder_name).iterdir()
+            if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS and not p.name.startswith("_")]
+
+
 def find_reference_images(number):
     """Look inside this number's existing rendered Dream folder(s) for image
     files the user dropped in alongside the .mp4/.txt -- the signal that
@@ -4027,13 +4090,7 @@ def find_reference_images(number):
     # "1"/"2"/"3") are found, they're returned ALONE -- anything else in
     # the folder is just "another project image," not a competing
     # reference, and is ignored for this purpose entirely.
-    folders = existing_dream_folders(number)
-    images = []
-    for folder_name in folders:
-        folder = DREAMS_ROOT / folder_name
-        for p in folder.iterdir():
-            if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS and not p.name.startswith("_"):
-                images.append(p)
+    images = _dream_folder_images(number)
     keyframe_named = [p for p in images if p.stem in ("1", "2", "3")]
     if keyframe_named:
         images = keyframe_named
@@ -4068,15 +4125,36 @@ def save_uploaded_image(number, slot, data, ext):
     return path
 
 
+def _move_staged_into_folder(number):
+    """Run migrate_uploaded_images now rather than at the next render,
+    when this Tale has both a spec and a Dream folder; a no-op otherwise
+    (the staged files then wait for the render that creates the folder)."""
+    spec_path = DATA_DIR / f"spec_{number:03d}.json"
+    if spec_path.exists() and existing_dream_folders(number):
+        migrate_uploaded_images(number, json.loads(spec_path.read_text(encoding="utf-8")))
+
+
+def replace_slot_image(number, slot, data, ext):
+    """Make a new picture THE picture of one Manage slot: the one Manage
+    shows and the one the next render uses. Chosen files, "Generate now"
+    and "Online photo" all come through here. The old picture of that
+    slot is replaced, not kept for comparison -- the human's rule
+    (2026-12-18): what is visible is what is used, and choosing a new one
+    replaces the old. Moved straight into the Dream folder when one
+    exists (the same step a render runs first, with the same spec field
+    updates), else left in staging, which the render moves in."""
+    save_uploaded_image(number, slot, data, ext)
+    _move_staged_into_folder(number)
+    return resolve_slot_image_lenient(number, "i2v" if slot == "image" else "fml2v", slot)
+
+
 def staged_upload_path(number, slot):
     """The staged (not-yet-rendered) upload for one slot, if any --
     checks ONLY uploaded_images_dir, unlike find_reference_images which
     ignores staging entirely once a real Dream folder has its own
-    image. Lets the web UI show "current (rendered)" and "new (staged,
-    not rendered yet)" as two distinct thumbnails instead of one
-    resolved image silently winning, so a human can compare before
-    deciding whether the staged replacement is actually better. Returns
-    None if this slot has nothing staged."""
+    image. resolve_slot_image_lenient puts a staged file ahead of the
+    folder's own (it is the one the next render uses). Returns None if
+    this slot has nothing staged."""
     if slot not in IMAGE_SLOT_STEMS:
         return None
     updir = uploaded_images_dir(number)
@@ -4134,9 +4212,14 @@ def delete_slot_image(number, slot):
         return False
     spec = json.loads(spec_path.read_text(encoding="utf-8"))
     workflow = spec.get("workflow") or ""
-    path = resolve_slot_image_lenient(number, workflow, slot)
     changed = False
-    if path and path.exists():
+    # A slot can have a staged copy AND the folder's own file; to the
+    # human they are one picture, so delete until nothing is left --
+    # deleting only the staged one would bring the older picture back.
+    for _ in range(4):
+        path = resolve_slot_image_lenient(number, workflow, slot)
+        if not (path and path.exists()):
+            break
         path.unlink()
         changed = True
     field = {"image": "image_path", "first": "fml2v_first_image",
@@ -4193,42 +4276,41 @@ def generate_reference_image_to_slot(number, slot, query, scene_prompt=None):
         data = tmp_path.read_bytes()
     finally:
         tmp_path.unlink(missing_ok=True)
-    path = save_uploaded_image(number, slot, data, ".png")
+    path = replace_slot_image(number, slot, data, ".png")
     model = load_config().get("gemini_model") or gemini_image.MODEL
     return {"path": str(path), "query": query, "model": model}
 
 
 def generate_keyframe_image_to_slot(number, workflow, slot, prompt_text):
-    """The manage table's "Generate new" button for a keyframe IMAGE (as
-    opposed to the prompt TEXT written by write_row_keyframes) -- one
-    on-demand candidate, staged the exact same way
-    generate_reference_image_to_slot (Gemini "Online photo") and manual
-    uploads both already are, via save_uploaded_image -- so the result
-    shows up in the same Current/New comparison, never touching the
-    active image until the human deletes or replaces it. Local-vs-Gemini
-    for this slot follows config.json's kf_backend, the same decision a
-    real render makes (see generate_dream.generate_one_keyframe_candidate)
-    -- never a per-click override, so this can't drift from what Render/
+    """Manage's "Generate now" for one keyframe slot: one new picture from
+    the slot's prompt, which REPLACES the slot's picture (replace_slot_image
+    -- what is visible is what the next render uses). Local-vs-Gemini for
+    this slot follows config.json's kf_backend, the same decision a real
+    render makes (see generate_dream.generate_one_keyframe_candidate) --
+    never a per-click override, so this can't drift from what Render/
     Rework would actually produce for this role.
 
-    slot 'image'/'first': no prerequisite. slot 'middle'/'last': the
-    first-frame image must already exist (it's the I2I/image-edit base
-    either way) -- raises SystemExit with a clear message if not, rather
-    than silently generating from nothing."""
+    The reference picture, as the human set it out (2026-12-18): the
+    slot's own current picture if it has one; otherwise, for middle/last,
+    the first frame; a first frame with no picture yet is drawn from its
+    prompt alone. middle/last always need a first frame to exist (the web
+    UI generates the first frame before them in the same run) -- raises
+    SystemExit with a clear message if not, rather than silently
+    generating from nothing."""
     import generate_dream
     role = {"image": "first", "first": "first", "middle": "middle", "last": "last"}.get(slot)
     if role is None:
         raise SystemExit(f"[dream_step] #{number}: invalid slot {slot!r} for keyframe generation.")
 
-    first_frame_path = None
+    reference_path = resolve_slot_image_lenient(number, workflow, slot)
     if role != "first":
         first_frame_path = resolve_slot_image_lenient(number, workflow, "first")
         if first_frame_path is None:
             raise SystemExit(
-                f"[dream_step] #{number}: the '{slot}' slot needs the first-frame image "
-                f"to already exist -- it's the base every regeneration (local I2I or "
-                f"Gemini image-edit) is conditioned on.\nTO FIX: generate/upload a first "
-                f"frame for this row before regenerating '{slot}'.")
+                f"[dream_step] #{number}: the '{slot}' slot needs a first frame "
+                f"to already exist.\nTO FIX: generate or choose the first frame (F) "
+                f"before generating '{slot}'.")
+        reference_path = reference_path or first_frame_path
 
     spec_path = DATA_DIR / f"spec_{number:03d}.json"
     spec = json.loads(spec_path.read_text(encoding="utf-8")) if spec_path.exists() else {"number": number}
@@ -4236,12 +4318,12 @@ def generate_keyframe_image_to_slot(number, workflow, slot, prompt_text):
     tmp_path = DATA_DIR / f"_kf_tmp_{number}_{slot}.png"
     try:
         generate_dream.generate_one_keyframe_candidate(
-            spec, role, prompt_text, tmp_path, first_frame_path=first_frame_path)
+            spec, role, prompt_text, tmp_path, reference_path=reference_path)
         data = tmp_path.read_bytes()
     finally:
         tmp_path.unlink(missing_ok=True)
-    path = save_uploaded_image(number, slot, data, ".png")
-    return {"path": str(path)}
+    path = replace_slot_image(number, slot, data, ".png")
+    return {"path": str(path), "reference": reference_path.name if reference_path else None}
 
 
 def migrate_uploaded_images(number, spec):

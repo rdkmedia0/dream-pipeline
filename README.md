@@ -45,7 +45,10 @@ GitHub are welcome but may not get a response. See [LICENSE](LICENSE)
 
 **Manage table** — edit every video's title, premise, prompts, tags, and
 reference images in one grid. Bulk-select rows for AI content generation
-or rendering, with per-row status at a glance.
+or rendering, with per-row status at a glance. "Save text" stores what
+you typed without calling the AI or rendering. Each picture slot holds one
+picture, the one the next render uses: choosing a file replaces it, and
+ticking F, M or L and pressing "Generate now" draws new ones, F first.
 
 ![Manage table](docs/screenshots/manage-table.png)
 

@@ -683,6 +683,9 @@ pre {
 .mf-slot { display: flex; flex-direction: column; gap: 0.3rem; margin-bottom: 0.6rem; }
 .mf-slot:last-child { margin-bottom: 0; }
 .mf-slot textarea { width: 100%; box-sizing: border-box; }
+/* The Generate tick under each picture: the box at its own size with
+   its label beside it, not stretched to the column like other inputs. */
+.mf-slot .mf-gen-tick { width: auto; display: inline-block; flex: none; margin: 0; }
 
 /* subtle themed scrollbars (webkit only -- harmless no-op elsewhere) */
 ::-webkit-scrollbar { width: 10px; height: 10px; }
