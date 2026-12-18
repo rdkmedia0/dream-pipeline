@@ -4680,6 +4680,93 @@ def _first_free_number_after(number, taken):
     return n
 
 
+def _renumber_source(folder_name, location):
+    """The checks on the video itself, shared by renumber_positions and
+    renumber_media_folder. Returns (label, folder path, old number,
+    title from the folder name)."""
+    label = get_episode_label()
+    src = _resolve_media_folder(folder_name, location)
+    m = re.match(rf"^{re.escape(label)} #(\d+) (.+)$", folder_name)
+    if not m:
+        raise SystemExit(f"[dream_step] {folder_name!r} isn't named '{label} #N title', "
+                          f"so it has no number to change")
+    old_number, title = int(m.group(1)), m.group(2)
+    old_spec = load_json(DATA_DIR / f"spec_{old_number:03d}.json", {})
+    if not old_spec or render_folder_name(label, old_number, old_spec.get("title", "")) == folder_name:
+        raise SystemExit(
+            f"[dream_step] #{old_number} still belongs to {title!r}, so renumbering it would "
+            f"leave a gap at #{old_number}. Only a video whose number has been given to "
+            f"another Tale can be renumbered.")
+    return label, src, old_number, title
+
+
+def _concept_titles():
+    """{number: title} from the master concept list's 'Tale #N: TITLE —
+    premise' lines (the shape sync_master_list_entry writes)."""
+    path = find_concept_list_path()
+    if not path.exists():
+        return {}
+    titles = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        m = re.match(r"^Tale #(\d+):\s*(.*)$", line)
+        if m:
+            titles[int(m.group(1))] = re.split(r"\s+[—–-]\s+", m.group(2), maxsplit=1)[0].strip()
+    return titles
+
+
+def _spec_numbers():
+    numbers = set()
+    for p in DATA_DIR.glob("spec_*.json"):
+        m = re.match(r"^spec_(\d+)\.json$", p.name)
+        if m:
+            numbers.add(int(m.group(1)))
+    return numbers
+
+
+def plan_end_number(videos=None):
+    """The number a new row added at the end of the plan gets: one past
+    the highest number that has a script, a concept-list line, a line in
+    the video list or a video. Numbers are publish dates, so anything
+    past this would leave a gap."""
+    videos = list_media_folders(None) if videos is None else videos
+    used = (_spec_numbers() | set(_concept_titles())
+            | {e.get("number") for e in _index_lines() if isinstance(e.get("number"), int)}
+            | {e["number"] for e in videos if e["number"] is not None})
+    return max(used, default=0) + 1
+
+
+def renumber_positions(folder_name, location):
+    """Where a video can be renumbered to, for the web UI to offer: every
+    row with a script (or concept-list line) and no video, whose script
+    it would replace, and the end of the plan, where it would be added as
+    a new row. A row that was uploaded or has pictures waiting in Manage
+    is listed with the reason it can't be used, so the choice isn't a
+    mystery. 'suggested' is the first usable row after the video's own
+    number (filling the plan rather than growing it), else the end."""
+    _, _, old_number, title = _renumber_source(folder_name, location)
+    videos = list_media_folders(None)
+    taken = {e["number"] for e in videos if e["number"] is not None}
+    end = plan_end_number(videos)
+    published = {e.get("number") for e in _index_lines() if e.get("published")}
+    concept = _concept_titles()
+    rows = []
+    for n in sorted((_spec_numbers() | set(concept)) - taken - {old_number}):
+        if n >= end:
+            continue
+        row_title = load_json(DATA_DIR / f"spec_{n:03d}.json", {}).get("title") or concept.get(n) or ""
+        blocked = None
+        if n in published:
+            blocked = "already on YouTube"
+        else:
+            staged = [s for s in ("image", "first", "middle", "last") if staged_upload_path(n, s)]
+            if staged:
+                blocked = "pictures waiting in Manage"
+        rows.append({"number": n, "title": row_title, "blocked": blocked})
+    usable = [r["number"] for r in rows if not r["blocked"]]
+    suggested = next((n for n in usable if n > old_number), end)
+    return {"number": old_number, "title": title, "end": end, "rows": rows, "suggested": suggested}
+
+
 def renumber_media_folder(folder_name, location, new_number):
     """Give a render whose number now belongs to another Tale a free
     number. This happens when a row is re-specced with a new idea after
@@ -4692,17 +4779,14 @@ def renumber_media_folder(folder_name, location, new_number):
     matter (see replace_concept_entry): it only moves a video that no
     longer owns its number, onto a number that has no video and was
     never uploaded, so it can't open a new gap or touch anything live.
-    The target row's spec becomes this video's own script, rebuilt
-    from the video's .txt sidecar (premise from rework_history, which
-    every real render appends to); the spec it replaces is kept under
-    _data/replaced/ rather than lost. Returns a summary dict."""
-    label = get_episode_label()
-    src = _resolve_media_folder(folder_name, location)
-    m = re.match(rf"^{re.escape(label)} #(\d+) (.+)$", folder_name)
-    if not m:
-        raise SystemExit(f"[dream_step] {folder_name!r} isn't named '{label} #N title', "
-                          f"so it has no number to change")
-    old_number, title = int(m.group(1)), m.group(2)
+    The target is either a row with no video, whose script is replaced
+    by this video's own (rebuilt from the video's .txt sidecar, premise
+    from rework_history, which every real render appends to; the spec it
+    replaces is kept under _data/replaced/), or the end of the plan
+    (plan_end_number), where it is added as a new row and nothing is
+    replaced. The user picks which (renumber_positions). Returns a
+    summary dict."""
+    label, src, old_number, title = _renumber_source(folder_name, location)
     try:
         new_number = int(new_number)
     except (TypeError, ValueError):
@@ -4713,15 +4797,12 @@ def renumber_media_folder(folder_name, location, new_number):
     def folder_for(number, spec_title):
         return render_folder_name(label, number, spec_title)
 
-    old_spec = load_json(DATA_DIR / f"spec_{old_number:03d}.json", {})
-    if not old_spec or folder_for(old_number, old_spec.get("title", "")) == folder_name:
-        raise SystemExit(
-            f"[dream_step] #{old_number} still belongs to {title!r}, so renumbering it would "
-            f"leave a gap at #{old_number}. Only a video whose number has been given to "
-            f"another Tale can be renumbered.")
-
     videos = list_media_folders(None)
     taken = {e["number"] for e in videos if e["number"] is not None}
+    end = plan_end_number(videos)
+    if new_number > end:
+        raise SystemExit(f"[dream_step] #{new_number} is past the end of the plan, so it would "
+                          f"leave a gap; #{end} is the next number at the end")
     if new_number in taken:
         holder = next(e for e in videos if e["number"] == new_number)
         raise SystemExit(f"[dream_step] #{new_number} already has a video "
@@ -4769,6 +4850,11 @@ def renumber_media_folder(folder_name, location, new_number):
     kept = _keep_copy(target_spec_path, f"spec_{new_number:03d}") if target_spec_path.exists() else None
     if INDEX_PATH.exists():
         _keep_copy(INDEX_PATH, "index")
+    concept_path = find_concept_list_path()
+    if new_number in _concept_titles():
+        # Its idea's line is overwritten too, and a row can have that
+        # line without a script yet.
+        _keep_copy(concept_path, concept_path.stem)
     _rename_render_folder(src, new_folder)
 
     spec = {"title": title, "premise": premise, "workflow": workflow,
@@ -4790,9 +4876,11 @@ def renumber_media_folder(folder_name, location, new_number):
                   or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")})
     _write_index(index)
     print(f"[dream_step] renumbered {folder_name!r} -> {new_folder!r}"
-          + (f"; #{new_number}'s previous script kept at {kept}" if kept else ""), flush=True)
+          + (f"; #{new_number}'s previous script kept at {kept}" if kept
+             else " as a new row at the end of the plan" if new_number == end else ""), flush=True)
     return {"folder": new_folder, "location": location, "number": new_number,
-            "old_number": old_number, "replaced_spec": kept.name if kept else None,
+            "old_number": old_number, "added_at_end": new_number == end,
+            "replaced_spec": kept.name if kept else None,
             "replaced_title": load_json(kept, {}).get("title") if kept else None,
             "next_free": _first_free_number_after(new_number, taken | {new_number})}
 

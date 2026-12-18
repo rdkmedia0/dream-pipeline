@@ -5,8 +5,9 @@ Run from the repo root:  python -m unittest discover -s tests
 The case behind it: #141 was re-specced with a new idea after its old
 idea had already been rendered, so two videos carried #141, the old one
 with no line in the list, and only the new one could ever be uploaded.
-Renumber moves the old one onto a number with no video, taking its own
-script with it, without opening a gap or touching anything on YouTube.
+Renumber moves the old one, with its own script, onto a row with no video
+(replacing that row's script) or onto a new row at the end of the plan,
+without opening a gap or touching anything on YouTube.
 Check/sync, Rename, Delete and the render guard keep it from happening
 again.
 """
@@ -170,6 +171,42 @@ class RenumberVideoTest(ProjectFixture):
         self.assertIn(words, str(caught.exception))
         self.assertEqual(sorted(p.name for p in self.data.iterdir()), before)
         self.assertEqual(self.spec(145)["title"], "The Guinea Fowl's HOA Newsletter")
+
+    def test_offers_rows_without_a_video_and_the_end(self):
+        self.write_index([{"number": 146, "title": "x", "folder": "y", "published": True}])
+        pos = web_ui.h_renumber_positions({"project": [PROJECT], "folder": [OLD], "location": ["active"]}, None)
+        self.assertEqual(pos["end"], 147)
+        self.assertEqual(pos["rows"], [
+            {"number": 145, "title": "The Guinea Fowl's HOA Newsletter", "blocked": None},
+            {"number": 146, "title": "The Horse's Weather Complaint", "blocked": "already on YouTube"}])
+        self.assertEqual(pos["suggested"], 145)
+        self.folder("Dream #145 The Guinea Fowl's HOA Newsletter")
+        pos = ds.renumber_positions(OLD, "active")
+        self.assertEqual([r["number"] for r in pos["rows"]], [146])
+        self.assertEqual(pos["suggested"], 147)
+
+    def test_adding_at_the_end_replaces_no_script(self):
+        result = self.renumber(147)
+        self.assertTrue(result["added_at_end"])
+        self.assertIsNone(result["replaced_spec"])
+        self.assertEqual(self.spec(147)["title"], "The Pangolin's Armor Polish")
+        self.assertEqual(self.spec(145)["title"], "The Guinea Fowl's HOA Newsletter")
+        self.assertEqual(self.spec(146)["title"], "The Horse's Weather Complaint")
+        self.assertEqual(list((self.data / "replaced").glob("spec_*")), [])
+        concepts = (self.data / "concepts.md").read_text(encoding="utf-8")
+        self.assertIn("Tale #145: The Guinea Fowl's HOA Newsletter", concepts)
+        self.assertTrue(concepts.rstrip().endswith("Tale #147: The Pangolin's Armor Polish — A pangolin rolls into a ball."))
+        self.assertTrue((self.project / "Dream #147 The Pangolin's Armor Polish").is_dir())
+        self.assertEqual(ds.plan_end_number(), 148)
+
+    def test_replacing_a_row_keeps_its_concept_line(self):
+        self.renumber(145)
+        kept = list((self.data / "replaced").glob("concepts_*.md"))
+        self.assertEqual(len(kept), 1)
+        self.assertIn("Tale #145: The Guinea Fowl's HOA Newsletter", kept[0].read_text(encoding="utf-8"))
+
+    def test_refuses_a_number_past_the_end(self):
+        self.assertRefused(148, "past the end of the plan")
 
     def test_refuses_a_number_that_has_a_video(self):
         self.folder("Dream #145 The Guinea Fowl's HOA Newsletter", "reviewed")

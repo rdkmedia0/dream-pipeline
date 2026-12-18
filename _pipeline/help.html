@@ -218,6 +218,20 @@
          all present whether or not you've entered true fullscreen (the <strong>Fullscreen</strong>
          button above the player just makes the whole player fill the screen; the controls
          themselves don't change).</p>
+      <h3>Keeping videos and numbers in step</h3>
+      <p>Each number is a publish date and holds one video. If a row gets a new idea after its old
+         idea was rendered, the old video is marked <em>"#N is now …"</em> with two buttons:
+         <strong>Rename</strong> if it is the same Tale and only the title was corrected, or
+         <strong>Renumber</strong> if the row now holds another idea. Renumber lets you choose where
+         the video goes: a row with no video (its script is replaced by the video's own, and a copy
+         is kept in <code>_data/replaced/</code>), or a new row at the end of the plan, which
+         replaces nothing. The note under the choice says which before anything moves. Rows already
+         on YouTube are never offered.</p>
+      <p>A render of a number stops while another video still holds it, and says which button
+         settles it. <strong>Check video list</strong>, under the list of videos, compares the
+         tool's list of rendered videos with what is really in Active and Reviewed, and on your OK
+         fixes lines with no video and videos with no line. It never changes a line that records an
+         upload.</p>
       <h3>Review mode &amp; feedback</h3>
       <p>Toggling <strong>Review mode</strong> on shows a feedback box under the video — off by
          default so it doesn't take up space during ordinary viewing, and it stays on as you step

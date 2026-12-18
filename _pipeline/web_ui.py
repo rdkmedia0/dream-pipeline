@@ -1300,6 +1300,11 @@ def h_renumber_video(qs, body):
     return result
 
 
+def h_renumber_positions(qs, body):
+    _project_from_qs(qs)
+    return ds.renumber_positions(qs.get("folder", [""])[0], qs.get("location", ["active"])[0])
+
+
 def h_retitle_video(qs, body):
     _project_from_body(body)
     return ds.retitle_media_folder(body["folder"], body["location"])
@@ -2481,6 +2486,7 @@ ROUTES = {
     ("POST", "/api/videos/move"): h_move_video,
     ("POST", "/api/videos/delete"): h_delete_video,
     ("POST", "/api/videos/renumber"): h_renumber_video,
+    ("GET", "/api/videos/renumber-positions"): h_renumber_positions,
     ("POST", "/api/videos/retitle"): h_retitle_video,
     ("GET", "/api/videos/check"): h_check_video_list,
     ("POST", "/api/videos/sync"): h_sync_video_list,
@@ -2863,7 +2869,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.2.0</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.2.1</span></h1>
   <div class="w-auto row">
     <button onclick="openHelp()">&#128214; Help</button>
     <button onclick="openSettings()">&#9881; Settings</button>
@@ -5132,7 +5138,7 @@ function renderPlayerCard() {
       <button data-action="move">${sel.location === 'active' ? '&rarr; Move to Reviewed' : '&rarr; Move to Active'}</button>
       <button data-action="feedback">Provide feedback</button>
       ${selectedVideo() && selectedVideo().number_owner ? `<button data-action="retitle" title="Same Tale, corrected title: rename this video to the row's title">Rename</button>
-      <button data-action="renumber" title="The row now holds another idea: give this video a free number">Renumber</button>` : ''}
+      <button data-action="renumber" title="The row now holds another idea: give this video a row with no video, or a new row at the end">Renumber</button>` : ''}
       <button data-action="delete">Delete</button>
     </div>
     ${selectedVideo() && selectedVideo().number_owner ? `<p class="muted text-sm">#${selectedVideo().number}'s row is now titled ${esc(selectedVideo().number_owner)}, so this video can't be uploaded or rendered again under it. Rename it if it is the same Tale with a corrected title; Renumber it if the row now holds another idea.</p>` : ''}` : '';
@@ -5502,34 +5508,94 @@ function selectedVideo() {
 // suggested number is the first one after it with no video, which is
 // what fills a gap in the publishing order; the server re-checks every
 // rule (no video there, never uploaded) and keeps the script it replaces.
+// The page-foot counts after a change to the video list. Only those two
+// lines, not renderMenu: that rebuilds the whole page and would throw
+// away unsaved edits in the Manage table.
+async function refreshStatusCounts() {
+  try {
+    const s = state.status = await api('GET', `/api/status?project=${encodeURIComponent(state.project)}`);
+    const counts = document.getElementById('status-counts');
+    if (counts) counts.textContent = `specs: ${fmtRanges(s.specced)} | rendered: ${fmtRanges(s.rendered)} | uploaded: ${fmtRanges(s.uploaded)}`;
+    const list = document.getElementById('concept-list-stats');
+    if (list) list.textContent = `${s.concept_list_path} (${s.concept_list_total} entries, ${s.concept_list_remaining} remaining)`;
+  } catch (e) { /* the next full render shows them */ }
+}
+
+// Renumber: the user picks where the video goes -- a row with no video,
+// whose script it replaces, or a new row at the end of the plan -- and
+// the note under the picker says which before anything moves
+// (dream_step.renumber_positions lists them; the server checks again).
 async function renumberVideo(folder, location) {
   const v = selectedVideo();
   if (!v) return;
-  const taken = new Set((state.videos || []).map(x => x.number).filter(n => n != null));
-  let suggestion = v.number + 1;
-  while (taken.has(suggestion)) suggestion++;
-  const answer = await promptModal(
-    `New number for "${v.title}"? #${v.number} now belongs to ${v.number_owner}.\n\n` +
-    `#${suggestion} is the first number after it with no video.`, '', String(suggestion));
-  if (answer == null) return;
-  const text = String(answer).trim();
-  const number = parseInt(text, 10);
-  if (!/^\d+$/.test(text) || number < 1) { alert(`"${text}" is not a number.`); return; }
-  let target = null;
+  let pos;
   try {
-    const r = await api('GET', `/api/manage-rows?project=${encodeURIComponent(state.project)}&numbers=${number}`);
-    target = r.rows && r.rows[0];
-  } catch (e) { /* the server checks again either way */ }
-  const replaces = target && target.exists
-    ? `Row #${number}'s script, ${target.title}, will be replaced by this video's own script, read from its .txt file. A copy of the old script is kept.`
-    : `Row #${number} gets this video's own script, read from its .txt file.`;
-  if (!await confirmModal(`Give "${v.title}" number #${number}?\n\n${replaces}\n\nThe video and its files are renamed to #${number}. Nothing is uploaded.`)) return;
+    pos = await api('GET', `/api/videos/renumber-positions?project=${encodeURIComponent(state.project)}` +
+      `&folder=${encodeURIComponent(folder)}&location=${encodeURIComponent(location)}`);
+  } catch (e) { alert(e.message); return; }
+  const number = await renumberPositionModal(v, pos);
+  if (number == null) return;
   try {
     const r = await api('POST', '/api/videos/renumber', { project: state.project, folder, location, number });
     state.selected = { folder: r.folder, location: r.location, video_file: `${r.folder}.mp4` };
     state.playerHtml = null;
     renderSidebar();
+    await refreshStatusCounts();
+    await noticeModal(`"${v.title}" is now #${r.number}.` + (r.added_at_end
+      ? ' It was added at the end of the plan.'
+      : r.replaced_spec ? ` Row #${r.number}'s old script, ${r.replaced_title}, is kept as _data/replaced/${r.replaced_spec}.` : ''));
   } catch (e) { alert(e.message); }
+}
+
+function renumberPositionModal(v, pos) {
+  return new Promise((resolve) => {
+    const overlay = document.createElement('div');
+    overlay.className = 'mf-confirm-overlay';
+    const rowOptions = pos.rows.map(r =>
+      `<option value="${r.number}"${r.blocked ? ' disabled' : ''}>#${r.number} ${esc(r.title || '(no title)')}${r.blocked ? ` (${esc(r.blocked)})` : ''}</option>`).join('');
+    overlay.innerHTML = `
+      <div class="card mf-confirm-card">
+        <p class="mf-confirm-message">${esc(`#${v.number} now belongs to ${v.number_owner}. Choose a number for "${v.title}".`)}</p>
+        <label for="renumber-position">New number</label>
+        <select id="renumber-position" class="w-full">
+          ${pos.rows.length ? `<optgroup label="Replace the script of a row with no video">${rowOptions}</optgroup>` : ''}
+          <optgroup label="Add a new row at the end of the plan">
+            <option value="${pos.end}">#${pos.end}, after #${pos.end - 1}</option>
+          </optgroup>
+        </select>
+        <p id="renumber-note" class="mf-choice-note"></p>
+        <div class="mt-5 row row-end">
+          <button type="button" id="renumber-cancel">Cancel</button>
+          <button type="button" id="renumber-ok" class="btn-primary"></button>
+        </div>
+      </div>`;
+    document.body.appendChild(overlay);
+    const select = overlay.querySelector('#renumber-position');
+    const note = overlay.querySelector('#renumber-note');
+    const ok = overlay.querySelector('#renumber-ok');
+    select.value = String(pos.suggested);
+    const describe = () => {
+      const n = Number(select.value);
+      const row = pos.rows.find(r => r.number === n);
+      const moves = `The video and its files are renamed to #${n}, and its own script, read from its .txt file, becomes row #${n}'s. Nothing is uploaded.`;
+      if (row) {
+        note.textContent = `This replaces row #${n}'s script, ${row.title || '(no title)'}. That idea leaves the plan; a copy of its script is kept in _data/replaced/.\n\n${moves}`;
+        note.classList.add('is-warn');
+        ok.textContent = `Replace #${n}`;
+      } else {
+        note.textContent = `This adds #${n} as a new row at the end of the plan. No script is replaced; the plan grows by one Tale.\n\n${moves}`;
+        note.classList.remove('is-warn');
+        ok.textContent = `Add as #${n}`;
+      }
+    };
+    describe();
+    select.addEventListener('change', describe);
+    const finish = (result) => { overlay.remove(); resolve(result); };
+    ok.onclick = () => finish(Number(select.value));
+    overlay.querySelector('#renumber-cancel').onclick = () => finish(null);
+    overlay.onclick = (ev) => { if (ev.target === overlay) finish(null); };
+    select.focus();
+  });
 }
 
 async function retitleVideo(folder, location) {
@@ -5573,11 +5639,7 @@ async function checkVideoList() {
     const done = await api('POST', '/api/videos/sync', { project: state.project });
     await noticeModal(`Fixed ${done.changed} line${done.changed === 1 ? '' : 's'}.` + (done.kept ? ` The old list is kept as _data/replaced/${done.kept}.` : ''));
     renderSidebar();
-    // Only the counts line, not renderMenu: that rebuilds the whole page
-    // and would throw away unsaved edits in the Manage table.
-    state.status = await api('GET', `/api/status?project=${encodeURIComponent(state.project)}`);
-    const counts = document.getElementById('status-counts');
-    if (counts) counts.textContent = `specs: ${fmtRanges(state.status.specced)} | rendered: ${fmtRanges(state.status.rendered)} | uploaded: ${fmtRanges(state.status.uploaded)}`;
+    await refreshStatusCounts();
   } catch (e) { alert(e.message); }
 }
 
