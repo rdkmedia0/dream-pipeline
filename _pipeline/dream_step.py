@@ -3280,8 +3280,15 @@ def do_write_spec(number, spec_json_str, allow_custom_beats=False, positive_prom
     spec = _validate_and_normalize_spec(number, spec, allow_custom_beats, positive_prompt_is_human)
 
     spec_path = DATA_DIR / f"spec_{number:03d}.json"
+    old_title = load_json(spec_path, {}).get("title")
     spec_path.write_text(json.dumps(spec, indent=2), encoding="utf-8")
     print(f"[dream_step] wrote {spec_path}", flush=True)
+    if old_title and old_title != spec.get("title"):
+        old_folder = render_folder_name(get_episode_label(), number, old_title)
+        if any((base / old_folder).is_dir() for base in (DREAMS_ROOT, DREAMS_ROOT / "Reviewed")):
+            print(f"[dream_step] NOTE: #{number}'s video is still named {old_folder!r}. In Videos, "
+                  f"Rename it if this is the same Tale, or Renumber it if this is a new idea; "
+                  f"#{number} can't be rendered again until then.", flush=True)
     sync_master_list_entry(number, spec.get("title"), spec.get("premise"))
 
 
@@ -4458,6 +4465,16 @@ def get_episode_label():
     return "Dream"
 
 
+def render_folder_name(label, number, title):
+    """The '<label> #N <title>' folder a render of this title lands in --
+    the same rule as generate_dream.sanitize_filename, which names it.
+    Kept as a copy (like get_episode_label) because importing
+    generate_dream pulls in PyAV, and listing videos must not need that;
+    tests/test_renumber_video.py checks the two still agree."""
+    out = "".join(c for c in f"{label} #{number} {title}" if c not in '<>:"/\\|?*')
+    return out.strip().rstrip(".") or "untitled"
+
+
 def existing_dream_folders(number):
     """All '<label> #N <title>' folders on disk for this number -- normally
     there should be at most one, since a same-titled render overwrites its
@@ -4480,6 +4497,19 @@ def list_media_folders(project_name):
     label = get_episode_label()
     pattern = re.compile(rf"^{re.escape(label)} #(\d+) (.+)$")
     entries = []
+    spec_titles = {}
+
+    def number_owner(number, folder_name):
+        """The title of the Tale that now owns this number, when it isn't
+        the one in this folder -- the case renumber_media_folder exists
+        for. None when the spec matches, or there is no spec to compare."""
+        if number not in spec_titles:
+            spec_titles[number] = load_json(DATA_DIR / f"spec_{number:03d}.json", {}).get("title")
+        owner = spec_titles[number]
+        if not owner or render_folder_name(label, number, owner) == folder_name:
+            return None
+        return owner
+
     for location, base in (("active", DREAMS_ROOT), ("reviewed", DREAMS_ROOT / "Reviewed")):
         if not base.is_dir():
             continue
@@ -4513,6 +4543,7 @@ def list_media_folders(project_name):
                 "number": number,
                 "title": title,
                 "video_file": video_file,
+                "number_owner": number_owner(number, folder.name) if number is not None else None,
             })
     entries.sort(key=lambda e: (e["number"] is None, e["number"] or 0, e["title"]))
     return entries
@@ -4566,12 +4597,346 @@ def move_media_folder(folder_name, from_location, to_location):
     return dest
 
 
+_SIDECAR_HEADERS = ("POSITIVE PROMPT", "NEGATIVE PROMPT",
+                    "KEYFRAME IMAGE PROMPTS (first/middle/last stills)",
+                    "DESCRIPTION", "TAGS")
+
+
+def parse_render_sidecar(text):
+    """The '<folder>.txt' generate_dream.write_txt leaves next to every
+    render -> {"positive_prompt", "negative_prompt", "description",
+    "tags", and "fml2v_keyframe_prompts" when it had them}. It is the
+    only record of what a video was made from once its number's spec
+    has been given to another Tale, which is exactly when renumbering
+    needs it. Headers are matched in write_txt's own order, each at the
+    start of a line, so a prompt that merely mentions "TAGS:" mid-line
+    can't cut a section short."""
+    found, pos = [], 0
+    for header in _SIDECAR_HEADERS:
+        m = re.compile(rf"(?m)^{re.escape(header)}:\n").search(text, pos)
+        if m:
+            found.append((header, m.start(), m.end()))
+            pos = m.end()
+    sections = {}
+    for i, (header, _start, end) in enumerate(found):
+        stop = found[i + 1][1] if i + 1 < len(found) else len(text)
+        sections[header] = text[end:stop].strip()
+    out = {"positive_prompt": sections.get("POSITIVE PROMPT", ""),
+           "negative_prompt": sections.get("NEGATIVE PROMPT", ""),
+           "description": sections.get("DESCRIPTION", ""),
+           "tags": sections.get("TAGS", "")}
+    kf_text = sections.get(_SIDECAR_HEADERS[2])
+    if kf_text:
+        kf = {}
+        for role in ("first", "middle", "last"):
+            m = re.search(rf"(?ms)^{role.capitalize()}: (.*?)(?=^\w+: |\Z)", kf_text)
+            kf[role] = m.group(1).strip() if m else ""
+        if all(kf.values()):
+            out["fml2v_keyframe_prompts"] = kf
+    return out
+
+
+def _index_lines():
+    return [e for e in load_json(INDEX_PATH, []) if isinstance(e, dict)]
+
+
+def _write_index(index):
+    index.sort(key=lambda e: e.get("number") or 0)
+    INDEX_PATH.write_text(json.dumps(index, indent=2), encoding="utf-8")
+
+
+def _keep_copy(path, stem):
+    """Copy a data file into _data/replaced/ before changing it, so a fix
+    to the video list or a row's script can always be undone by hand."""
+    replaced_dir = DATA_DIR / "replaced"
+    replaced_dir.mkdir(exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    dest = replaced_dir / f"{stem}_{stamp}{path.suffix}"
+    shutil.copy2(path, dest)
+    return dest
+
+
+def _rename_render_folder(src, new_folder):
+    """Rename a render folder and every file in it named after the folder
+    (the .mp4 and .txt) -- generate_dream names them that way, and upload
+    looks for '<folder>/<folder>.mp4'. Refuses if the new name is taken in
+    either location, so it can never merge two videos."""
+    for base in (DREAMS_ROOT, DREAMS_ROOT / "Reviewed"):
+        if (base / new_folder).exists():
+            raise SystemExit(f"[dream_step] a video named {new_folder!r} already exists")
+    old = src.name
+    for p in src.iterdir():
+        if p.is_file() and p.name.startswith(old):
+            p.rename(src / (new_folder + p.name[len(old):]))
+    dest = src.parent / new_folder
+    src.rename(dest)
+    return dest
+
+
+def _first_free_number_after(number, taken):
+    n = number + 1
+    while n in taken:
+        n += 1
+    return n
+
+
+def renumber_media_folder(folder_name, location, new_number):
+    """Give a render whose number now belongs to another Tale a free
+    number. This happens when a row is re-specced with a new idea after
+    its old idea was already rendered: the new render gets its own
+    folder, and the old one stays behind under the same number (see
+    existing_dream_folders' docstring) -- two videos, one number, and
+    upload can only ever find the one whose title matches the spec.
+
+    Deliberately narrow, because numbers are publish dates and gaps
+    matter (see replace_concept_entry): it only moves a video that no
+    longer owns its number, onto a number that has no video and was
+    never uploaded, so it can't open a new gap or touch anything live.
+    The target row's spec becomes this video's own script, rebuilt
+    from the video's .txt sidecar (premise from rework_history, which
+    every real render appends to); the spec it replaces is kept under
+    _data/replaced/ rather than lost. Returns a summary dict."""
+    label = get_episode_label()
+    src = _resolve_media_folder(folder_name, location)
+    m = re.match(rf"^{re.escape(label)} #(\d+) (.+)$", folder_name)
+    if not m:
+        raise SystemExit(f"[dream_step] {folder_name!r} isn't named '{label} #N title', "
+                          f"so it has no number to change")
+    old_number, title = int(m.group(1)), m.group(2)
+    try:
+        new_number = int(new_number)
+    except (TypeError, ValueError):
+        raise SystemExit(f"[dream_step] new number must be a whole number, got {new_number!r}")
+    if new_number < 1 or new_number == old_number:
+        raise SystemExit(f"[dream_step] #{new_number} is not a different, valid number")
+
+    def folder_for(number, spec_title):
+        return render_folder_name(label, number, spec_title)
+
+    old_spec = load_json(DATA_DIR / f"spec_{old_number:03d}.json", {})
+    if not old_spec or folder_for(old_number, old_spec.get("title", "")) == folder_name:
+        raise SystemExit(
+            f"[dream_step] #{old_number} still belongs to {title!r}, so renumbering it would "
+            f"leave a gap at #{old_number}. Only a video whose number has been given to "
+            f"another Tale can be renumbered.")
+
+    videos = list_media_folders(None)
+    taken = {e["number"] for e in videos if e["number"] is not None}
+    if new_number in taken:
+        holder = next(e for e in videos if e["number"] == new_number)
+        raise SystemExit(f"[dream_step] #{new_number} already has a video "
+                          f"({holder['folder']!r} in {holder['location']})")
+    index = load_json(INDEX_PATH, [])
+    target_entry = next((e for e in index if isinstance(e, dict) and e.get("number") == new_number), None)
+    if target_entry and target_entry.get("published"):
+        raise SystemExit(f"[dream_step] #{new_number} is already on YouTube")
+    source_entry = next((e for e in index if isinstance(e, dict) and e.get("number") == old_number
+                         and e.get("folder") == folder_name), None)
+    if source_entry and source_entry.get("published"):
+        raise SystemExit(f"[dream_step] {folder_name!r} is already on YouTube as #{old_number}")
+    staged = [s for s in ("image", "first", "middle", "last") if staged_upload_path(new_number, s)]
+    if staged:
+        raise SystemExit(f"[dream_step] #{new_number} has pictures waiting in its "
+                          f"{', '.join(staged)} slot(s); clear them in Manage first")
+
+    sidecar_path = src / f"{folder_name}.txt"
+    script = parse_render_sidecar(sidecar_path.read_text(encoding="utf-8")) if sidecar_path.is_file() else {}
+    missing = [f for f in ("positive_prompt", "description", "tags") if not script.get(f)]
+    if missing:
+        raise SystemExit(f"[dream_step] {folder_name!r} has no readable {sidecar_path.name} "
+                          f"(missing: {', '.join(missing)}), so its script can't be rebuilt")
+    # The folder name has the title with filename-unsafe characters
+    # stripped; the render's own history entry still has it as written.
+    renders = [h for h in load_json(HISTORY_PATH, []) if isinstance(h, dict)
+               and h.get("number") == old_number and folder_for(old_number, h.get("title", "")) == folder_name]
+    if renders:
+        title = renders[-1]["title"]
+    premise = (renders[-1].get("premise") if renders else "") or script["description"]
+    images = [p for p in src.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS]
+    if any(p.stem in ("1", "2", "3") for p in images):
+        workflow = "fml2v"
+    elif any(not p.name.startswith("_") for p in images):
+        workflow = "i2v"
+    else:
+        workflow = "fp8_t2v"
+
+    new_folder = folder_for(new_number, title)
+    for base in (DREAMS_ROOT, DREAMS_ROOT / "Reviewed"):
+        if (base / new_folder).exists():
+            raise SystemExit(f"[dream_step] a video named {new_folder!r} already exists")
+    # Keep what's being replaced before anything moves.
+    target_spec_path = DATA_DIR / f"spec_{new_number:03d}.json"
+    kept = _keep_copy(target_spec_path, f"spec_{new_number:03d}") if target_spec_path.exists() else None
+    if INDEX_PATH.exists():
+        _keep_copy(INDEX_PATH, "index")
+    _rename_render_folder(src, new_folder)
+
+    spec = {"title": title, "premise": premise, "workflow": workflow,
+            "positive_prompt": script["positive_prompt"],
+            "negative_prompt": script["negative_prompt"],
+            "description": script["description"], "tags": script["tags"]}
+    if workflow == "fml2v" and "fml2v_keyframe_prompts" in script:
+        spec["fml2v_keyframe_prompts"] = script["fml2v_keyframe_prompts"]
+    # allow_custom_beats: this is the script the video was really made
+    # from, so it is recorded as it was, not checked against today's rules.
+    do_write_spec(new_number, json.dumps(spec), allow_custom_beats=True)
+
+    index = [e for e in index if not (isinstance(e, dict) and (
+        e.get("number") == new_number or (e.get("number") == old_number and e.get("folder") == folder_name)))]
+    index.append({"number": new_number, "title": title, "folder": new_folder, "published": False,
+                  "premise": premise, "workflow": workflow,
+                  "seeds": (source_entry or {}).get("seeds"),
+                  "created_at": (source_entry or {}).get("created_at")
+                  or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")})
+    _write_index(index)
+    print(f"[dream_step] renumbered {folder_name!r} -> {new_folder!r}"
+          + (f"; #{new_number}'s previous script kept at {kept}" if kept else ""), flush=True)
+    return {"folder": new_folder, "location": location, "number": new_number,
+            "old_number": old_number, "replaced_spec": kept.name if kept else None,
+            "replaced_title": load_json(kept, {}).get("title") if kept else None,
+            "next_free": _first_free_number_after(new_number, taken | {new_number})}
+
+
+def retitle_media_folder(folder_name, location):
+    """Rename a video to its row's current title, for when the title was
+    corrected but it is still the same Tale. Without this, a title change
+    in Manage leaves the video under its old name, where upload can't find
+    it and the next render of the number leaves it behind as a second
+    video (see render_blockers). For a row that now holds a different
+    idea, renumber_media_folder is the right fix instead -- the web UI
+    asks which one it is. Moves the video list's line along with it."""
+    label = get_episode_label()
+    src = _resolve_media_folder(folder_name, location)
+    m = re.match(rf"^{re.escape(label)} #(\d+) (.+)$", folder_name)
+    if not m:
+        raise SystemExit(f"[dream_step] {folder_name!r} isn't named '{label} #N title'")
+    number = int(m.group(1))
+    title = load_json(DATA_DIR / f"spec_{number:03d}.json", {}).get("title")
+    if not title:
+        raise SystemExit(f"[dream_step] #{number} has no script, so there is no title to rename it to")
+    new_folder = render_folder_name(label, number, title)
+    if new_folder == folder_name:
+        raise SystemExit(f"[dream_step] {folder_name!r} already has #{number}'s title")
+    if INDEX_PATH.exists():
+        _keep_copy(INDEX_PATH, "index")
+    _rename_render_folder(src, new_folder)
+    index = _index_lines()
+    for e in index:
+        if e.get("number") == number and e.get("folder") == folder_name:
+            e["folder"], e["title"] = new_folder, title
+    _write_index(index)
+    print(f"[dream_step] renamed {folder_name!r} -> {new_folder!r}", flush=True)
+    return {"folder": new_folder, "location": location, "number": number}
+
+
+def check_video_list():
+    """Compare the video list (index.json: one line per rendered number,
+    which status, Manage's "rendered" badges, Render's "all not yet
+    rendered" and upload all read) with the videos really in Active and
+    Reviewed. The two drifted apart on ChatAiMals without anyone noticing:
+    19 numbers listed as rendered with no video, and three old videos with
+    no line at all. Read-only; sync_video_list applies the safe fixes.
+
+    Groups: listed_no_video and video_no_line are fixable; the rest need a
+    human's choice in Videos (uploaded_no_video is only reported -- that
+    line holds the YouTube link and must never be dropped)."""
+    videos = [v for v in list_media_folders(None) if v["number"] is not None]
+    own = {}
+    report = {"listed_no_video": [], "video_no_line": [], "uploaded_no_video": [],
+              "number_taken": [], "same_name_twice": []}
+    for v in videos:
+        if v["number_owner"]:
+            report["number_taken"].append({"number": v["number"], "folder": v["folder"],
+                                           "location": v["location"], "owner": v["number_owner"]})
+        else:
+            own.setdefault(v["number"], []).append(v)
+    lines = {e["number"]: e for e in _index_lines() if e.get("number") is not None}
+    for n, line in sorted(lines.items()):
+        if n not in own:
+            group = "uploaded_no_video" if line.get("published") else "listed_no_video"
+            report[group].append({"number": n, "title": line.get("title", ""), "folder": line.get("folder", "")})
+    for n, vs in sorted(own.items()):
+        if len(vs) > 1:
+            report["same_name_twice"].append({"number": n, "folder": vs[0]["folder"],
+                                              "locations": [v["location"] for v in vs]})
+        line = lines.get(n)
+        if not line or (line.get("folder") != vs[0]["folder"] and not line.get("published")):
+            report["video_no_line"].append({"number": n, "folder": vs[0]["folder"], "location": vs[0]["location"],
+                                            "line_folder": line.get("folder") if line else None})
+    report["fixable"] = len(report["listed_no_video"]) + len(report["video_no_line"])
+    return report
+
+
+def sync_video_list():
+    """Apply the fixes check_video_list marks as safe: drop lines for
+    numbers with no video, and write lines for videos that have none (or
+    whose line names another folder). Never touches a line that records a
+    YouTube upload. Keeps a copy of the old list in _data/replaced/."""
+    report = check_video_list()
+    if not report["fixable"]:
+        return {"changed": 0, "kept": None, "report": report}
+    kept = _keep_copy(INDEX_PATH, "index") if INDEX_PATH.exists() else None
+    drop = {e["number"] for e in report["listed_no_video"]}
+    add = {e["number"]: e for e in report["video_no_line"]}
+    index = [e for e in _index_lines()
+             if e.get("published") or e.get("number") not in drop | set(add)]
+    for n, v in sorted(add.items()):
+        spec = load_json(DATA_DIR / f"spec_{n:03d}.json", {})
+        folder = _media_base(v["location"]) / v["folder"]
+        mp4 = folder / f"{v['folder']}.mp4"
+        made = datetime.fromtimestamp((mp4 if mp4.exists() else folder).stat().st_mtime)
+        index.append({"number": n, "title": spec.get("title") or v["folder"].split(" ", 2)[-1],
+                      "folder": v["folder"], "published": False, "premise": spec.get("premise", ""),
+                      "workflow": spec.get("workflow"), "seeds": None,
+                      "created_at": made.strftime("%Y-%m-%dT%H:%M:%S")})
+    _write_index(index)
+    print(f"[dream_step] video list: dropped {len(drop)} line(s) with no video, wrote {len(add)} "
+          f"line(s) for videos" + (f"; old list kept at {kept}" if kept else ""), flush=True)
+    return {"changed": len(drop) + len(add), "kept": kept.name if kept else None, "report": check_video_list()}
+
+
+def render_blockers(number, spec):
+    """Why rendering #number now would leave two videos under one number,
+    the older one with no line in the video list -- exactly how the old
+    #141-143 were left behind when those rows got new ideas. A render
+    writes to Active under the current title, so any other video of this
+    number must be dealt with first: one under another title (Rename,
+    Renumber or Delete it in Videos), or this Tale's own video sitting in
+    Reviewed (move it back to Active, so the new render replaces it)."""
+    expected = render_folder_name(get_episode_label(), number, spec.get("title", ""))
+    reasons = []
+    for v in list_media_folders(None):
+        if v["number"] != number:
+            continue
+        where = "Active" if v["location"] == "active" else "Reviewed"
+        if v["folder"] != expected:
+            reasons.append(f"{v['folder']!r} in {where} is a video of another title under #{number}. "
+                           f"In Videos, Rename it if it is the same Tale, Renumber it if it is another "
+                           f"idea, or Delete it.")
+        elif v["location"] == "reviewed":
+            reasons.append("its video is in Reviewed. Move it back to Active first, so the new render "
+                           "replaces it instead of sitting next to it.")
+    return reasons
+
+
 def delete_media_folder(folder_name, location):
     """Permanently delete a render folder (and everything in it -- the
     .mp4, its .txt sidecar, any reference images). No undo; the web UI is
-    expected to confirm with the human before calling this."""
+    expected to confirm with the human before calling this.
+
+    Also drops the video's line from the video list, unless that line
+    records a YouTube upload (it holds the video's link) or a same-named
+    copy is still in the other location. A deleted video's line left
+    behind made the tool count the number as rendered from then on."""
     path = _resolve_media_folder(folder_name, location)
     shutil.rmtree(path)
+    other = _media_base("reviewed" if location == "active" else "active") / folder_name
+    if other.is_dir() or not INDEX_PATH.exists():
+        return
+    index = _index_lines()
+    kept = [e for e in index if e.get("published") or e.get("folder") != folder_name]
+    if len(kept) != len(index):
+        _write_index(kept)
 
 
 def record_history(number, event_type):
@@ -4671,6 +5036,11 @@ def run_render(number, event_type, randomize_seeds=False, verbose=False, cancel_
     mistook for the cancel "hanging" (2026-08-12)."""
     spec_path = DATA_DIR / f"spec_{number:03d}.json"
     spec = json.loads(spec_path.read_text(encoding="utf-8"))
+    blockers = render_blockers(number, spec)
+    if blockers:
+        for reason in blockers:
+            print(f"[dream_step] >>> #{number} not rendered: {reason}", flush=True)
+        return False
     if not check_image_prerequisites(number, spec):
         return False
     # True when the spec already points at real, already-existing image

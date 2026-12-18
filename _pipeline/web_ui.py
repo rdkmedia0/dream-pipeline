@@ -1288,6 +1288,40 @@ def h_move_video(qs, body):
     return {"ok": True}
 
 
+def h_renumber_video(qs, body):
+    _project_from_body(body)
+    log = io.StringIO()
+    _STDOUT_ROUTER.set_target(log)
+    try:
+        result = ds.renumber_media_folder(body["folder"], body["location"], body["number"])
+    finally:
+        _STDOUT_ROUTER.clear_target()
+    result["log"] = log.getvalue()
+    return result
+
+
+def h_retitle_video(qs, body):
+    _project_from_body(body)
+    return ds.retitle_media_folder(body["folder"], body["location"])
+
+
+def h_check_video_list(qs, body):
+    _project_from_qs(qs)
+    return ds.check_video_list()
+
+
+def h_sync_video_list(qs, body):
+    _project_from_body(body)
+    log = io.StringIO()
+    _STDOUT_ROUTER.set_target(log)
+    try:
+        result = ds.sync_video_list()
+    finally:
+        _STDOUT_ROUTER.clear_target()
+    result["log"] = log.getvalue()
+    return result
+
+
 def h_delete_video(qs, body):
     _project_from_body(body)
     ds.delete_media_folder(body["folder"], body["location"])
@@ -2446,6 +2480,10 @@ ROUTES = {
     ("GET", "/api/videos"): h_videos,
     ("POST", "/api/videos/move"): h_move_video,
     ("POST", "/api/videos/delete"): h_delete_video,
+    ("POST", "/api/videos/renumber"): h_renumber_video,
+    ("POST", "/api/videos/retitle"): h_retitle_video,
+    ("GET", "/api/videos/check"): h_check_video_list,
+    ("POST", "/api/videos/sync"): h_sync_video_list,
     ("GET", "/api/upload-template"): h_upload_template_get,
     ("POST", "/api/upload-template"): h_upload_template_save,
     ("GET", "/api/youtube/client-secret-status"): h_youtube_client_secret_status,
@@ -2825,7 +2863,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.1.0</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.2.0</span></h1>
   <div class="w-auto row">
     <button onclick="openHelp()">&#128214; Help</button>
     <button onclick="openSettings()">&#9881; Settings</button>
@@ -4592,7 +4630,7 @@ function noticeModal(message, closeLabel = 'Close') {
 // here, since this is only ever opened from the small player. Resolves
 // the typed (trimmed) text, or null on Cancel/empty submit/clicking
 // outside.
-function promptModal(message, placeholder) {
+function promptModal(message, placeholder, initialValue) {
   return new Promise((resolve) => {
     const overlay = document.createElement('div');
     overlay.className = 'mf-confirm-overlay';
@@ -4607,6 +4645,7 @@ function promptModal(message, placeholder) {
       </div>`;
     document.body.appendChild(overlay);
     const input = overlay.querySelector('#prompt-modal-input');
+    if (initialValue != null) { input.value = initialValue; input.rows = 1; input.select(); }
     input.focus();
     const finish = (result) => { overlay.remove(); resolve(result); };
     const submit = () => { const v = input.value.trim(); finish(v || null); };
@@ -5092,8 +5131,11 @@ function renderPlayerCard() {
       <span class="muted">${sel.location === 'active' ? 'Active' : 'Reviewed'}</span>
       <button data-action="move">${sel.location === 'active' ? '&rarr; Move to Reviewed' : '&rarr; Move to Active'}</button>
       <button data-action="feedback">Provide feedback</button>
+      ${selectedVideo() && selectedVideo().number_owner ? `<button data-action="retitle" title="Same Tale, corrected title: rename this video to the row's title">Rename</button>
+      <button data-action="renumber" title="The row now holds another idea: give this video a free number">Renumber</button>` : ''}
       <button data-action="delete">Delete</button>
-    </div>` : '';
+    </div>
+    ${selectedVideo() && selectedVideo().number_owner ? `<p class="muted text-sm">#${selectedVideo().number}'s row is now titled ${esc(selectedVideo().number_owner)}, so this video can't be uploaded or rendered again under it. Rename it if it is the same Tale with a corrected title; Renumber it if the row now holds another idea.</p>` : ''}` : '';
   const { fsControls, feedbackInline, feedbackBanner } = buildFsOverlayHtml();
 
   // Replacing player-fs-wrap's own innerHTML (or its parent's, which
@@ -5163,6 +5205,7 @@ function renderListCard() {
          data-folder="${esc(v.folder)}" data-location="${v.location}" data-video="${esc(v.video_file || '')}">
       <div class="video-title">${v.number != null ? '#' + v.number + ' ' : ''}${esc(v.title)}</div>
       ${v.video_file ? '' : '<div class="muted">no video file</div>'}
+      ${v.number_owner ? `<div class="muted text-sm">#${v.number} is now ${esc(v.number_owner)}</div>` : ''}
     </div>`;
 
   document.getElementById('sidebar-list-card').innerHTML = `
@@ -5171,7 +5214,8 @@ function renderListCard() {
       <button class="${state.mediaTab === 'reviewed' ? 'active' : ''}" data-tab="reviewed">Reviewed (${counts.reviewed || 0})</button>
     </div>
     <input id="media-filter" placeholder="Filter by title or number" value="${esc(state.mediaFilter)}">
-    <div class="video-list">${list.length ? list.map(item).join('') : '<div class="muted">none</div>'}</div>`;
+    <div class="video-list">${list.length ? list.map(item).join('') : '<div class="muted">none</div>'}</div>
+    <div class="mt-5 row"><button data-action="check-list" title="Compare the tool's list of rendered videos with the videos really in Active and Reviewed, and fix what is out of step">Check video list</button></div>`;
 }
 
 // Help chat -- its own sidebar tab (see selectSidebarTab), not nested
@@ -5380,6 +5424,9 @@ sidebar.addEventListener('click', (ev) => {
     const action = actionBtn.dataset.action;
     if (action === 'move' || action === 'fs-move') moveVideo(state.selected.folder, state.selected.location);
     else if (action === 'delete') deleteVideo(state.selected.folder, state.selected.location);
+    else if (action === 'renumber') renumberVideo(state.selected.folder, state.selected.location);
+    else if (action === 'retitle') retitleVideo(state.selected.folder, state.selected.location);
+    else if (action === 'check-list') checkVideoList();
     else if (action === 'feedback') submitVideoFeedback();
     // updateFsOverlay (not renderPlayerCard) -- the video itself isn't
     // changing, so don't touch #player and force a reload/rebuffer of it.
@@ -5442,6 +5489,95 @@ async function moveVideo(folder, location) {
     state.selected = null;
     state.playerHtml = null;
     renderSidebar();
+  } catch (e) { alert(e.message); }
+}
+
+function selectedVideo() {
+  const sel = state.selected;
+  return sel ? (state.videos || []).find(x => x.folder === sel.folder && x.location === sel.location) : null;
+}
+
+// Renumber (dream_step.renumber_media_folder): only offered for a video
+// whose number was given to another Tale after it was rendered. The
+// suggested number is the first one after it with no video, which is
+// what fills a gap in the publishing order; the server re-checks every
+// rule (no video there, never uploaded) and keeps the script it replaces.
+async function renumberVideo(folder, location) {
+  const v = selectedVideo();
+  if (!v) return;
+  const taken = new Set((state.videos || []).map(x => x.number).filter(n => n != null));
+  let suggestion = v.number + 1;
+  while (taken.has(suggestion)) suggestion++;
+  const answer = await promptModal(
+    `New number for "${v.title}"? #${v.number} now belongs to ${v.number_owner}.\n\n` +
+    `#${suggestion} is the first number after it with no video.`, '', String(suggestion));
+  if (answer == null) return;
+  const text = String(answer).trim();
+  const number = parseInt(text, 10);
+  if (!/^\d+$/.test(text) || number < 1) { alert(`"${text}" is not a number.`); return; }
+  let target = null;
+  try {
+    const r = await api('GET', `/api/manage-rows?project=${encodeURIComponent(state.project)}&numbers=${number}`);
+    target = r.rows && r.rows[0];
+  } catch (e) { /* the server checks again either way */ }
+  const replaces = target && target.exists
+    ? `Row #${number}'s script, ${target.title}, will be replaced by this video's own script, read from its .txt file. A copy of the old script is kept.`
+    : `Row #${number} gets this video's own script, read from its .txt file.`;
+  if (!await confirmModal(`Give "${v.title}" number #${number}?\n\n${replaces}\n\nThe video and its files are renamed to #${number}. Nothing is uploaded.`)) return;
+  try {
+    const r = await api('POST', '/api/videos/renumber', { project: state.project, folder, location, number });
+    state.selected = { folder: r.folder, location: r.location, video_file: `${r.folder}.mp4` };
+    state.playerHtml = null;
+    renderSidebar();
+  } catch (e) { alert(e.message); }
+}
+
+async function retitleVideo(folder, location) {
+  const v = selectedVideo();
+  if (!v) return;
+  if (!await confirmModal(`Rename "${v.title}" to #${v.number}'s title, "${v.number_owner}"?\n\n` +
+      `Only if this video is that Tale and its title was corrected. If #${v.number} now holds a ` +
+      `different idea, use Renumber instead.`, 'Rename')) return;
+  try {
+    const r = await api('POST', '/api/videos/retitle', { project: state.project, folder, location });
+    state.selected = { folder: r.folder, location: r.location, video_file: `${r.folder}.mp4` };
+    state.playerHtml = null;
+    renderSidebar();
+  } catch (e) { alert(e.message); }
+}
+
+// Check video list (dream_step.check_video_list / sync_video_list): the
+// list of rendered videos that status, Manage and upload read can drift
+// from the folders on disk. Fixes only what is safe (lines with no video,
+// videos with no line) and only on confirm; the rest names the Videos
+// action that settles it.
+async function checkVideoList() {
+  let r;
+  try { r = await api('GET', `/api/videos/check?project=${encodeURIComponent(state.project)}`); }
+  catch (e) { alert(e.message); return; }
+  const out = [];
+  if (r.listed_no_video.length)
+    out.push(`- Listed as rendered, but no video: #${fmtRanges(r.listed_no_video.map(x => x.number))}. Fix: remove these lines.`);
+  if (r.video_no_line.length)
+    out.push(`- Videos with no line in the list: ${r.video_no_line.map(x => x.folder).join(', ')}. Fix: add their lines.`);
+  const later = [];
+  r.number_taken.forEach(x => later.push(`- ${x.folder} (${x.location === 'active' ? 'Active' : 'Reviewed'}): #${x.number}'s row is now ${x.owner}. Select it in Videos to Rename or Renumber it.`));
+  r.same_name_twice.forEach(x => later.push(`- ${x.folder} is in both Active and Reviewed. Delete the one you don't want.`));
+  r.uploaded_no_video.forEach(x => later.push(`- #${x.number} ${x.title} is on YouTube but its video file is gone. Its line stays: it holds the YouTube link.`));
+  if (!out.length && !later.length) { await noticeModal('The video list matches the videos in Active and Reviewed.'); return; }
+  const text = (out.length ? `Out of step, and safe to fix:\n${out.join('\n')}\n\nA copy of the old list is kept. Nothing on YouTube changes.` : 'Nothing here can be fixed automatically.') +
+    (later.length ? `\n\nNeeds your choice:\n${later.join('\n')}` : '');
+  if (!r.fixable) { await noticeModal(text); return; }
+  if (!await confirmModal(text, `Fix ${r.fixable} line${r.fixable === 1 ? '' : 's'}`)) return;
+  try {
+    const done = await api('POST', '/api/videos/sync', { project: state.project });
+    await noticeModal(`Fixed ${done.changed} line${done.changed === 1 ? '' : 's'}.` + (done.kept ? ` The old list is kept as _data/replaced/${done.kept}.` : ''));
+    renderSidebar();
+    // Only the counts line, not renderMenu: that rebuilds the whole page
+    // and would throw away unsaved edits in the Manage table.
+    state.status = await api('GET', `/api/status?project=${encodeURIComponent(state.project)}`);
+    const counts = document.getElementById('status-counts');
+    if (counts) counts.textContent = `specs: ${fmtRanges(state.status.specced)} | rendered: ${fmtRanges(state.status.rendered)} | uploaded: ${fmtRanges(state.status.uploaded)}`;
   } catch (e) { alert(e.message); }
 }
 
@@ -5876,7 +6012,7 @@ function renderMenu(activeKey) {
     <div class="card"><h3>${active.title}</h3>${active.body(s)}</div>
     <div id="results"></div>
     <div class="muted" style="margin-top:1.5em">
-      specs: ${fmtRanges(s.specced)} | rendered: ${fmtRanges(s.rendered)} | uploaded: ${fmtRanges(s.uploaded)}<br>
+      <span id="status-counts">specs: ${fmtRanges(s.specced)} | rendered: ${fmtRanges(s.rendered)} | uploaded: ${fmtRanges(s.uploaded)}</span><br>
       master list: <span id="concept-list-stats">${s.concept_list_path} (${s.concept_list_total} entries, ${s.concept_list_remaining} remaining)</span>
       <button type="button" style="font-size:0.75em;padding:0.15rem 0.5rem;margin-left:0.4rem" onclick="openConceptListModal()">Manage</button>
     </div>`;
