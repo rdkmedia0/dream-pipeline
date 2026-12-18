@@ -1183,7 +1183,7 @@ def h_generate_or_rework(qs, body, is_rework):
     cancel_check = lambda: JOBS.get(job_id, {}).get("cancelled", False)
     if is_rework:
         job_id = _start_job(project, kind, numbers, ds.with_vram_guard,
-                             ds.do_rework, numbers, randomize_seeds=False, type_arg=type_arg,
+                             ds.do_rework, numbers, randomize_seeds=bool(body.get("new_seed")), type_arg=type_arg,
                              verbose=verbose, cancel_check=cancel_check, job_id=job_id)
     else:
         job_id = _start_job(project, kind, numbers, ds.with_vram_guard,
@@ -2869,7 +2869,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.2.1</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.2.2</span></h1>
   <div class="w-auto row">
     <button onclick="openHelp()">&#128214; Help</button>
     <button onclick="openSettings()">&#9881; Settings</button>
@@ -5141,7 +5141,8 @@ function renderPlayerCard() {
       <button data-action="renumber" title="The row now holds another idea: give this video a row with no video, or a new row at the end">Renumber</button>` : ''}
       <button data-action="delete">Delete</button>
     </div>
-    ${selectedVideo() && selectedVideo().number_owner ? `<p class="muted text-sm">#${selectedVideo().number}'s row is now titled ${esc(selectedVideo().number_owner)}, so this video can't be uploaded or rendered again under it. Rename it if it is the same Tale with a corrected title; Renumber it if the row now holds another idea.</p>` : ''}` : '';
+    ${selectedVideo() && selectedVideo().number_owner ? `<p class="muted text-sm">#${selectedVideo().number}'s row is now titled ${esc(selectedVideo().number_owner)}, so this video can't be uploaded or rendered again under it. Rename it if it is the same Tale with a corrected title; Renumber it if the row now holds another idea.</p>` : ''}
+    ${selectedVideo() && selectedVideo().seeds ? `<p class="muted text-sm" title="The random seeds this video was rendered with. A re-render reuses them unless New seed is ticked in Manage, so only what you changed differs.">Seeds: ${selectedVideo().seeds.map(n => esc(String(n))).join(', ')}</p>` : ''}` : '';
   const { fsControls, feedbackInline, feedbackBanner } = buildFsOverlayHtml();
 
   // Replacing player-fs-wrap's own innerHTML (or its parent's, which
@@ -6780,7 +6781,10 @@ function renderManageTable() {
               title="Saves every row with unsaved edits, ticked or not, exactly as typed. Never calls the AI and never renders. If a video is already on YouTube, use Update metadata in the Upload tab afterwards to change it there.">Save text</button>
       <button id="manage-clear-btn" class="btn-danger" onclick="runManageClearContent()">Clear content</button>
       <span class="mf-help" title="Wipes spec content (and any staged reference images) for every selected+visible row back to a blank 'new' state, ready for a completely fresh generation. Never touches an already-rendered video -- use Delete video for that.">?</span>
-      <label class="w-auto gap-3 ml-auto row" title="Also show the exact prompt sent to the AI and its raw response, for every attempt.">
+      <label class="w-auto gap-3 ml-auto row" title="Re-renders normally reuse the current video's seeds, so only what you changed differs between two takes. Tick this for new random seeds, which give different motion. Applies to the next Render video only.">
+        <input type="checkbox" id="manage-new-seed" class="w-auto">New seed
+      </label>
+      <label class="w-auto gap-3 row" title="Also show the exact prompt sent to the AI and its raw response, for every attempt.">
         <input type="checkbox" id="manage-verbose" class="w-auto">Verbose
       </label>
     </div>
@@ -8033,9 +8037,13 @@ async function runManageVideoGen(selected) {
   const saveNote = dirtyNumbers.length
     ? ` (unsaved edits to #${fmtRanges(dirtyNumbers)} are saved first)`
     : '';
+  const newSeed = !!document.getElementById('manage-new-seed')?.checked;
+  const seedNote = newSeed
+    ? ' with NEW seeds, so the motion will differ'
+    : ' with the same seeds as the current video, so only your changes differ (tick New seed for different motion)';
   const message = alreadyRendered.length
     ? `Render video for #${fmtRanges(numbers)}${saveNote}? #${fmtRanges(alreadyRendered)} already ` +
-      `${alreadyRendered.length === 1 ? 'has' : 'have'} a video and will be RE-RENDERED, ` +
+      `${alreadyRendered.length === 1 ? 'has' : 'have'} a video and will be RE-RENDERED${seedNote}, ` +
       `overwriting the current one; any others render for the first time. Continue?`
     : `Render video for #${fmtRanges(numbers)}${saveNote}? This starts real GPU rendering. Continue?`;
   if (!await confirmModal(message)) return;
@@ -8062,7 +8070,10 @@ async function runManageVideoGen(selected) {
   const verbose = document.getElementById('manage-verbose').checked;
   const jobIds = [];
   try { jobIds.push((await api('POST', '/api/generate', { project: state.project, numbers: numbersStr, type: '', verbose })).job_id); } catch (e) {}
-  try { jobIds.push((await api('POST', '/api/rework', { project: state.project, numbers: numbersStr, type: '', verbose })).job_id); } catch (e) {}
+  try { jobIds.push((await api('POST', '/api/rework', { project: state.project, numbers: numbersStr, type: '', verbose, new_seed: newSeed })).job_id); } catch (e) {}
+  // One render at a time: a forgotten tick would quietly re-roll the next take too.
+  const seedBox = document.getElementById('manage-new-seed');
+  if (seedBox) seedBox.checked = false;
   pollManageJobs(jobIds, btn, originalLabel);
 }
 

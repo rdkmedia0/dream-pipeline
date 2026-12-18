@@ -167,7 +167,11 @@
       <p>One button does double duty, depending on the selected rows:</p>
       <ul>
         <li><strong>Auto-generate missing content</strong> — shown while any selected row still has a blank field. Writes spec/keyframe content for those rows (fields already filled in stay exactly as-is). Never renders anything, and the table refreshes afterward so you can review the result.</li>
-        <li><strong>Render video</strong> — shown once every selected row is fully filled in. The separate, explicit render step: renders for the first time, or re-renders (overwriting the current file) if one already exists. Always asks for confirmation.</li>
+        <li><strong>Render video</strong> — shown once every selected row is fully filled in. The separate, explicit render step: renders for the first time, or re-renders (overwriting the current file) if one already exists. Always asks for confirmation.
+            A re-render reuses the current video's random seeds, so what you changed (a word, a weight, a
+            picture) is the only difference between two takes. Tick <strong>New seed</strong> next to
+            Verbose for new seeds when the motion itself needs to change; the tick applies to that one
+            render. The player shows each video's seeds.</li>
         <li><strong>Clear content</strong> — wipes spec content (and any staged reference images) for the selected rows back to blank, ready for a completely fresh generation. Never touches an already-rendered video.</li>
       </ul>
       <div class="card tip">

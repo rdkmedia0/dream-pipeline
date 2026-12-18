@@ -1350,7 +1350,10 @@ def main():
     workflow_name = args.workflow or spec.get("workflow") or DEFAULT_WORKFLOW
     workflow_cfg, template = load_workflow_template(workflow_name)
 
-    raw_seeds = args.seeds if args.seeds is not None else spec.get("seeds")
+    # Asking for new seeds wins over seeds pinned in the spec: otherwise
+    # build_prompt would quietly reuse the pinned ones.
+    raw_seeds = (args.seeds if args.seeds is not None
+                 else None if args.randomize_seeds else spec.get("seeds"))
     if isinstance(raw_seeds, str):
         seeds = [int(s) for s in raw_seeds.split(",") if s.strip()]
     elif isinstance(raw_seeds, (list, tuple)):
@@ -1517,11 +1520,13 @@ def main():
         try:
             # Only reuse the requested seeds on the first attempt; a retry
             # exists because something failed, so re-roll rather than repeat it.
+            # (Without randomize on a retry, build_prompt fell back to the
+            # graph's saved seeds -- a repeat of a fixed pair, not a re-roll.)
             attempt_seeds = seeds if attempt == 1 else None
             print(f"[generate_dream] stage: {workflow_name} (video)", flush=True)
             tmp_video_path, duration, used_seeds = run_once(
                 spec, template, workflow_cfg, comfyui_base, args.comfyui_output_dir,
-                attempt_seeds, args.randomize_seeds,
+                attempt_seeds, args.randomize_seeds or attempt > 1,
                 image_filename=i2v_image_filename, image_filenames=fml2v_image_filenames,
                 guide_strengths=fml2v_guide_strengths)
             try:

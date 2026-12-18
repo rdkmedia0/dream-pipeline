@@ -4498,6 +4498,10 @@ def list_media_folders(project_name):
     pattern = re.compile(rf"^{re.escape(label)} #(\d+) (.+)$")
     entries = []
     spec_titles = {}
+    # The seeds each video was rendered with, shown in the player so two
+    # takes can be told apart (see render_seed_args).
+    seeds_by_folder = {e.get("folder"): e.get("seeds") for e in _index_lines()
+                       if isinstance(e.get("seeds"), list) and e.get("seeds")}
 
     def number_owner(number, folder_name):
         """The title of the Tale that now owns this number, when it isn't
@@ -4544,6 +4548,7 @@ def list_media_folders(project_name):
                 "title": title,
                 "video_file": video_file,
                 "number_owner": number_owner(number, folder.name) if number is not None else None,
+                "seeds": seeds_by_folder.get(folder.name),
             })
     entries.sort(key=lambda e: (e["number"] is None, e["number"] or 0, e["title"]))
     return entries
@@ -5110,6 +5115,38 @@ def check_image_prerequisites(number, spec):
     return True
 
 
+def current_video_seeds(number, spec):
+    """The noise seeds the number's current video was rendered with, from
+    its line in the video list (generate_dream records them there), or
+    None when there is no such video or no seeds were recorded. Only the
+    line for the video named after the spec's title counts, so an older
+    video of another idea under the same number never lends its seeds."""
+    folder = render_folder_name(get_episode_label(), number, spec.get("title", ""))
+    for e in _index_lines():
+        seeds = e.get("seeds")
+        if (e.get("number") == number and e.get("folder") == folder and isinstance(seeds, list)
+                and seeds and all(isinstance(x, int) for x in seeds)):
+            return seeds
+    return None
+
+
+def render_seed_args(number, spec, randomize_seeds):
+    """The seed part of the render command, and a line for the job log
+    saying which seeds the render uses. A re-render reuses the current
+    video's own seeds unless new ones are asked for, so a changed word,
+    weight or picture is the only difference between two takes. (Until
+    18 December 2026 every re-render used the workflow graph's saved
+    seeds instead -- the same pair for every Tale -- so #144's takes 26-30
+    moved almost the same way whatever was changed.)"""
+    if randomize_seeds:
+        return ["--randomize-seeds"], f"[dream_step] #{number}: new random seeds for this render"
+    seeds = current_video_seeds(number, spec)
+    if seeds:
+        return (["--seeds", ",".join(str(x) for x in seeds)],
+                f"[dream_step] #{number}: same seeds as the current video ({', '.join(str(x) for x in seeds)})")
+    return [], f"[dream_step] #{number}: no seeds recorded for a current video; the workflow's saved seeds are used"
+
+
 def run_render(number, event_type, randomize_seeds=False, verbose=False, cancel_check=None):
     """Call render_dream.py for one number. Returns True on success.
     On success, automatically records a history entry -- this is the only
@@ -5147,8 +5184,9 @@ def run_render(number, event_type, randomize_seeds=False, verbose=False, cancel_
         if spec.get("workflow") == "fml2v" else False)
     print(f"[dream_step] rendering #{number} via render_dream.py --spec {spec_path}", flush=True)
     cmd = [sys.executable, str(PIPELINE_DIR / "render_dream.py"), "--spec", str(spec_path)]
-    if randomize_seeds:
-        cmd.append("--randomize-seeds")
+    seed_args, seed_note = render_seed_args(number, spec, randomize_seeds)
+    cmd += seed_args
+    print(seed_note, flush=True)
     if verbose:
         print(f"[dream_step] full command: {' '.join(cmd)}", flush=True)
         print(f"[dream_step] spec content:\n{json.dumps(spec, indent=2)}", flush=True)

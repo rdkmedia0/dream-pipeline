@@ -41,6 +41,10 @@ def main():
                          help="Use fresh random seeds instead of the graph's saved values -- "
                               "for re-rolling a render whose content didn't change but the "
                               "result was a bad roll.")
+    parser.add_argument("--seeds", default=None,
+                         help="Comma-separated noise seeds, passed on to generate_dream.py "
+                              "(dream_step passes the current video's own, so a re-render "
+                              "changes only what was edited).")
     args = parser.parse_args()
 
     cfg = vram_guard.load_config()
@@ -59,6 +63,8 @@ def main():
     cmd = [sys.executable, str(PIPELINE_DIR / "generate_dream.py"), "--spec", args.spec]
     if args.randomize_seeds:
         cmd.append("--randomize-seeds")
+    elif args.seeds:
+        cmd += ["--seeds", args.seeds]
     print(f"[render_dream] running: {' '.join(cmd)}", flush=True)
 
     # Guard against the model getting reloaded mid-render for any reason
