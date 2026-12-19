@@ -162,7 +162,7 @@ textarea { min-height: 8rem; }
    just squeezed to a sliver, which LOOKED like it had vanished. Capping
    the player's own height guarantees the list always gets real room. */
 .sidebar-player video, .sidebar-player img {
-  max-height: 220px; width: 100%; object-fit: contain; background: #000;
+  max-height: 260px;  /* was 220: an upright Short showed about 125 px wide. More pushes the list off a 900 px screen */ width: 100%; object-fit: contain; background: #000;
   border-radius: var(--radius-sm); display: block;
 }
 /* Fullscreen bug fix: the 220px cap above is author CSS that some
@@ -174,31 +174,80 @@ textarea { min-height: 8rem; }
    prev/next/move overlay below (native <video> fullscreen has no concept
    of "next video in this project"). */
 .player-fs-wrap { position: relative; }
-.player-fs-wrap:is(:fullscreen, .is-full) {
-  background: #000; display: flex; align-items: center; justify-content: center;
+.player-fs-wrap.has-video { background: #101216; color: #fff; border-radius: var(--radius-sm); overflow: hidden; outline: none; }
+.player-fs-wrap.has-video:focus-visible { box-shadow: 0 0 0 2px var(--accent); }
+.player-fs-wrap.has-video .sidebar-player video, .player-fs-wrap.has-video video { border-radius: 0; cursor: pointer; }
+.player-fs-wrap:is(:fullscreen, .is-full) { background: #000; border-radius: 0; }
+.player-fs-wrap:is(:fullscreen, .is-full) #player {
+  position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+  touch-action: none;  /* the swipe to the next video, not a page scroll */
 }
 .player-fs-wrap:is(:fullscreen, .is-full) video {
   max-height: 100vh; max-width: 100vw; width: auto; height: auto; object-fit: contain;
 }
-.player-fs-controls {
-  display: none; position: absolute; top: 0; left: 0; right: 0;
-  padding: 0.6rem; gap: 0.4rem; z-index: 5;
-  background: linear-gradient(rgba(0,0,0,0.65), transparent);
+
+/* The player's own top line and control bar (buildFsOverlayHtml). Under
+   and over the video in the small player; laid over it in full screen,
+   where they fade while it plays (.pl-idle, see pokePlayer). Dark in
+   every theme: they belong to the video, not the page. */
+.pl-top { display: flex; align-items: center; gap: 0.15rem; padding: 0.25rem 0.25rem 0.25rem 0.75rem; }
+.pl-title { min-width: 0; flex: 1 1 auto; }
+.pl-name { font-weight: 600; font-size: 0.95rem; line-height: 1.25;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.pl-pos { font-size: 0.8rem; color: #c3c8d2; }
+.pl-swipe, button.pl-btn.pl-close { display: none; }  /* full screen only */
+.pl-bar { padding: 0.1rem 0.4rem 0.35rem; }
+.pl-scrub-row { display: flex; align-items: center; gap: 0.6rem; padding: 0 0.35rem; }
+.pl-time, .pl-dur { font-size: 0.8rem; font-variant-numeric: tabular-nums; white-space: nowrap; color: #e6e8ec; }
+.pl-dur { color: #a6adbb; }
+.pl-scrub { position: relative; flex: 1 1 auto; height: 32px; }
+.pl-rail, .pl-fill { position: absolute; left: 0; top: 14px; height: 4px; border-radius: 2px; pointer-events: none; }
+.pl-rail { right: 0; background: rgba(255,255,255,0.28); }
+.pl-fill { width: 0; background: #8ab4f8; }
+.pl-scrub input[type=range] {
+  -webkit-appearance: none; appearance: none; position: absolute; inset: 0; width: 100%; height: 32px;
+  min-height: 0; margin: 0; padding: 0; border: 0; background: transparent; cursor: pointer;
 }
-.player-fs-wrap:is(:fullscreen, .is-full) .player-fs-controls { display: flex; }
-.player-fs-controls button {
-  background: rgba(0,0,0,0.55); color: #fff; border: 1px solid rgba(255,255,255,0.45);
+.pl-scrub input[type=range]::-webkit-slider-runnable-track { height: 32px; background: transparent; }
+.pl-scrub input[type=range]::-webkit-slider-thumb {
+  -webkit-appearance: none; width: 18px; height: 18px; margin-top: 7px; border-radius: 50%;
+  background: #fff; box-shadow: 0 1px 3px rgba(0,0,0,0.5);
 }
-@media (hover: hover) and (pointer: fine) { .player-fs-controls button:hover { background: rgba(0,0,0,0.85); } }
-.player-fs-controls button:disabled { opacity: 0.4; cursor: default; }
-.player-fs-controls .fs-spacer { flex: 1 1 auto; }
-/* Same top-bar pattern as .player-fs-controls, pinned to the BOTTOM
-   instead -- without position:absolute this box was a plain sibling
-   of the centered <video> inside player-fs-wrap's flex row, so it
-   landed to the video's right instead of under it. display:none
-   outside :fullscreen for the same reason as .player-fs-controls: it
-   only makes sense as an overlay ON the fullscreen video, not as a
-   plain white row wedged into the small player card. */
+.pl-scrub input[type=range]::-moz-range-track { background: transparent; }
+.pl-scrub input[type=range]::-moz-range-thumb { width: 18px; height: 18px; border: 0; border-radius: 50%; background: #fff; }
+.pl-buttons { display: flex; justify-content: space-between; align-items: center; }
+.pl-group { display: flex; gap: 0.2rem; }
+button.pl-btn {
+  width: 44px; height: 44px; min-width: 44px; min-height: 44px; padding: 0; border: 0; border-radius: 10px;
+  background: transparent; color: #fff; display: inline-flex; align-items: center; justify-content: center;
+  font-size: 15px; font-weight: 600; box-shadow: none;
+}
+button.pl-btn.pl-play { background: #fff; color: #101216; border-radius: 22px; }
+button.pl-btn.pl-on, button.pl-btn[aria-pressed="true"] { color: #8ab4f8; }
+button.pl-btn:disabled { opacity: 0.3; }
+button.pl-btn:focus-visible { outline: 2px solid #8ab4f8; outline-offset: 1px; }
+@media (hover: hover) and (pointer: fine) { button.pl-btn:hover { background: rgba(255,255,255,0.12); } button.pl-btn.pl-play:hover { background: #e6e8ec; } }
+/* With a mouse 36 px is enough, and the side panel is about 290 px wide:
+   seven 44 px buttons pushed full screen off its edge. */
+@media (pointer: fine) {
+  button.pl-btn { width: 36px; height: 36px; min-width: 36px; min-height: 36px; border-radius: 8px; }
+  button.pl-btn.pl-play { border-radius: 18px; }
+}
+.player-fs-wrap:is(:fullscreen, .is-full) .pl-top,
+.player-fs-wrap:is(:fullscreen, .is-full) .pl-bar {
+  position: absolute; left: 0; right: 0; z-index: 5; background: rgba(10,11,14,0.72);
+  transition: opacity 200ms ease;
+}
+.player-fs-wrap:is(:fullscreen, .is-full) .pl-top { top: 0; padding-top: calc(0.25rem + env(safe-area-inset-top, 0px)); padding-left: 0.25rem; }
+.player-fs-wrap:is(:fullscreen, .is-full) .pl-bar { bottom: 0; padding-bottom: calc(0.5rem + env(safe-area-inset-bottom, 0px)); }
+.player-fs-wrap:is(:fullscreen, .is-full) button.pl-btn.pl-close { display: inline-flex; }
+.player-fs-wrap:is(:fullscreen, .is-full) .pl-swipe { display: inline; }
+.player-fs-wrap.pl-idle :is(.pl-top, .pl-bar) { opacity: 0; pointer-events: none; transition-duration: 150ms; }
+.player-fs-wrap.pl-idle { cursor: none; }
+.player-fs-wrap.pl-idle video { cursor: none; }
+.pl-note-head { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; font-weight: 600; font-size: 0.9rem; }
+/* The note box (buildFsOverlayHtml's feedbackInline): under the bar in the
+   small player, over the video in full screen. */
 /* color:#fff is the fallback for any plain text in here that isn't a
    .chat-msg bubble (which gets its own override below); align-items:
    flex-start (not center) since the chat log can be much taller than
@@ -230,11 +279,15 @@ textarea { min-height: 8rem; }
    (a native resize-handle drag); the log's own overflow:auto is what
    actually handles a conversation longer than this fixed box allows. */
 .player-fs-feedback {
-  display: none; position: absolute; left: 0.6rem; right: 0.6rem; bottom: 0.6rem;
-  max-height: 32vh; padding: 0.6rem; gap: 0.5rem; z-index: 5; color: #fff;
+  display: flex; padding: 0.6rem; gap: 0.5rem; color: #fff;
   flex-direction: column; align-items: stretch;
-  background: rgba(20,20,20,0.92); border: 1px solid rgba(255,255,255,0.18);
-  border-radius: var(--radius);
+  background: rgba(20,20,20,0.92); border-top: 1px solid rgba(255,255,255,0.18);
+}
+/* Over the video in full screen, just above the control bar (which is
+   about 5.5rem high), so the paused frame being described stays in view. */
+.player-fs-wrap:is(:fullscreen, .is-full) .player-fs-feedback {
+  position: absolute; left: 0.6rem; right: 0.6rem; bottom: calc(6rem + env(safe-area-inset-bottom, 0px));
+  max-height: 40vh; z-index: 6; border: 1px solid rgba(255,255,255,0.18); border-radius: var(--radius);
 }
 .player-fs-feedback > .row { width: 100%; box-sizing: border-box; }
 .player-fs-feedback .muted { color: rgba(255,255,255,0.7); }
@@ -263,7 +316,6 @@ textarea { min-height: 8rem; }
    was just fixed for. */
 .player-fs-feedback .chat-msg .muted { color: rgba(0,0,0,0.55); }
 .player-fs-feedback .chat-msg .row { margin-top: 0.4rem; }
-.player-fs-wrap:is(:fullscreen, .is-full) .player-fs-feedback { display: flex; }
 .player-fs-feedback textarea {
   background: rgba(0,0,0,0.55); color: #fff; border: 1px solid rgba(255,255,255,0.45);
   border-radius: var(--radius-sm); padding: 0.4rem 0.5rem; resize: none;
@@ -283,16 +335,10 @@ textarea { min-height: 8rem; }
    showing stale text about a different video after navigating away --
    this hides itself via display:none/flex per-poll instead of always
    occupying flow space. */
-/* top:3.4rem (not 0.6rem) clears .player-fs-controls' own button row --
-   both pin to the top, and a fixed corner position collided with it in
-   fullscreen. left instead of right so it never depends on the
-   controls row's actual width (Prev/Next/Review mode/Move/Exit don't
-   wrap the same way at every viewport size). In the small (non-
-   fullscreen) player, .player-fs-controls isn't shown at all, so this
-   just reads as a modest gap from the video's top edge -- not a
-   collision with anything there either. */
+/* top:4rem clears the player's top line (title and Prev/Next), which sits
+   above the video in the small player and over it in full screen. */
 .player-status-overlay {
-  display: none; position: absolute; top: 3.4rem; left: 0.6rem; z-index: 6;
+  display: none; position: absolute; top: 4rem; left: 0.6rem; z-index: 6;
   background: rgba(0,0,0,0.65); color: #fff; padding: 0.25rem 0.7rem;
   border-radius: 999px; font-size: 0.78em; max-width: 80%;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
@@ -905,7 +951,9 @@ button, .video-item, .mf-help { -webkit-user-select: none; user-select: none; }
     color: var(--muted-fg); font-size: 0.95rem;
   }
   .sidebar-toggle.active { color: var(--fg); font-weight: 650; border-top-color: var(--accent); }
-  .sidebar-player video, .sidebar-player img { max-height: 58vh; max-height: 58dvh; }
+  /* 48, not 58: the player's own top line and bar (about 140 px) must fit
+     on the screen with the video, or Play is out of reach. */
+  .sidebar-player video, .sidebar-player img { max-height: 48vh; max-height: 48dvh; }
   .video-list { max-height: 60vh; max-height: 60dvh; }
   .video-item { padding: 0.7rem 0.5rem; }
   .video-title { font-size: 0.95rem; }
@@ -977,10 +1025,9 @@ button, .video-item, .mf-help { -webkit-user-select: none; user-select: none; }
   .mf-confirm-card .mf-choices { flex-direction: column-reverse; align-items: stretch; }
   .mf-confirm-card .mf-choices button { flex: none; }
 
-  /* Full-screen review: both bars clear of the notch, buttons wrap. */
-  .player-fs-controls { flex-wrap: wrap; padding: calc(0.5rem + env(safe-area-inset-top, 0px)) 0.5rem 0.5rem; }
-  .player-fs-controls button { padding: 0 0.75rem; }
-  .player-fs-controls .fs-spacer { display: none; }
-  .player-fs-feedback { bottom: calc(0.6rem + env(safe-area-inset-bottom, 0px)); max-height: 45vh; max-height: 45dvh; }
-  .player-fs-wrap:is(:fullscreen, .is-full) .player-status-overlay { top: 7rem; }
+  /* Full screen: the note box may take more of the screen, and its text
+     field stays 16 px so the phone does not zoom. */
+  .player-fs-wrap:is(:fullscreen, .is-full) .player-fs-feedback { max-height: 45vh; max-height: 45dvh; }
+  .player-fs-feedback textarea { font-size: 16px; }
+  .player-fs-wrap:is(:fullscreen, .is-full) .player-status-overlay { top: 5rem; }
 }

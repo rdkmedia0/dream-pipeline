@@ -2994,7 +2994,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.4.0</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.5.0</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row">
     <button onclick="openHelp()">Help</button>
@@ -3040,7 +3040,11 @@ function setTheme(name) {
 
 const app = document.getElementById('app');
 const sidebar = document.getElementById('sidebar');
-let state = { project: null, status: null, videos: [], reviewMode: true, fsFeedbackReview: null };
+// player: speed and loop carry over from one video to the next, so a
+// review pass at half speed stays at half speed. noteOpen: the note box
+// under the video (the player's Note button), closed again on every new video.
+let state = { project: null, status: null, videos: [], fsFeedbackReview: null,
+              player: { rate: 1, loop: true }, noteOpen: false };
 
 async function api(method, path, body) {
   const opts = { method };
@@ -5219,33 +5223,247 @@ function playAdjacentVideo(dir) {
 }
 
 // Safari on an iPhone can't put a page element in full screen, only a
-// bare <video>, which loses Prev/Next/Move and the feedback box. There
-// the player covers the page instead (.is-full, same look as :fullscreen).
+// bare <video>, which loses Prev/Next and the note box. There the player
+// covers the page instead (.is-full, same look as :fullscreen). So does any
+// browser that refuses full screen (the desktop app's own browser does):
+// the button used to do nothing at all there. Covering the page adds a
+// history entry, so the phone's back gesture closes it instead of leaving
+// the tool.
 function isPlayerFull(wrap) {
   return !!wrap && (document.fullscreenElement === wrap || wrap.classList.contains('is-full'));
+}
+function coverPageWithPlayer(wrap) {
+  wrap.classList.add('is-full');
+  document.body.classList.add('player-is-full');
+  history.pushState({ playerFull: true }, '');
+  syncPlayerBar(); pokePlayer();
 }
 function enterPlayerFull() {
   const wrap = document.getElementById('player-fs-wrap');
   if (!wrap) return;
-  if (wrap.requestFullscreen) { wrap.requestFullscreen().catch(() => {}); return; }
-  wrap.classList.add('is-full');
-  document.body.classList.add('player-is-full');
+  if (!wrap.requestFullscreen) { coverPageWithPlayer(wrap); return; }
+  // The desktop app's browser neither grants nor refuses: the request
+  // stays unanswered (seen 19 Dec 2026). So cover the page after 1 s too.
+  let settled = false;
+  const fallback = () => { if (!settled && !document.fullscreenElement) { settled = true; coverPageWithPlayer(wrap); } };
+  const timer = setTimeout(fallback, 1000);
+  wrap.requestFullscreen()
+    .then(() => { clearTimeout(timer); settled = true; syncPlayerBar(); pokePlayer(); })
+    .catch(() => { clearTimeout(timer); fallback(); });
+}
+function uncoverPage() {
+  const wrap = document.getElementById('player-fs-wrap');
+  if (wrap) wrap.classList.remove('is-full', 'pl-idle');
+  document.body.classList.remove('player-is-full');
+  syncPlayerBar();
 }
 function exitPlayerFull() {
-  const wrap = document.getElementById('player-fs-wrap');
-  if (wrap) wrap.classList.remove('is-full');
-  document.body.classList.remove('player-is-full');
+  const covered = document.body.classList.contains('player-is-full');
+  uncoverPage();
+  if (covered && history.state && history.state.playerFull) history.back();
   if (document.fullscreenElement && document.exitFullscreen) document.exitFullscreen().catch(() => {});
 }
+window.addEventListener('popstate', () => { if (document.body.classList.contains('player-is-full')) uncoverPage(); });
 
-// Catches the <video> element's own native fullscreen when
-// controlsList="nofullscreen" isn't honored (Firefox has no such
-// attribute at all) or is bypassed some other way (double-click, a
-// keyboard shortcut). If the browser ever ends up with the raw <video>
-// itself as document.fullscreenElement instead of player-fs-wrap, exit
-// that immediately and enter OUR wrapper instead -- same controls
-// (Prev/Next/Move/Review mode) end up active regardless of which
-// fullscreen button the human actually clicked.
+// ---- Player controls ---------------------------------------------------
+// The tool's own control bar, always there once a video is loaded: the
+// browser's bar had no frame step or slow motion (every fault on #141-144
+// was found by stepping through frames outside the tool), and its full
+// screen button took the bare <video> without Prev/Next. Renders are 24 fps
+// (generate_dream.py's "fps" for every workflow), so one frame is 1/24 s.
+const PLAYER_FPS = 24;
+const PLAYER_RATES = [1, 0.5, 0.25];
+const PLAYER_RATE_LABEL = { 1: '1&times;', 0.5: '&frac12;&times;', 0.25: '&frac14;&times;' };
+const PL_SVG = (paths, fill) => `<svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true" ${fill
+  ? 'fill="currentColor"' : 'fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"'}>${paths}</svg>`;
+const PL_ICON = {
+  play: PL_SVG('<path d="M7 4.5v15l13-7.5z"/>', true),
+  pause: PL_SVG('<rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/>', true),
+  back: PL_SVG('<path d="M17 5 9 12l8 7z"/><path d="M6 5v14"/>'),
+  fwd: PL_SVG('<path d="m7 5 8 7-8 7z"/><path d="M18 5v14"/>'),
+  loop: PL_SVG('<path d="m17 2 4 4-4 4"/><path d="M3 11v-1a4 4 0 0 1 4-4h14"/><path d="m7 22-4-4 4-4"/><path d="M21 13v1a4 4 0 0 1-4 4H3"/>'),
+  note: PL_SVG('<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/><path d="M8 9h8"/><path d="M8 13h5"/>'),
+  full: PL_SVG('<path d="M8 3H5a2 2 0 0 0-2 2v3"/><path d="M21 8V5a2 2 0 0 0-2-2h-3"/><path d="M3 16v3a2 2 0 0 0 2 2h3"/><path d="M16 21h3a2 2 0 0 0 2-2v-3"/>'),
+  unfull: PL_SVG('<path d="M8 3v3a2 2 0 0 1-2 2H3"/><path d="M21 8h-3a2 2 0 0 1-2-2V3"/><path d="M3 16h3a2 2 0 0 1 2 2v3"/><path d="M16 21v-3a2 2 0 0 1 2-2h3"/>'),
+  up: PL_SVG('<path d="m18 15-6-6-6 6"/>'),
+  down: PL_SVG('<path d="m6 9 6 6 6-6"/>'),
+  close: PL_SVG('<path d="M18 6 6 18"/><path d="m6 6 12 12"/>'),
+};
+
+// "0:14.2" -- tenths, since two frames 1/24 s apart must not read the same.
+function fmtPlayerTime(t) {
+  const m = Math.floor(t / 60), s = t - m * 60;
+  return `${m}:${s < 10 ? '0' : ''}${s.toFixed(1)}`;
+}
+function playerFrame(t) { return Math.floor(t * PLAYER_FPS + 1e-6) + 1; }
+function playerVideo() { return document.querySelector('#player video'); }
+
+// Called after every render of #player: binds the new <video> once and
+// gives it the speed and loop chosen for the last one.
+function bindPlayer() {
+  const video = playerVideo();
+  if (video && !video.dataset.bound) {
+    video.dataset.bound = '1';
+    video.defaultPlaybackRate = video.playbackRate = state.player.rate;
+    video.loop = state.player.loop;
+    for (const e of ['timeupdate', 'seeked', 'loadedmetadata', 'durationchange']) video.addEventListener(e, syncPlayerBar);
+    video.addEventListener('play', () => { syncPlayerBar(); pokePlayer(); });
+    video.addEventListener('pause', () => { syncPlayerBar(); pokePlayer(); });
+  }
+  syncPlayerBar();
+}
+
+// Writes the video's state into the bar in place: re-rendering the bar
+// would cost nothing, but re-rendering #player restarts the video.
+function syncPlayerBar() {
+  const video = playerVideo();
+  const wrap = document.getElementById('player-fs-wrap');
+  if (!video || !wrap) return;
+  const dur = isFinite(video.duration) ? video.duration : 0, t = video.currentTime || 0;
+  const range = document.getElementById('pl-range');
+  if (range && document.activeElement !== range) { range.max = String(dur); range.value = String(t); }
+  const fill = document.getElementById('pl-fill');
+  if (fill) fill.style.width = dur ? `${Math.min(100, (t / dur) * 100)}%` : '0';
+  const time = document.getElementById('pl-time');
+  if (time) time.textContent = `${fmtPlayerTime(t)} \u00b7 f${playerFrame(t)}`;
+  const durEl = document.getElementById('pl-dur');
+  if (durEl) durEl.textContent = fmtPlayerTime(dur);
+  const play = document.getElementById('pl-play');
+  if (play) {
+    play.innerHTML = video.paused ? PL_ICON.play : PL_ICON.pause;
+    play.setAttribute('aria-label', video.paused ? 'Play' : 'Pause');
+    play.title = `${video.paused ? 'Play' : 'Pause'} (Space)`;
+  }
+  const rate = document.getElementById('pl-rate');
+  if (rate) { rate.innerHTML = PLAYER_RATE_LABEL[state.player.rate]; rate.classList.toggle('pl-on', state.player.rate !== 1); }
+  const loop = document.getElementById('pl-loop');
+  if (loop) loop.setAttribute('aria-pressed', String(state.player.loop));
+  const full = document.getElementById('pl-full');
+  if (full) {
+    const isFull = isPlayerFull(wrap);
+    full.innerHTML = isFull ? PL_ICON.unfull : PL_ICON.full;
+    full.setAttribute('aria-label', isFull ? 'Close full screen' : 'Full screen');
+    full.title = `${isFull ? 'Close full screen' : 'Full screen'} (F)`;
+  }
+  wrap.classList.toggle('pl-playing', !video.paused);
+}
+
+// In full screen the bars fade 2.5 s after the last touch while the video
+// plays, so they don't cover the top and bottom of the picture; any touch,
+// key or mouse move brings them back. Never while paused or writing a note.
+let playerIdleTimer = null;
+function pokePlayer() {
+  const wrap = document.getElementById('player-fs-wrap');
+  if (!wrap) return;
+  wrap.classList.remove('pl-idle');
+  clearTimeout(playerIdleTimer);
+  playerIdleTimer = setTimeout(() => {
+    const w = document.getElementById('player-fs-wrap'), v = playerVideo();
+    if (w && v && isPlayerFull(w) && !v.paused && !state.noteOpen) w.classList.add('pl-idle');
+  }, 2500);
+}
+
+function togglePlayerPlay() {
+  const video = playerVideo();
+  if (!video) return;
+  if (video.paused) video.play().catch(() => {}); else video.pause();
+}
+function stepPlayer(seconds) {
+  const video = playerVideo();
+  if (!video) return;
+  video.pause();
+  const end = isFinite(video.duration) ? video.duration - 0.001 : Infinity;
+  video.currentTime = Math.max(0, Math.min(end, video.currentTime + seconds));
+  syncPlayerBar();
+}
+function cyclePlayerRate() {
+  const i = PLAYER_RATES.indexOf(state.player.rate);
+  state.player.rate = PLAYER_RATES[(i + 1) % PLAYER_RATES.length];
+  const video = playerVideo();
+  if (video) video.defaultPlaybackRate = video.playbackRate = state.player.rate;
+  syncPlayerBar();
+}
+function togglePlayerLoop() {
+  state.player.loop = !state.player.loop;
+  const video = playerVideo();
+  if (video) video.loop = state.player.loop;
+  syncPlayerBar();
+}
+// The note starts with the moment it is about, so the rewrite (and you,
+// later) know which frame "the tail grows out of its face" means.
+function openPlayerNote() {
+  const video = playerVideo();
+  if (!video) return;
+  video.pause();
+  const t = video.currentTime || 0;
+  state.noteOpen = true;
+  state.fsFeedbackReview = null;
+  updateFsOverlay();
+  const input = document.getElementById('fs-feedback-input');
+  if (input) {
+    input.value = `At ${fmtPlayerTime(t)} (frame ${playerFrame(t)}): `;
+    input.focus();
+    input.selectionStart = input.selectionEnd = input.value.length;
+  }
+}
+function closePlayerNote() {
+  state.noteOpen = false;
+  state.fsFeedbackReview = null;
+  updateFsOverlay();
+  pokePlayer();
+}
+
+// Keys while the player has the focus (a click anywhere in it gives it the
+// focus). Not while typing a note: those keys are letters there.
+const PLAYER_KEYS = {
+  ' ': togglePlayerPlay, k: togglePlayerPlay,
+  arrowleft: () => stepPlayer(-1 / PLAYER_FPS), ',': () => stepPlayer(-1 / PLAYER_FPS),
+  arrowright: () => stepPlayer(1 / PLAYER_FPS), '.': () => stepPlayer(1 / PLAYER_FPS),
+  j: () => stepPlayer(-1), l: () => stepPlayer(1),
+  arrowup: () => playAdjacentVideo(-1), arrowdown: () => playAdjacentVideo(1),
+  f: () => (isPlayerFull(document.getElementById('player-fs-wrap')) ? exitPlayerFull() : enterPlayerFull()),
+  n: openPlayerNote,
+};
+function onPlayerKeydown(ev) {
+  if (!ev.target.closest || !ev.target.closest('#player-fs-wrap')) return;
+  if (ev.target.matches('textarea, input:not([type=range])') || ev.ctrlKey || ev.metaKey || ev.altKey) return;
+  const act = PLAYER_KEYS[ev.key.toLowerCase()];
+  if (!act) return;
+  ev.preventDefault();
+  act();
+  pokePlayer();
+}
+
+// Swipe up or down on the video in full screen for the next or previous
+// video, as in Shorts. A tap plays or pauses; in full screen, a tap while
+// the bars are hidden only brings them back.
+let playerPointer = null, playerSwipedAt = 0;
+function onPlayerPointerDown(ev) {
+  if (!ev.target.closest('#player')) return;
+  playerPointer = { x: ev.clientX, y: ev.clientY };
+}
+function onPlayerPointerUp(ev) {
+  const start = playerPointer;
+  playerPointer = null;
+  if (!start) return;
+  const dx = ev.clientX - start.x, dy = ev.clientY - start.y;
+  const wrap = document.getElementById('player-fs-wrap');
+  if (isPlayerFull(wrap) && Math.abs(dy) > 60 && Math.abs(dy) > Math.abs(dx)) {
+    playerSwipedAt = Date.now();
+    playAdjacentVideo(dy < 0 ? 1 : -1);
+  }
+}
+function onPlayerVideoClick() {
+  if (Date.now() - playerSwipedAt < 400) return;
+  const wrap = document.getElementById('player-fs-wrap');
+  if (wrap && wrap.classList.contains('pl-idle')) { pokePlayer(); return; }
+  togglePlayerPlay();
+}
+
+// The <video> has no browser controls, but a browser shortcut can still
+// put the bare <video> in full screen, without the tool's bar. Then move
+// full screen to the wrapper instead. Leaving full screen by the browser's
+// own way (Esc) also has to bring the bars back and swap the bar's icon.
 document.addEventListener('fullscreenchange', () => {
   const fsEl = document.fullscreenElement;
   const video = document.querySelector('#player video');
@@ -5255,45 +5473,71 @@ document.addEventListener('fullscreenchange', () => {
       if (wrap && wrap.requestFullscreen) wrap.requestFullscreen().catch(() => {});
     }).catch(() => {});
   }
+  const wrap = document.getElementById('player-fs-wrap');
+  if (wrap && !isPlayerFull(wrap)) wrap.classList.remove('pl-idle');
+  syncPlayerBar();
 });
 
-// fsControls/feedbackInline/feedbackBanner html, shared by renderPlayerCard
-// (full render, and its in-place-during-fullscreen branch) and
-// updateFsOverlay (the lightweight path used when only these overlay
-// elements changed -- e.g. toggling Review mode -- and the video itself
-// must NOT be touched, or the browser restarts/rebuffers it from
-// scratch). Kept as its own function purely so those two callers can't
-// drift out of sync with each other.
+// The player's top line, control bar, note box and status, shared by
+// renderPlayerCard (full render, and its in-place-during-fullscreen
+// branch) and updateFsOverlay (the lightweight path used when only these
+// changed -- e.g. opening the note box -- and the video itself must NOT be
+// touched, or the browser restarts/rebuffers it from scratch). Kept as its
+// own function purely so those two callers can't drift out of sync.
+// The same top line and bar serve the small player and full screen; CSS
+// lays them over the video in full screen and shows the close button there.
 function buildFsOverlayHtml() {
   const sel = state.selected;
   const list = sel ? filteredVideoList() : [];
   const idx = sel ? list.findIndex(v => v.folder === sel.folder && v.location === sel.location) : -1;
-  const fsControls = (sel && state.playerHtml) ? `
-    <div class="player-fs-controls">
-      <button data-action="fs-prev" ${idx <= 0 ? 'disabled' : ''} title="Previous video">&larr; Prev</button>
-      <button data-action="fs-next" ${idx === -1 || idx >= list.length - 1 ? 'disabled' : ''} title="Next video">Next &rarr;</button>
-      <span class="fs-spacer"></span>
-      <button data-action="fs-review-toggle" title="${state.reviewMode ? 'Hide the feedback box' : 'Show a feedback box under the video, for this and every video you navigate to next'}">${state.reviewMode ? 'Review mode: on' : 'Review mode'}</button>
-      <button data-action="fs-move" title="${sel.location === 'active' ? 'Move to Reviewed' : 'Move to Active'}">${sel.location === 'active' ? '&rarr; Reviewed' : '&rarr; Active'}</button>
-      <button data-action="fs-exit" title="Exit fullscreen">Exit fullscreen</button>
+  const v = selectedVideo();
+  const has = !!(sel && state.playerHtml);
+  const name = v ? `${v.number != null ? '#' + v.number + ' ' : ''}${esc(v.title)}` : (sel ? esc(sel.folder) : '');
+  const topLine = has ? `
+    <div class="pl-top">
+      <button type="button" class="pl-btn pl-close" data-action="fs-exit" aria-label="Close full screen" title="Close full screen (Esc)">${PL_ICON.close}</button>
+      <div class="pl-title">
+        <div class="pl-name">${name}</div>
+        <div class="pl-pos">${idx + 1} of ${list.length}${state.reservePlaying ? ' &middot; an earlier take' : ''}<span class="pl-swipe"> &middot; or swipe up and down</span></div>
+      </div>
+      <button type="button" class="pl-btn" data-action="fs-prev" ${idx <= 0 ? 'disabled' : ''} aria-label="Previous video" title="Previous video (&uarr;)">${PL_ICON.up}</button>
+      <button type="button" class="pl-btn" data-action="fs-next" ${idx === -1 || idx >= list.length - 1 ? 'disabled' : ''} aria-label="Next video" title="Next video (&darr;)">${PL_ICON.down}</button>
     </div>` : '';
-  // .player-fs-feedback (CSS) pins this to the bottom of the fullscreen
-  // video, matching .player-fs-controls' top bar -- and like that bar,
-  // only ever actually visible via the :fullscreen selector, so this is
-  // fullscreen's OWN feedback path, separate from the small player's
-  // "Provide feedback" popup (a modal works fine there; it only breaks
-  // inside real fullscreen, since confirmModal/promptModal append to
-  // document.body, outside the fullscreened element's subtree, where the
-  // Fullscreen API won't paint it). Only rendered when Review mode is
-  // on -- defaults to true (see state's own init) since fullscreen is
-  // primarily used for review passes here, but stays a toggle (not
-  // rendered unconditionally) so it can be switched off for plain
-  // viewing; persists across Prev/Next either way, so a review pass
-  // doesn't re-enable/re-disable it per video.
+  // The buttons' icons and labels are filled in by syncPlayerBar, which
+  // runs on every change of the video's state.
+  const bar = has ? `
+    <div class="pl-bar">
+      <div class="pl-scrub-row">
+        <span class="pl-time" id="pl-time"></span>
+        <div class="pl-scrub">
+          <div class="pl-rail"></div><div class="pl-fill" id="pl-fill"></div>
+          <input type="range" id="pl-range" min="0" max="0" step="${(1 / PLAYER_FPS).toFixed(4)}" value="0" aria-label="Position in the video">
+        </div>
+        <span class="pl-dur" id="pl-dur"></span>
+      </div>
+      <div class="pl-buttons">
+        <div class="pl-group">
+          <button type="button" class="pl-btn" data-action="pl-back" aria-label="One frame back" title="One frame back (&larr;)">${PL_ICON.back}</button>
+          <button type="button" class="pl-btn pl-play" id="pl-play" data-action="pl-play" aria-label="Play">${PL_ICON.play}</button>
+          <button type="button" class="pl-btn" data-action="pl-fwd" aria-label="One frame forward" title="One frame forward (&rarr;)">${PL_ICON.fwd}</button>
+        </div>
+        <div class="pl-group">
+          <button type="button" class="pl-btn" id="pl-rate" data-action="pl-rate" aria-label="Speed" title="Speed: 1&times;, &frac12;&times;, &frac14;&times;">1&times;</button>
+          <button type="button" class="pl-btn" id="pl-loop" data-action="pl-loop" aria-pressed="true" aria-label="Loop" title="Loop">${PL_ICON.loop}</button>
+          <button type="button" class="pl-btn" data-action="pl-note" aria-label="Note at this moment" title="Note at this moment (N)">${PL_ICON.note}</button>
+          <button type="button" class="pl-btn" id="pl-full" data-action="pl-full" aria-label="Full screen">${PL_ICON.full}</button>
+        </div>
+      </div>
+    </div>` : '';
+  // The note box: opened by the bar's Note button (openPlayerNote), in the
+  // small player and in full screen alike -- a modal can't be used, since
+  // confirmModal/promptModal append to document.body, outside the
+  // fullscreened element's subtree, where the Fullscreen API won't paint
+  // it. Until 1.5.0 it hid behind a "Review mode" switch in full screen
+  // only; the controls needing a mode first was the complaint.
   // Branches on state.fsFeedbackReview: null shows the plain note
-  // textarea (the starting point); set shows the SAME propose/accept/
-  // retry/refine loop feedbackReviewModal gives the small player, just
-  // inline instead of in a modal -- see runInlineFeedbackPreview/
+  // textarea (the starting point); set shows the propose/accept/
+  // retry/refine loop -- see runInlineFeedbackPreview/
   // acceptInlineFeedback. feedbackChatLogHtml renders the actual
   // scrollable conversation (summary/model per attempt, or a spinner
   // while generating), shared with the modal version so the two can't
@@ -5326,40 +5570,45 @@ function buildFsOverlayHtml() {
       <div class="gap-3 items-start row">
         <textarea id="fs-feedback-input" rows="2" class="flex-1 text-sm" spellcheck="true"
                   onkeydown="onFeedbackTextareaKeydown(event, submitInlineFeedback)"
-                  placeholder="What didn't work about this video? The AI will propose a revision for you to review before anything renders."></textarea>
-        <button data-action="fs-feedback-submit" title="Ask the AI to propose a revision -- nothing renders until you review and Accept it.">Submit</button>
+                  placeholder="What is wrong at this moment? The AI will propose a revision for you to review before anything renders."></textarea>
+        <button data-action="fs-feedback-submit" title="Ask the AI to propose a revision -- nothing renders until you review and Accept it.">Send</button>
       </div>`;
-  const feedbackInline = (sel && state.playerHtml && state.reviewMode) ? `
-    <div class="player-fs-feedback" id="fs-feedback-inline">${feedbackReviewBody}</div>` : '';
+  const feedbackInline = (has && state.noteOpen) ? `
+    <div class="player-fs-feedback" id="fs-feedback-inline">
+      <div class="pl-note-head"><span>Note on this video</span>
+        <button type="button" data-action="pl-note-cancel" ${state.fsFeedbackReview && state.fsFeedbackReview.generating ? 'disabled' : ''}>Close</button></div>
+      ${feedbackReviewBody}</div>` : '';
   // Empty/hidden placeholder, filled in and shown/hidden by
   // pollFeedbackQueueOnce() -- a corner overlay ON the video (see
   // .player-status-overlay's own CSS comment), kept inside
   // player-fs-wrap (not the manage row below) so it's visible during
-  // fullscreen too, same reasoning as fsControls itself, and NOT gated
-  // to Review mode like feedbackInline above -- render status is worth
-  // showing even with Review mode off.
+  // fullscreen too, and NOT gated to the note box like feedbackInline
+  // above -- render status is worth showing with the box closed.
   const feedbackBanner = '<div id="feedback-queue-banner" class="player-status-overlay"></div>';
-  return { fsControls, feedbackInline, feedbackBanner };
+  return { topLine, bar, feedbackInline, feedbackBanner };
 }
 
-// Patches ONLY the overlay elements (controls bar, feedback box, status
-// banner) inside player-fs-wrap, in place -- never touches #player, so
-// the <video> element is never recreated and playback isn't interrupted.
-// Used for changes that don't involve a different video, like toggling
-// Review mode; renderPlayerCard's own in-place-fullscreen branch
+// Patches ONLY the overlay elements (top line, control bar, note box,
+// status banner) inside player-fs-wrap, in place -- never touches #player,
+// so the <video> element is never recreated and playback isn't
+// interrupted. Used for changes that don't involve a different video, like
+// opening the note box; renderPlayerCard's own in-place-fullscreen branch
 // (below) additionally updates #player for the cases where the video
 // itself DID change (Prev/Next).
 function updateFsOverlay() {
   const wrap = document.getElementById('player-fs-wrap');
   if (!wrap) return;
-  const { fsControls, feedbackInline, feedbackBanner } = buildFsOverlayHtml();
-  const controls = wrap.querySelector('.player-fs-controls');
-  if (controls) controls.outerHTML = fsControls || '';
-  else if (fsControls) wrap.insertAdjacentHTML('beforeend', fsControls);
-  const inline = wrap.querySelector('#fs-feedback-inline');
-  if (inline) inline.outerHTML = feedbackInline || '';
-  else if (feedbackInline) wrap.insertAdjacentHTML('beforeend', feedbackInline);
+  const { topLine, bar, feedbackInline, feedbackBanner } = buildFsOverlayHtml();
+  const swap = (selector, html, place) => {
+    const el = wrap.querySelector(selector);
+    if (el) el.outerHTML = html || '';
+    else if (html) place(html);
+  };
+  swap('.pl-top', topLine, html => wrap.insertAdjacentHTML('afterbegin', html));
+  swap('.pl-bar', bar, html => document.getElementById('player').insertAdjacentHTML('afterend', html));
+  swap('#fs-feedback-inline', feedbackInline, html => (wrap.querySelector('.pl-bar') || document.getElementById('player')).insertAdjacentHTML('afterend', html));
   if (!wrap.querySelector('#feedback-queue-banner')) wrap.insertAdjacentHTML('beforeend', feedbackBanner);
+  syncPlayerBar();
 }
 
 // "18 Dec, 22:40" in the viewer's own time zone.
@@ -5398,17 +5647,18 @@ function renderPlayerCard() {
   const sel = state.selected;
   const manage = sel ? `
     <div class="mt-5 row">
-      <span class="muted">${sel.location === 'active' ? 'Active' : 'Reviewed'}</span>
-      <button data-action="move">${sel.location === 'active' ? '&rarr; Move to Reviewed' : '&rarr; Move to Active'}</button>
-      <button data-action="feedback">Provide feedback</button>
+      ${sel.location === 'active'
+        ? '<button data-action="move" class="btn-primary" title="Moves it to Reviewed. Nothing is uploaded.">Approve</button>'
+        : '<button data-action="move" title="Moves it back to Active, to be watched again">Back to Active</button>'}
       ${selectedVideo() && selectedVideo().number_owner ? `<button data-action="retitle" title="Same Tale, corrected title: rename this video to the row's title">Rename</button>
       <button data-action="renumber" title="The row now holds another idea: give this video a row with no video, or a new row at the end">Renumber</button>` : ''}
-      <button data-action="delete">Delete</button>
+      <span class="flex-1"></span>
+      <button data-action="delete" class="btn-danger">Delete</button>
     </div>
     ${selectedVideo() && selectedVideo().number_owner ? `<p class="muted text-sm">#${selectedVideo().number}'s row is now titled ${esc(selectedVideo().number_owner)}, so this video can't be uploaded or rendered again under it. Rename it if it is the same Tale with a corrected title; Renumber it if the row now holds another idea.</p>` : ''}
     ${selectedVideo() && selectedVideo().seeds ? `<p class="muted text-sm" title="The random seeds this video was rendered with. A re-render reuses them unless New seed is ticked in Manage, so only what you changed differs.">Seeds: ${selectedVideo().seeds.map(n => esc(String(n))).join(', ')}</p>` : ''}
     ${reserveHtml(selectedVideo())}` : '';
-  const { fsControls, feedbackInline, feedbackBanner } = buildFsOverlayHtml();
+  const { topLine, bar, feedbackInline, feedbackBanner } = buildFsOverlayHtml();
 
   // Replacing player-fs-wrap's own innerHTML (or its parent's, which
   // destroys and recreates this exact node) immediately exits
@@ -5422,10 +5672,13 @@ function renderPlayerCard() {
   // Fullscreen API only renders the fullscreened element's own
   // subtree), so nothing is lost by leaving them untouched here.
   const wrap = document.getElementById('player-fs-wrap');
-  if (isPlayerFull(wrap)) {
-    document.getElementById('player').innerHTML =
-      state.playerHtml || '<div class="muted">select a video below to play</div>';
+  // A row with no video file has nothing to show full screen, and no bar
+  // to close it with: leave full screen and render the card as usual.
+  if (isPlayerFull(wrap) && !state.playerHtml) exitPlayerFull();
+  else if (isPlayerFull(wrap)) {
+    document.getElementById('player').innerHTML = state.playerHtml;
     updateFsOverlay();
+    bindPlayer();
     // Navigating Prev/Next while actually fullscreen goes through THIS
     // branch, not the full-render one below (which already calls this)
     // -- without it, the status overlay would keep showing the PREVIOUS
@@ -5437,16 +5690,16 @@ function renderPlayerCard() {
   }
 
   document.getElementById('sidebar-player-card').innerHTML = `
-    <h3>Player
-      ${state.playerHtml ? '<button data-action="fullscreen" class="float-right" title="Fullscreen with prev/next/move controls">&#x26F6; Fullscreen</button>' : ''}
-    </h3>
-    <div class="player-fs-wrap" id="player-fs-wrap">
+    ${state.playerHtml ? '' : '<h3>Player</h3>'}
+    <div class="player-fs-wrap${state.playerHtml ? ' has-video' : ''}" id="player-fs-wrap" ${state.playerHtml ? 'tabindex="0" aria-label="Video player"' : ''}>
+      ${topLine}
       <div id="player">${state.playerHtml || '<div class="muted">select a video below to play</div>'}</div>
-      ${fsControls}
+      ${bar}
       ${feedbackInline}
       ${feedbackBanner}
     </div>
     ${manage}`;
+  bindPlayer();
   pollFeedbackQueueOnce();
 }
 
@@ -5703,20 +5956,26 @@ sidebar.addEventListener('click', (ev) => {
     else if (action === 'reserve-play') playVideo(state.selected.folder, state.selected.location, state.selected.video_file, actionBtn.dataset.id);
     else if (action === 'reserve-restore') restoreReserve(actionBtn.dataset.id);
     else if (action === 'reserve-delete') removeReserve(actionBtn.dataset.id);
-    else if (action === 'feedback') submitVideoFeedback();
-    // updateFsOverlay (not renderPlayerCard) -- the video itself isn't
-    // changing, so don't touch #player and force a reload/rebuffer of it.
-    else if (action === 'fs-review-toggle') { state.reviewMode = !state.reviewMode; updateFsOverlay(); }
+    // The player's own bar. pokePlayer: any press brings the bars back
+    // in full screen and restarts their 2.5 s fade.
+    else if (action === 'pl-play') { togglePlayerPlay(); pokePlayer(); }
+    else if (action === 'pl-back') { stepPlayer(-1 / PLAYER_FPS); pokePlayer(); }
+    else if (action === 'pl-fwd') { stepPlayer(1 / PLAYER_FPS); pokePlayer(); }
+    else if (action === 'pl-rate') { cyclePlayerRate(); pokePlayer(); }
+    else if (action === 'pl-loop') { togglePlayerLoop(); pokePlayer(); }
+    else if (action === 'pl-note') openPlayerNote();
+    else if (action === 'pl-note-cancel') closePlayerNote();
+    else if (action === 'pl-full') { if (isPlayerFull(document.getElementById('player-fs-wrap'))) exitPlayerFull(); else enterPlayerFull(); }
     else if (action === 'fs-feedback-submit') submitInlineFeedback();
     else if (action === 'fs-review-retry') runInlineFeedbackPreview(state.fsFeedbackReview.note, null);
     else if (action === 'fs-review-refine') submitInlineRefine();
     else if (action === 'fs-review-accept') acceptInlineFeedback();
-    else if (action === 'fullscreen') enterPlayerFull();
     else if (action === 'fs-exit') exitPlayerFull();
     else if (action === 'fs-prev') playAdjacentVideo(-1);
     else if (action === 'fs-next') playAdjacentVideo(1);
     return;
   }
+  if (ev.target.closest('#player video')) { onPlayerVideoClick(); return; }
   const row = ev.target.closest('.video-item');
   if (!row) return;
   const folder = row.dataset.folder, location = row.dataset.location, video = row.dataset.video;
@@ -5728,7 +5987,18 @@ sidebar.addEventListener('click', (ev) => {
   if (phoneLayout.matches) window.scrollTo(0, 0);
 });
 
+sidebar.addEventListener('keydown', onPlayerKeydown);
+sidebar.addEventListener('pointerdown', onPlayerPointerDown);
+sidebar.addEventListener('pointerup', onPlayerPointerUp);
+sidebar.addEventListener('pointermove', (ev) => { if (ev.pointerType === 'mouse' && ev.target.closest('#player-fs-wrap.is-full, #player-fs-wrap:fullscreen')) pokePlayer(); });
+
 sidebar.addEventListener('input', (ev) => {
+  if (ev.target.id === 'pl-range') {
+    const video = playerVideo();
+    if (video) video.currentTime = Number(ev.target.value);
+    syncPlayerBar(); pokePlayer();
+    return;
+  }
   if (ev.target.id !== 'media-filter') return;
   state.mediaFilter = ev.target.value;
   const pos = ev.target.selectionStart;
@@ -5745,21 +6015,16 @@ function playVideo(folder, location, filename, reserveId = null) {
   // same reasoning the old plain textarea had for clearing itself on
   // navigation, just now covering the whole propose/accept state.
   state.fsFeedbackReview = null;
+  state.noteOpen = false;
   state.reservePlaying = reserveId;
   // The same address holds another video after a re-render or a Restore;
   // without the render time in it the browser can replay the old one.
   const v = (state.videos || []).find(x => x.folder === folder && x.location === location);
   const src = `/${reserveId ? 'reserve-media' : 'media'}/${encodeURIComponent(state.project)}/${location}/${encodeURIComponent(folder)}/` +
     (reserveId ? encodeURIComponent(reserveId) : `${encodeURIComponent(filename)}?t=${encodeURIComponent((v && v.rendered_at) || '')}`);
-  // controlsList="nofullscreen" hides the <video> element's OWN native
-  // fullscreen button (Chrome/Edge honor this; Firefox has no such
-  // attribute and shows it anyway, caught instead by the
-  // 'fullscreenchange' listener near playAdjacentVideo below) -- without
-  // it, that native button fullscreens just the raw <video> tag,
-  // bypassing player-fs-wrap entirely and losing Prev/Next/Move/Review
-  // mode. The app's own "Fullscreen" button (and the redirect below) are
-  // the only paths meant to reach real fullscreen.
-  state.playerHtml = `<video controls autoplay playsinline controlsList="nofullscreen" style="width:100%;border-radius:6px" src="${src}"></video>`;
+  // No browser controls: the tool's own bar (buildFsOverlayHtml) has frame
+  // steps and slow motion, and its full screen keeps Prev/Next.
+  state.playerHtml = `<video autoplay playsinline preload="auto" src="${src}"></video>`;
   renderPlayerCard();
 }
 
@@ -5980,9 +6245,8 @@ async function deleteVideo(folder, location) {
 }
 
 // Renders JUST the review text (summary/model, or a generating spinner,
-// or an error) -- shared between the small player's modal
-// (feedbackReviewModal) and fullscreen's inline box (buildFsOverlayHtml)
-// since both show the exact same review STATE shape
+// or an error) -- shared between the player's note box
+// (buildFsOverlayHtml) and the golden-rules modal, since both show the exact same review STATE shape
 // ({generating}/{error}/{content, summary, model}), just wrapped in
 // different surrounding markup (a modal card vs an overlay bar).
 // actionsHtml (Try again/Accept -- built by each caller, since the
@@ -6024,130 +6288,10 @@ function announceFeedbackQueued(queuedPosition) {
   startFeedbackPolling();
 }
 
-// The small (non-fullscreen) player's "Provide feedback" action --
-// resolves the row's number the same way deleteVideo does (state.selected
-// only carries folder/location, not number), opens promptModal for the
-// initial note (fine here since this is never reachable while actually
-// fullscreen -- that case has its own path below), then hands off to
-// feedbackReviewModal for the propose/accept/retry/refine loop.
-async function submitVideoFeedback() {
-  const sel = state.selected;
-  if (!sel) return;
-  const v = (state.videos || []).find(x => x.folder === sel.folder && x.location === sel.location);
-  if (!v || v.number == null) {
-    alert('This folder name doesn\'t match the expected "<label> #<number> <title>" pattern, so it has no number to give feedback against.');
-    return;
-  }
-  const note = await promptModal(
-    `What didn't work about #${v.number}? The AI will propose a revision for you to review ` +
-    `before anything renders.`,
-    "e.g. the melon joke didn't land, pacing too slow, wrong voice...");
-  if (!note) return;
-  const queuedPosition = await feedbackReviewModal(v.number, note);
-  if (queuedPosition) announceFeedbackQueued(queuedPosition);
-}
-
-// Modal version of the propose/accept/retry/refine loop, used by the
-// small player only -- a modal works fine there (only actual fullscreen
-// breaks a document.body-appended overlay, see buildFsOverlayHtml's own
-// comment on why fullscreen needs the separate inline version below).
-// Calls /api/manage/preview-feedback to generate (never writes/renders
-// anything on its own), re-renders the SAME card in place for every
-// retry/refine so it never stacks modals, and only calls
-// /api/manage/accept-feedback -- the actual commit -- once the human
-// clicks Accept. Resolves the queued_position on accept, or false on
-// Cancel/click-outside (both disabled while a generation is in flight,
-// so a click can't abandon an in-flight request the human can no longer
-// see or act on).
-function feedbackReviewModal(number, initialNote) {
-  return new Promise((resolve) => {
-    const overlay = document.createElement('div');
-    overlay.className = 'mf-confirm-overlay';
-    document.body.appendChild(overlay);
-    let review = { generating: true, note: initialNote, history: [{ role: 'user', text: initialNote }] };
-    const render = () => {
-      // Try again/Accept render INSIDE the latest assistant bubble (see
-      // feedbackChatLogHtml's actionsHtml param) -- Cancel stays its
-      // own row since it's a modal-only concept, not an action on any
-      // particular response.
-      const actionsHtml = !review.generating ? `
-        <div class="mt-4 gap-3 row">
-          <button type="button" id="fr-modal-retry">Try again</button>
-          <button type="button" id="fr-modal-accept" class="btn-primary" ${review.content ? '' : 'disabled'}
-                  title="${review.content ? 'Write this revision and queue its render' : 'Nothing to accept yet -- this was advice, not a proposed change. Reply below (e.g. \'do that\') to actually request the revision, then Accept.'}">Accept</button>
-        </div>` : '';
-      overlay.innerHTML = `
-        <div class="card mf-confirm-card">
-          <p class="mf-confirm-message">Feedback for #${number}</p>
-          <div class="chat-log" id="fr-modal-chat-log">${feedbackChatLogHtml(review, actionsHtml)}</div>
-          ${!review.generating ? `
-            <div class="mt-5 row row-end">
-              <button type="button" id="fr-modal-cancel">Cancel</button>
-            </div>
-            <div class="mt-5 items-start gap-3 row">
-              <textarea id="fr-modal-refine" rows="2" class="flex-1" spellcheck="true" placeholder="${review.kind === 'advice' ? 'Reply -- e.g. \'do that\' to have it make the change...' : 'Not quite -- add more direction and try again...'}"></textarea>
-              <button type="button" id="fr-modal-refine-btn">${review.kind === 'advice' ? 'Reply' : 'Refine'}</button>
-            </div>` : ''}
-        </div>`;
-      scrollFeedbackChatToBottom('fr-modal-chat-log');
-      if (review.generating) return;
-      overlay.querySelector('#fr-modal-cancel').onclick = () => { overlay.remove(); resolve(false); };
-      overlay.querySelector('#fr-modal-retry').onclick = () => generate(review.note, null);
-      overlay.querySelector('#fr-modal-accept').onclick = accept;
-      const doRefine = () => {
-        const refineInput = overlay.querySelector('#fr-modal-refine');
-        const extra = refineInput.value.trim();
-        if (!extra) return;
-        generate(`${review.note}\n\nAdditional direction: ${extra}`, extra);
-      };
-      overlay.querySelector('#fr-modal-refine-btn').onclick = doRefine;
-      overlay.querySelector('#fr-modal-refine').addEventListener(
-        'keydown', (ev) => onFeedbackTextareaKeydown(ev, doRefine));
-    };
-    // apiNote is what actually gets sent (the full accumulated note);
-    // displayNote is what shows as a new chat bubble -- null for Try
-    // again (same note resent, nothing new to show a bubble for).
-    const generate = async (apiNote, displayNote) => {
-      const history = review.history || [];
-      if (displayNote) history.push({ role: 'user', text: displayNote });
-      review = { generating: true, note: apiNote, history };
-      render();
-      try {
-        const result = await api('POST', '/api/manage/preview-feedback', { project: state.project, number, note: apiNote });
-        // "advice": a question/discussion, not a change request -- there's
-        // no content to accept, just an answer to read. Reply in the box
-        // below (e.g. "do that") to actually request a revision.
-        const bubbleText = result.kind === 'advice' ? result.text
-          : (result.change_summary || 'The AI proposed a revision.');
-        history.push({ role: 'assistant', text: bubbleText, model: result.model });
-        review = { note: apiNote, kind: result.kind, content: result.content, model: result.model, history };
-      } catch (e) {
-        history.push({ role: 'assistant', text: e.message, isError: true });
-        review = { note: apiNote, error: e.message, history };
-      }
-      render();
-    };
-    const accept = async () => {
-      try {
-        const result = await api('POST', '/api/manage/accept-feedback',
-          { project: state.project, number, content: review.content });
-        overlay.remove();
-        resolve(result.queued_position);
-      } catch (e) { alert(e.message); }
-    };
-    overlay.onclick = (ev) => { if (ev.target === overlay && !review.generating) { overlay.remove(); resolve(false); } };
-    generate(initialNote, null);
-  });
-}
-
-// Fullscreen's own entry point -- reads Review mode's #fs-feedback-input
-// textarea instead of opening promptModal, since a modal (appended to
-// document.body) would render outside the fullscreened element's
-// subtree and be invisible while actually fullscreen (see
-// buildFsOverlayHtml's comment on feedbackInline). Kicks off the SAME
-// propose step as the modal version, just rendered inline in place --
-// see runInlineFeedbackPreview/acceptInlineFeedback and
-// buildFsOverlayHtml's feedbackInline block for the rest of that loop.
+// The note box's Send -- reads #fs-feedback-input (see buildFsOverlayHtml's
+// comment on feedbackInline for why it is not a modal) and starts the
+// propose step -- see runInlineFeedbackPreview/acceptInlineFeedback for the
+// rest of that loop.
 async function submitInlineFeedback() {
   const sel = state.selected;
   if (!sel) return;
@@ -6228,7 +6372,9 @@ async function acceptInlineFeedback() {
   try {
     const result = await api('POST', '/api/manage/accept-feedback',
       { project: state.project, number: review.number, content: review.content });
+    // Accepted: the note has done its job, so the box closes.
     state.fsFeedbackReview = null;
+    state.noteOpen = false;
     updateFsOverlay();
     announceFeedbackQueued(result.queued_position);
   } catch (e) { alert(e.message); }
@@ -6255,7 +6401,7 @@ function startFeedbackPolling() {
 }
 
 // Resolves state.selected to its video-list entry's number, the same
-// lookup deleteVideo/submitVideoFeedback use -- pollFeedbackQueueOnce's
+// lookup deleteVideo and submitInlineFeedback use -- pollFeedbackQueueOnce's
 // own "is the currently-viewed video involved in the feedback queue"
 // check needs this same number.
 function selectedVideoNumber() {
@@ -10038,7 +10184,7 @@ async function saveGoldenRules(ev) {
 }
 
 // "Review with AI" opens a propose/discuss/accept conversation, same
-// shape as the video-review feedback flow (feedbackReviewModal above):
+// shape as the video-review feedback flow (the player's note box):
 // the AI proposes a rewrite (whole set or, on request, just specific
 // sections -- see discuss_golden_rules's docstring), the human can push
 // back and iterate, and only Accept actually writes anything -- reusing
@@ -10486,6 +10632,9 @@ document.addEventListener('click', (ev) => {
   helpBubble.style.left = `${Math.max(8, Math.min(at.left, document.documentElement.clientWidth - box.width - 8))}px`;
 }, true);
 document.addEventListener('keydown', (ev) => {
+  // Real full screen ends on Esc by itself; the page-covering player
+  // (iPhone, or where full screen is refused) needs telling.
+  if (ev.key === 'Escape' && document.body.classList.contains('player-is-full')) exitPlayerFull();
   if (ev.key === 'Escape') closeHelpBubble();
   else if ((ev.key === 'Enter' || ev.key === ' ') && ev.target.matches && ev.target.matches('.mf-help')) { ev.preventDefault(); ev.target.click(); }
 });

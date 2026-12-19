@@ -1,0 +1,81 @@
+"""The video player's own controls (v1.5.0) live in web_ui.py's script and
+app.css. These catch the ways they can drift apart, or quietly fall back to
+what the user found unclear: the browser's controls, a Review mode to
+switch on first, a Full screen button outside the bar."""
+import re
+import unittest
+from pathlib import Path
+
+PIPELINE = Path(__file__).resolve().parent.parent / "_pipeline"
+CSS = (PIPELINE / "static" / "app.css").read_text(encoding="utf-8")
+PAGE = (PIPELINE / "web_ui.py").read_text(encoding="utf-8")
+RENDER = (PIPELINE / "generate_dream.py").read_text(encoding="utf-8")
+
+
+def function_body(name):
+    """The text of one top-level JS function in the page, up to the next."""
+    start = PAGE.index(f"function {name}(")
+    end = PAGE.find("\nfunction ", start + 1)
+    return PAGE[start:end]
+
+
+class PlayerTest(unittest.TestCase):
+    def test_the_video_has_no_browser_controls(self):
+        """Two sets of controls was the confusion; the tool's bar replaces them."""
+        video = re.search(r"state\.playerHtml = `<video ([^>]+)>", PAGE).group(1)
+        self.assertNotIn("controls", video)
+
+    def test_one_frame_is_one_frame_of_the_render(self):
+        rendered = set(re.findall(r'"fps": (\d+)', RENDER))
+        self.assertEqual(rendered, {re.search(r"const PLAYER_FPS = (\d+);", PAGE).group(1)})
+
+    def test_no_review_mode_to_switch_on(self):
+        self.assertNotIn("reviewMode", PAGE)
+        self.assertNotIn("fs-review-toggle", PAGE)
+
+    def test_full_screen_is_opened_from_the_bar_only(self):
+        bar = PAGE[PAGE.index('<div class="pl-bar">'):PAGE.index("// The note box: opened by the bar's Note button")]
+        self.assertIn('data-action="pl-full"', bar)
+        self.assertEqual(1, PAGE.count('data-action="pl-full"'))
+        self.assertNotIn('data-action="fullscreen"', PAGE)
+
+    def test_every_bar_button_has_a_handler(self):
+        buttons = set(re.findall(r'data-action="(pl-[a-z-]+)"', PAGE))
+        handled = set(re.findall(r"action === '(pl-[a-z-]+)'", PAGE))
+        self.assertTrue(buttons)
+        self.assertEqual(buttons, handled)
+
+    def test_ids_the_bar_is_synced_through_exist_in_its_markup(self):
+        synced = set(re.findall(r"getElementById\('(pl-[a-z]+)'\)", function_body("syncPlayerBar")))
+        markup = set(re.findall(r'id="(pl-[a-z]+)"', PAGE))
+        self.assertTrue(synced)
+        self.assertLessEqual(synced, markup)
+
+    def test_full_screen_falls_back_to_covering_the_page(self):
+        """Refused, or never answered (the desktop app's browser), the
+        button must still do something."""
+        enter = function_body("enterPlayerFull")
+        self.assertIn(".catch(", enter)
+        self.assertIn("setTimeout(fallback", enter)
+        self.assertIn("coverPageWithPlayer(wrap)", enter)
+
+    def test_back_and_escape_close_the_covering_player(self):
+        self.assertIn("history.pushState({ playerFull: true }", function_body("coverPageWithPlayer"))
+        self.assertIn("addEventListener('popstate'", PAGE)
+        self.assertRegex(PAGE, r"ev\.key === 'Escape' && document\.body\.classList\.contains\('player-is-full'\)\) exitPlayerFull\(\)")
+
+    def test_the_close_button_shows_in_full_screen_only(self):
+        """button.pl-btn sets display, so the hiding rule must be at least as specific."""
+        self.assertIn("button.pl-btn.pl-close { display: none; }", CSS.replace(".pl-swipe, ", ""))
+        self.assertIn(".player-fs-wrap:is(:fullscreen, .is-full) button.pl-btn.pl-close { display: inline-flex; }", CSS)
+
+    def test_the_bars_fade_only_in_full_screen_and_never_while_paused(self):
+        poke = function_body("pokePlayer")
+        self.assertIn("isPlayerFull(w) && !v.paused && !state.noteOpen", poke)
+
+    def test_a_note_starts_with_its_moment(self):
+        self.assertIn("`At ${fmtPlayerTime(t)} (frame ${playerFrame(t)}): `", function_body("openPlayerNote"))
+
+
+if __name__ == "__main__":
+    unittest.main()
