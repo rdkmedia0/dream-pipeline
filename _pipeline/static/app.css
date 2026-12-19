@@ -177,14 +177,33 @@ textarea { min-height: 8rem; }
 .player-fs-wrap.has-video { background: #101216; color: #fff; border-radius: var(--radius-sm); overflow: hidden; outline: none; }
 .player-fs-wrap.has-video:focus-visible { box-shadow: 0 0 0 2px var(--accent); }
 .player-fs-wrap.has-video .sidebar-player video, .player-fs-wrap.has-video video { border-radius: 0; cursor: pointer; }
-.player-fs-wrap:is(:fullscreen, .is-full) { background: #000; border-radius: 0; }
+.player-fs-wrap #player { position: relative; }
+/* Full screen (1.5.2): top line, picture, note and bar stacked in a column,
+   so nothing covers the picture. On a 375 x 812 phone an upright Short is
+   656 px tall and leaves 156 px: the top line (65) and the bar (90) fit
+   there, where laid over the picture they hid 12 px at each edge, which is
+   where faults often are. The bars then have no reason to fade. Only a
+   phone on its side has no room for that, see the landscape rules below. */
+.player-fs-wrap:is(:fullscreen, .is-full) {
+  background: #000; border-radius: 0; display: flex; flex-direction: column;
+  height: 100vh; height: 100dvh;
+}
 .player-fs-wrap:is(:fullscreen, .is-full) #player {
-  position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+  order: 1; flex: 1 1 auto; min-height: 0;
   touch-action: none;  /* the swipe to the next video, not a page scroll */
 }
 .player-fs-wrap:is(:fullscreen, .is-full) video {
-  max-height: 100vh; max-width: 100vw; width: auto; height: auto; object-fit: contain;
+  position: absolute; inset: 0; width: 100%; height: 100%; max-height: none; object-fit: contain;
 }
+/* Tap feedback: the bar's Play icon is far from where the eyes are. Shown
+   by flashPlayerTap with an opacity-only fade, as it happens tens of times
+   a day (and not for keys, which need no motion at all). */
+.pl-tap {
+  position: absolute; left: 50%; top: 50%; width: 64px; height: 64px; margin: -32px 0 0 -32px;
+  border-radius: 50%; background: rgba(0,0,0,0.55); color: #fff; opacity: 0; pointer-events: none;
+  display: flex; align-items: center; justify-content: center;
+}
+.pl-tap svg { width: 30px; height: 30px; }
 
 /* The player's own top line and control bar (buildFsOverlayHtml). Under
    and over the video in the small player; laid over it in full screen,
@@ -195,7 +214,8 @@ textarea { min-height: 8rem; }
 .pl-name { font-weight: 600; font-size: 0.95rem; line-height: 1.25;
   display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .pl-pos { font-size: 0.8rem; color: #c3c8d2; }
-.pl-swipe, button.pl-btn.pl-close { display: none; }  /* full screen only */
+.pl-top .pl-approve { display: none; }  /* full screen only */
+button.pl-btn.pl-close { display: none; }  /* full screen only */
 .pl-bar { padding: 0.1rem 0.4rem 0.35rem; }
 .pl-scrub-row { display: flex; align-items: center; gap: 0.6rem; padding: 0 0.35rem; }
 .pl-time, .pl-dur { font-size: 0.8rem; font-variant-numeric: tabular-nums; white-space: nowrap; color: #e6e8ec; }
@@ -247,19 +267,47 @@ button.pl-btn:focus-visible { outline: 2px solid #8ab4f8; outline-offset: 1px; }
   button.pl-btn { width: 36px; height: 36px; min-width: 36px; min-height: 36px; border-radius: 8px; }
   button.pl-btn.pl-play { border-radius: 18px; }
 }
-.player-fs-wrap:is(:fullscreen, .is-full) .pl-top,
-.player-fs-wrap:is(:fullscreen, .is-full) .pl-bar {
-  position: absolute; left: 0; right: 0; z-index: 5; background: rgba(10,11,14,0.72);
-  transition: opacity 200ms ease;
+/* The top line, note and bar keep to 30rem, centred: across a 1440 px
+   screen Play and Full screen sat 1,400 px apart. About the width of an
+   upright picture on a desktop screen. */
+.player-fs-wrap:is(:fullscreen, .is-full) :is(.pl-top, .pl-bar, .player-fs-feedback) {
+  flex: none; width: 100%; max-width: 30rem; margin: 0 auto; box-sizing: border-box;
 }
-.player-fs-wrap:is(:fullscreen, .is-full) .pl-top { top: 0; padding-top: calc(0.25rem + env(safe-area-inset-top, 0px)); padding-left: 0.25rem; }
-.player-fs-wrap:is(:fullscreen, .is-full) .pl-bar { bottom: 0; padding-bottom: calc(0.5rem + env(safe-area-inset-bottom, 0px)); }
+.player-fs-wrap:is(:fullscreen, .is-full) .pl-top { order: 0; padding-top: calc(0.25rem + env(safe-area-inset-top, 0px)); padding-left: 0.25rem; }
+.player-fs-wrap:is(:fullscreen, .is-full) .player-fs-feedback { order: 2; }
+.player-fs-wrap:is(:fullscreen, .is-full) .pl-bar { order: 3; padding-bottom: calc(0.5rem + env(safe-area-inset-bottom, 0px)); }
 .player-fs-wrap:is(:fullscreen, .is-full) button.pl-btn.pl-close { display: inline-flex; }
-.player-fs-wrap:is(:fullscreen, .is-full) .pl-swipe { display: inline; }
-.player-fs-wrap.pl-idle :is(.pl-top, .pl-bar) { opacity: 0; pointer-events: none; transition-duration: 150ms; }
-.player-fs-wrap.pl-idle { cursor: none; }
-.player-fs-wrap.pl-idle video { cursor: none; }
+.player-fs-wrap:is(:fullscreen, .is-full) .pl-name { display: block; white-space: nowrap; text-overflow: ellipsis; }
+.player-fs-wrap:is(:fullscreen, .is-full) .pl-pos { font-size: 0.75rem; }
+.player-fs-wrap:is(:fullscreen, .is-full) .pl-top .pl-approve {
+  display: inline-flex; align-items: center; flex: none; height: 34px; min-height: 34px; padding: 0 0.85rem;
+  margin: 0 0.2rem; border: 0; border-radius: 17px; background: #8ab4f8; color: #101216;
+  font-size: 0.85rem; font-weight: 600; box-shadow: none;
+}
+@media (hover: hover) and (pointer: fine) { .player-fs-wrap .pl-top .pl-approve:hover { background: #a7c6fa; } }
+/* A phone on its side: an upright picture 375 px high has no room left
+   above or below, so there the top line and bar lie over it and fade
+   while it plays (.pl-idle, see pokePlayer). Same media query as
+   playerOverlay in web_ui.py. */
+@media (orientation: landscape) and (max-height: 560px) {
+  .player-fs-wrap:is(:fullscreen, .is-full) :is(.pl-top, .pl-bar) {
+    position: absolute; left: 0; right: 0; max-width: none; z-index: 5; transition: opacity 200ms ease;
+  }
+  .player-fs-wrap:is(:fullscreen, .is-full) .pl-top { top: 0; background: linear-gradient(rgba(0,0,0,0.7), transparent); }
+  .player-fs-wrap:is(:fullscreen, .is-full) .pl-bar { bottom: 0; background: linear-gradient(transparent, rgba(0,0,0,0.75)); }
+  .player-fs-wrap:is(:fullscreen, .is-full) .player-fs-feedback {
+    position: absolute; left: 0.6rem; right: 0.6rem; width: auto; bottom: calc(5.5rem + env(safe-area-inset-bottom, 0px));
+    max-height: 60vh; z-index: 6; border: 1px solid rgba(255,255,255,0.18); border-radius: var(--radius);
+  }
+  .player-fs-wrap.pl-idle :is(.pl-top, .pl-bar) { opacity: 0; pointer-events: none; transition-duration: 150ms; }
+  .player-fs-wrap.pl-idle, .player-fs-wrap.pl-idle video { cursor: none; }
+}
 .pl-note-head { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; font-weight: 600; font-size: 0.9rem; }
+/* Close and Send together under the text, in the order people expect;
+   Close plain, since it only puts the box away. */
+.pl-note-actions { display: flex; justify-content: flex-end; align-items: center; gap: 0.5rem; }
+.player-fs-feedback button.pl-text-btn { background: transparent; border: 0; box-shadow: none; color: #c3c8d2; }
+@media (hover: hover) and (pointer: fine) { .player-fs-feedback button.pl-text-btn:hover { color: #fff; } }
 /* The note box (buildFsOverlayHtml's feedbackInline): under the bar in the
    small player, over the video in full screen. */
 /* color:#fff is the fallback for any plain text in here that isn't a
@@ -297,11 +345,10 @@ button.pl-btn:focus-visible { outline: 2px solid #8ab4f8; outline-offset: 1px; }
   flex-direction: column; align-items: stretch;
   background: rgba(20,20,20,0.92); border-top: 1px solid rgba(255,255,255,0.18);
 }
-/* Over the video in full screen, just above the control bar (which is
-   about 5.5rem high), so the paused frame being described stays in view. */
+/* In full screen it sits between the picture and the bar, and the picture
+   shrinks to make room: the frame being described stays whole. */
 .player-fs-wrap:is(:fullscreen, .is-full) .player-fs-feedback {
-  position: absolute; left: 0.6rem; right: 0.6rem; bottom: calc(6rem + env(safe-area-inset-bottom, 0px));
-  max-height: 40vh; z-index: 6; border: 1px solid rgba(255,255,255,0.18); border-radius: var(--radius);
+  max-height: 40vh; max-height: 40dvh; border: 1px solid rgba(255,255,255,0.18); border-radius: var(--radius);
 }
 .player-fs-feedback > .row { width: 100%; box-sizing: border-box; }
 .player-fs-feedback .muted { color: rgba(255,255,255,0.7); }
@@ -889,6 +936,10 @@ button.badge { border: none; min-height: 0; line-height: inherit; cursor: pointe
 /* The player covering the page where the browser has no full screen for
    page elements (iPhone), see enterPlayerFull. Below the dialogs (100). */
 .player-fs-wrap.is-full { position: fixed; inset: 0; z-index: 60; }
+/* The side panel is sticky, which makes it a stacking context: without
+   this the covering player's z-index counts only inside it, and the page
+   header (30) and the Videos/Chat tabs (25) showed on top of it. */
+body.player-is-full .sidebar { z-index: 61; }
 body.player-is-full { overflow: hidden; }
 
 ::file-selector-button { font: inherit; }

@@ -66,12 +66,29 @@ class PlayerTest(unittest.TestCase):
 
     def test_the_close_button_shows_in_full_screen_only(self):
         """button.pl-btn sets display, so the hiding rule must be at least as specific."""
-        self.assertIn("button.pl-btn.pl-close { display: none; }", CSS.replace(".pl-swipe, ", ""))
+        self.assertIn("button.pl-btn.pl-close { display: none; }", CSS)
         self.assertIn(".player-fs-wrap:is(:fullscreen, .is-full) button.pl-btn.pl-close { display: inline-flex; }", CSS)
 
-    def test_the_bars_fade_only_in_full_screen_and_never_while_paused(self):
+    def test_the_bars_fade_only_where_they_cover_the_picture(self):
+        """Full screen stacks them around the picture (1.5.2); only a phone
+        on its side lays them over it, and only there may they fade."""
         poke = function_body("pokePlayer")
-        self.assertIn("isPlayerFull(w) && !v.paused && !state.noteOpen", poke)
+        self.assertIn("isPlayerFull(w) && playerOverlay.matches && !v.paused && !state.noteOpen", poke)
+        query = re.search(r"const playerOverlay = window\.matchMedia\('([^']+)'\)", PAGE).group(1)
+        self.assertIn(f"@media {query} {{", CSS)
+        self.assertIn(".player-fs-wrap.pl-idle :is(.pl-top, .pl-bar)", CSS[CSS.index(f"@media {query} {{"):])
+
+    def test_full_screen_stacks_the_picture_between_its_bars(self):
+        self.assertIn(".player-fs-wrap:is(:fullscreen, .is-full) .pl-top { order: 0;", CSS)
+        self.assertIn(".player-fs-wrap:is(:fullscreen, .is-full) .pl-bar { order: 3;", CSS)
+
+    def test_approve_in_full_screen_stays_in_full_screen(self):
+        """moveVideo rebuilds the side panel, which ends full screen."""
+        self.assertIn("action === 'fs-move') approveInFull();", PAGE)
+        approve = function_body("approveInFull")
+        self.assertNotIn("moveVideo(", approve)
+        self.assertIn("playVideo(next.folder", approve)
+        self.assertNotIn('data-action="delete"', PAGE[PAGE.index('<div class="pl-top">'):PAGE.index('<div class="pl-bar">')])
 
     def test_sound_can_be_muted_and_stays_as_chosen(self):
         """Missing in 1.5.0: the browser's bar had the only volume control."""
@@ -86,6 +103,14 @@ class PlayerTest(unittest.TestCase):
     def test_unmuting_at_zero_volume_is_not_silent(self):
         self.assertIn("if (!state.player.muted && state.player.volume === 0) state.player.volume = 1;",
                       function_body("togglePlayerMute"))
+
+    def test_one_tap_pauses_even_when_the_bars_have_faded(self):
+        tap = function_body("onPlayerVideoClick")
+        self.assertIn("togglePlayerPlay();", tap)
+        self.assertNotIn("return; }", tap.split("togglePlayerPlay")[0].split("playerSwipedAt < 400) return;")[1])
+
+    def test_the_covering_player_is_above_the_page_header(self):
+        self.assertIn("body.player-is-full .sidebar { z-index: 61; }", CSS)
 
     def test_a_note_starts_with_its_moment(self):
         self.assertIn("`At ${fmtPlayerTime(t)} (frame ${playerFrame(t)}): `", function_body("openPlayerNote"))

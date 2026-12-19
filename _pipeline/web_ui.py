@@ -2994,7 +2994,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.5.1</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.5.2</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row">
     <button onclick="openHelp()">Help</button>
@@ -5264,6 +5264,9 @@ function exitPlayerFull() {
   if (document.fullscreenElement && document.exitFullscreen) document.exitFullscreen().catch(() => {});
 }
 window.addEventListener('popstate', () => { if (document.body.classList.contains('player-is-full')) uncoverPage(); });
+// A reload while covered keeps that history entry, with no covered player
+// to go with it: drop its mark, or the next Close steps back onto it.
+if (history.state && history.state.playerFull) history.replaceState(null, '');
 
 // ---- Player controls ---------------------------------------------------
 // The tool's own control bar, always there once a video is loaded: the
@@ -5361,10 +5364,15 @@ function syncPlayerBar() {
   wrap.classList.toggle('pl-playing', !video.paused);
 }
 
-// In full screen the bars fade 2.5 s after the last touch while the video
-// plays, so they don't cover the top and bottom of the picture; any touch,
-// key or mouse move brings them back. Never while paused or writing a note.
+// Where the bars lie over the picture (a phone on its side) they fade 2.5 s
+// after the last touch while the video plays; any touch, key or mouse move
+// brings them back. Never while paused or writing a note. Elsewhere full
+// screen stacks them around the picture and they stay.
 let playerIdleTimer = null;
+// Only a phone on its side lays the bars over the picture (app.css, same
+// query), so only there do they fade. Turning the phone brings them back.
+const playerOverlay = window.matchMedia('(orientation: landscape) and (max-height: 560px)');
+playerOverlay.addEventListener('change', () => pokePlayer());
 function pokePlayer() {
   const wrap = document.getElementById('player-fs-wrap');
   if (!wrap) return;
@@ -5372,7 +5380,7 @@ function pokePlayer() {
   clearTimeout(playerIdleTimer);
   playerIdleTimer = setTimeout(() => {
     const w = document.getElementById('player-fs-wrap'), v = playerVideo();
-    if (w && v && isPlayerFull(w) && !v.paused && !state.noteOpen) w.classList.add('pl-idle');
+    if (w && v && isPlayerFull(w) && playerOverlay.matches && !v.paused && !state.noteOpen) w.classList.add('pl-idle');
   }, 2500);
 }
 
@@ -5481,11 +5489,27 @@ function onPlayerPointerUp(ev) {
     playAdjacentVideo(dy < 0 ? 1 : -1);
   }
 }
+// A tap always plays or pauses, also while the bars have faded: a review
+// taps to stop AT this moment, and a first tap that only brought the bars
+// back made every pause take two (phone check of v1.5.0). Pausing brings
+// the bars back anyway.
 function onPlayerVideoClick() {
   if (Date.now() - playerSwipedAt < 400) return;
-  const wrap = document.getElementById('player-fs-wrap');
-  if (wrap && wrap.classList.contains('pl-idle')) { pokePlayer(); return; }
+  const video = playerVideo();
+  const willPlay = !!video && video.paused;
   togglePlayerPlay();
+  pokePlayer();
+  if (video) flashPlayerTap(willPlay ? PL_ICON.play : PL_ICON.pause);
+}
+// The play or pause icon in the middle of the picture for a moment: held,
+// then a 200 ms fade. Opacity only, nothing moves.
+function flashPlayerTap(icon) {
+  const box = document.getElementById('player');
+  if (!box) return;
+  let tap = box.querySelector('.pl-tap');
+  if (!tap) { tap = document.createElement('div'); tap.className = 'pl-tap'; tap.setAttribute('aria-hidden', 'true'); box.appendChild(tap); }
+  tap.innerHTML = icon;
+  if (tap.animate) tap.animate([{ opacity: 1 }, { opacity: 1, offset: 0.4 }, { opacity: 0 }], { duration: 350, easing: 'ease-out' });
 }
 
 // The <video> has no browser controls, but a browser shortcut can still
@@ -5513,7 +5537,8 @@ document.addEventListener('fullscreenchange', () => {
 // touched, or the browser restarts/rebuffers it from scratch). Kept as its
 // own function purely so those two callers can't drift out of sync.
 // The same top line and bar serve the small player and full screen; CSS
-// lays them over the video in full screen and shows the close button there.
+// stacks them around the video in full screen and shows the close button
+// and Approve there. Delete stays out of full screen: it cannot be undone.
 function buildFsOverlayHtml() {
   const sel = state.selected;
   const list = sel ? filteredVideoList() : [];
@@ -5526,8 +5551,9 @@ function buildFsOverlayHtml() {
       <button type="button" class="pl-btn pl-close" data-action="fs-exit" aria-label="Close full screen" title="Close full screen (Esc)">${PL_ICON.close}</button>
       <div class="pl-title">
         <div class="pl-name">${name}</div>
-        <div class="pl-pos">${idx + 1} of ${list.length}${state.reservePlaying ? ' &middot; an earlier take' : ''}<span class="pl-swipe"> &middot; or swipe up and down</span></div>
+        <div class="pl-pos">${idx + 1} of ${list.length}${state.reservePlaying ? ' &middot; an earlier take' : ''}</div>
       </div>
+      ${sel.location === 'active' ? '<button type="button" class="pl-approve" data-action="fs-move" title="Moves it to Reviewed and plays the next video. Nothing is uploaded.">Approve</button>' : ''}
       <button type="button" class="pl-btn" data-action="fs-prev" ${idx <= 0 ? 'disabled' : ''} aria-label="Previous video" title="Previous video (&uarr;)">${PL_ICON.up}</button>
       <button type="button" class="pl-btn" data-action="fs-next" ${idx === -1 || idx >= list.length - 1 ? 'disabled' : ''} aria-label="Next video" title="Next video (&darr;)">${PL_ICON.down}</button>
     </div>` : '';
@@ -5599,16 +5625,17 @@ function buildFsOverlayHtml() {
           <button data-action="fs-review-refine" type="button">${state.fsFeedbackReview.kind === 'advice' ? 'Reply' : 'Refine'}</button>
         </div>` : ''}`
     : `
-      <div class="gap-3 items-start row">
-        <textarea id="fs-feedback-input" rows="2" class="flex-1 text-sm" spellcheck="true"
-                  onkeydown="onFeedbackTextareaKeydown(event, submitInlineFeedback)"
-                  placeholder="What is wrong at this moment? The AI will propose a revision for you to review before anything renders."></textarea>
-        <button data-action="fs-feedback-submit" title="Ask the AI to propose a revision -- nothing renders until you review and Accept it.">Send</button>
+      <textarea id="fs-feedback-input" rows="2" class="text-sm" spellcheck="true"
+                onkeydown="onFeedbackTextareaKeydown(event, submitInlineFeedback)"
+                placeholder="What is wrong at this moment? The AI will propose a revision for you to review before anything renders."></textarea>
+      <div class="pl-note-actions">
+        <button type="button" class="pl-text-btn" data-action="pl-note-cancel">Close</button>
+        <button type="button" class="btn-primary" data-action="fs-feedback-submit" title="Ask the AI to propose a revision -- nothing renders until you review and Accept it.">Send</button>
       </div>`;
   const feedbackInline = (has && state.noteOpen) ? `
     <div class="player-fs-feedback" id="fs-feedback-inline">
       <div class="pl-note-head"><span>Note on this video</span>
-        <button type="button" data-action="pl-note-cancel" ${state.fsFeedbackReview && state.fsFeedbackReview.generating ? 'disabled' : ''}>Close</button></div>
+        ${state.fsFeedbackReview ? `<button type="button" class="pl-text-btn" data-action="pl-note-cancel" ${state.fsFeedbackReview.generating ? 'disabled' : ''}>Close</button>` : ''}</div>
       ${feedbackReviewBody}</div>` : '';
   // Empty/hidden placeholder, filled in and shown/hidden by
   // pollFeedbackQueueOnce() -- a corner overlay ON the video (see
@@ -5979,7 +6006,8 @@ sidebar.addEventListener('click', (ev) => {
   const actionBtn = ev.target.closest('button[data-action]');
   if (actionBtn) {
     const action = actionBtn.dataset.action;
-    if (action === 'move' || action === 'fs-move') moveVideo(state.selected.folder, state.selected.location);
+    if (action === 'move') moveVideo(state.selected.folder, state.selected.location);
+    else if (action === 'fs-move') approveInFull();
     else if (action === 'delete') deleteVideo(state.selected.folder, state.selected.location);
     else if (action === 'renumber') renumberVideo(state.selected.folder, state.selected.location);
     else if (action === 'retitle') retitleVideo(state.selected.folder, state.selected.location);
@@ -6070,6 +6098,34 @@ async function moveVideo(folder, location) {
     state.playerHtml = null;
     renderSidebar();
   } catch (e) { alert(e.message); }
+}
+
+// Approve from full screen: a review pass is watch, approve, next. So it
+// moves the video and plays the next one in the list, staying in full
+// screen; moveVideo rebuilds the side panel, which would throw away the
+// full-screen element and end full screen with it.
+async function approveInFull() {
+  const sel = state.selected;
+  if (!sel || sel.location !== 'active') return;
+  const list = filteredVideoList();
+  const idx = list.findIndex(v => v.folder === sel.folder && v.location === sel.location);
+  const next = list[idx + 1] || list[idx - 1] || null;
+  try {
+    await api('POST', '/api/videos/move', { project: state.project, folder: sel.folder, from: 'active', to: 'reviewed' });
+  } catch (e) { alert(e.message); return; }
+  const moved = (state.videos || []).find(v => v.folder === sel.folder && v.location === 'active');
+  if (moved) moved.location = 'reviewed';
+  refreshStatusCounts();
+  if (next && next.video_file) {
+    state.selected = { folder: next.folder, location: next.location, video_file: next.video_file };
+    renderListCard();
+    playVideo(next.folder, next.location, next.video_file);
+  } else {
+    exitPlayerFull();
+    state.selected = null;
+    state.playerHtml = null;
+    renderSidebar();
+  }
 }
 
 function selectedVideo() {
