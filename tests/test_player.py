@@ -112,6 +112,32 @@ class PlayerTest(unittest.TestCase):
     def test_the_covering_player_is_above_the_page_header(self):
         self.assertIn("body.player-is-full .sidebar { z-index: 61; }", CSS)
 
+    def test_the_bar_fits_a_320_px_phone(self):
+        """At 360 px the bar has 294 px; seven 44 px buttons cut off full
+        screen (phone check of v1.5.2). They may narrow, Play excepted."""
+        m = re.search(r"\.pl-buttons button\.pl-btn \{ flex: 0 1 44px; min-width: (\d+)px; \}", CSS)
+        self.assertIsNotNone(m)
+        bar_at_320 = 294 - 40  # the bar loses the same 40 px as the screen
+        gaps = 5 * 3.2  # 0.2rem between the buttons of each group
+        self.assertLessEqual(6 * int(m.group(1)) + 44 + gaps, bar_at_320)
+        self.assertIn(".pl-buttons button.pl-btn.pl-play { flex: none; min-width: 44px; }", CSS)
+
+    def test_a_touch_screen_gets_a_volume_slider(self):
+        """With no hover the slider could not be opened; a tap only muted."""
+        self.assertIn("action === 'pl-mute') { onPlayerSoundButton();", PAGE)
+        self.assertIn("if (!playerSoundSlides()) { togglePlayerMute(); return; }", function_body("onPlayerSoundButton"))
+        self.assertIn(".pl-sound.pl-sound-open .pl-volume { display: block; }", CSS)
+        self.assertIn("v.volume = 0.5; return v.volume === 0.5;", PAGE)
+
+    def test_turning_the_phone_opens_full_screen_and_back_closes_it(self):
+        """Sideways the small player's video is about 180 px high."""
+        turn = PAGE[PAGE.index("playerOverlay.addEventListener('change'"):]
+        turn = turn[:turn.index("});") + 3]
+        self.assertIn("playerTouch.matches && wrap && state.playerHtml && !isPlayerFull(wrap)", turn)
+        self.assertIn("enterPlayerFull();", turn)
+        self.assertIn("else if (state.player.turnedFull)", turn)
+        self.assertIn("state.player.turnedFull = false;", function_body("exitPlayerFull"))
+
     def test_a_note_starts_with_its_moment(self):
         self.assertIn("`At ${fmtPlayerTime(t)} (frame ${playerFrame(t)}): `", function_body("openPlayerNote"))
 

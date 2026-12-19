@@ -247,11 +247,17 @@ button.pl-btn.pl-on, button.pl-btn[aria-pressed="true"] { color: #8ab4f8; }
 button.pl-btn:disabled { opacity: 0.3; }
 button.pl-btn:focus-visible { outline: 2px solid #8ab4f8; outline-offset: 1px; }
 @media (hover: hover) and (pointer: fine) { button.pl-btn:hover { background: rgba(255,255,255,0.12); } button.pl-btn.pl-play:hover { background: #e6e8ec; } }
+/* Seven 44 px buttons and their gaps need 324 px; a 360 px phone leaves the
+   bar 294, and full screen was cut off at the right edge. So the buttons
+   give up width first, down to 32 px (a 320 px phone), and keep their 44 px
+   height for the thumb. Play keeps its size: it is a circle. */
+.pl-group { min-width: 0; flex: 0 1 auto; }
+.pl-buttons button.pl-btn { flex: 0 1 44px; min-width: 32px; }
+.pl-buttons button.pl-btn.pl-play { flex: none; min-width: 44px; }
 /* Mute sits in the time row: an eighth 44 px button does not fit the bar on
-   a phone. 36 px keeps that row low. A phone has its own volume buttons, so
-   the volume slider is for a mouse only, and opens upright above the speaker
-   on hover or focus: in the 290 px side panel a slider in the row left the
-   scrubber 34 px wide. */
+   a phone. 36 px keeps that row low. The volume slider opens upright above
+   the speaker, on hover or focus with a mouse: in the 290 px side panel a
+   slider in the row left the scrubber 34 px wide. */
 .pl-sound { position: relative; display: inline-flex; margin-right: -0.3rem; }
 .pl-scrub-row button.pl-btn.pl-mute { width: 36px; height: 36px; min-width: 36px; min-height: 36px; }
 .pl-volume {
@@ -261,10 +267,17 @@ button.pl-btn:focus-visible { outline: 2px solid #8ab4f8; outline-offset: 1px; }
   writing-mode: vertical-lr; direction: rtl; accent-color: #8ab4f8; cursor: pointer;
 }
 @media (hover: hover) and (pointer: fine) { .pl-sound:hover .pl-volume, .pl-sound:focus-within .pl-volume { display: block; } }
+/* On a touch screen the speaker opens it instead (onPlayerSoundButton),
+   wider and taller for a thumb; touch-action keeps the drag from
+   scrolling the page. */
+.pl-sound.pl-sound-open .pl-volume { display: block; }
+@media (hover: none) { .pl-volume { width: 44px; height: 160px; padding: 16px 0; touch-action: none; } }
 /* With a mouse 36 px is enough, and the side panel is about 290 px wide:
    seven 44 px buttons pushed full screen off its edge. */
 @media (pointer: fine) {
   button.pl-btn { width: 36px; height: 36px; min-width: 36px; min-height: 36px; border-radius: 8px; }
+  .pl-buttons button.pl-btn { flex-basis: 36px; min-width: 30px; }
+  .pl-buttons button.pl-btn.pl-play { min-width: 36px; border-radius: 18px; }
   button.pl-btn.pl-play { border-radius: 18px; }
 }
 /* The top line, note and bar keep to 30rem, centred: across a 1440 px

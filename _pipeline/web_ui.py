@@ -2994,7 +2994,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.5.2</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.5.3</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row">
     <button onclick="openHelp()">Help</button>
@@ -5258,6 +5258,7 @@ function uncoverPage() {
   syncPlayerBar();
 }
 function exitPlayerFull() {
+  state.player.turnedFull = false;  // closed by hand: turning back leaves it closed
   const covered = document.body.classList.contains('player-is-full');
   uncoverPage();
   if (covered && history.state && history.state.playerFull) history.back();
@@ -5349,8 +5350,9 @@ function syncPlayerBar() {
   const mute = document.getElementById('pl-mute');
   if (mute) {
     mute.innerHTML = silent ? PL_ICON.muted : PL_ICON.sound;
-    mute.setAttribute('aria-label', silent ? 'Sound on' : 'Mute');
-    mute.title = `${silent ? 'Sound on' : 'Mute'} (M)`;
+    const label = playerSoundSlides() ? 'Volume' : (silent ? 'Sound on' : 'Mute');
+    mute.setAttribute('aria-label', label);
+    mute.title = `${label} (M)`;
   }
   const volume = document.getElementById('pl-volume');
   if (volume && document.activeElement !== volume) volume.value = String(silent ? 0 : video.volume);
@@ -5372,7 +5374,24 @@ let playerIdleTimer = null;
 // Only a phone on its side lays the bars over the picture (app.css, same
 // query), so only there do they fade. Turning the phone brings them back.
 const playerOverlay = window.matchMedia('(orientation: landscape) and (max-height: 560px)');
-playerOverlay.addEventListener('change', () => pokePlayer());
+// Turning the phone on its side with a video loaded opens full screen, and
+// turning it back closes what the turn opened: sideways the small player's
+// video is capped at 48% of a 375 px high screen, about 180 px (phone check
+// of v1.5.2). Touch screens only, as a short window on a computer is no
+// turn; and only while the player is on screen, not from the Project pane.
+playerOverlay.addEventListener('change', () => {
+  const wrap = document.getElementById('player-fs-wrap');
+  if (playerOverlay.matches) {
+    if (playerTouch.matches && wrap && state.playerHtml && !isPlayerFull(wrap) && wrap.getClientRects().length) {
+      enterPlayerFull();
+      state.player.turnedFull = true;
+    }
+  } else if (state.player.turnedFull) {
+    state.player.turnedFull = false;
+    if (isPlayerFull(wrap)) exitPlayerFull();
+  }
+  pokePlayer();
+});
 function pokePlayer() {
   const wrap = document.getElementById('player-fs-wrap');
   if (!wrap) return;
@@ -5404,6 +5423,31 @@ function cyclePlayerRate() {
   if (video) video.defaultPlaybackRate = video.playbackRate = state.player.rate;
   syncPlayerBar();
 }
+// On a touch screen the speaker opens the volume slider (there is no
+// hover to open it, and a tap that only muted left no way to set the
+// level: phone check of v1.5.2); dragging it to the bottom mutes. Safari on
+// an iPhone keeps a video's volume at 1 whatever a page sets, so there the
+// slider would do nothing and the speaker stays a mute button. Tested, not
+// guessed from the browser's name.
+const PLAYER_CAN_SET_VOLUME = (() => {
+  try { const v = document.createElement('video'); v.volume = 0.5; return v.volume === 0.5; } catch (e) { return false; }
+})();
+const playerTouch = window.matchMedia('(hover: none)');
+function playerSoundSlides() { return playerTouch.matches && PLAYER_CAN_SET_VOLUME; }
+function onPlayerSoundButton() {
+  if (!playerSoundSlides()) { togglePlayerMute(); return; }
+  const box = document.querySelector('.pl-sound');
+  if (!box) return;
+  const open = box.classList.toggle('pl-sound-open');
+  document.getElementById('pl-mute').setAttribute('aria-expanded', String(open));
+}
+document.addEventListener('pointerdown', (ev) => {
+  const open = document.querySelector('.pl-sound.pl-sound-open');
+  if (open && !ev.target.closest('.pl-sound')) {
+    open.classList.remove('pl-sound-open');
+    document.getElementById('pl-mute').setAttribute('aria-expanded', 'false');
+  }
+});
 // Unmuting at volume 0 would still be silent, so it comes back at full.
 function togglePlayerMute() {
   state.player.muted = !state.player.muted;
@@ -6023,7 +6067,7 @@ sidebar.addEventListener('click', (ev) => {
     else if (action === 'pl-fwd') { stepPlayer(1 / PLAYER_FPS); pokePlayer(); }
     else if (action === 'pl-rate') { cyclePlayerRate(); pokePlayer(); }
     else if (action === 'pl-loop') { togglePlayerLoop(); pokePlayer(); }
-    else if (action === 'pl-mute') { togglePlayerMute(); pokePlayer(); }
+    else if (action === 'pl-mute') { onPlayerSoundButton(); pokePlayer(); }
     else if (action === 'pl-note') openPlayerNote();
     else if (action === 'pl-note-cancel') closePlayerNote();
     else if (action === 'pl-full') { if (isPlayerFull(document.getElementById('player-fs-wrap'))) exitPlayerFull(); else enterPlayerFull(); }
