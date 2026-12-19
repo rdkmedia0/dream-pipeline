@@ -40,6 +40,7 @@ import re
 import sys
 import threading
 import time
+import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -318,33 +319,27 @@ def _run_job(job_id, fn, *args, **kwargs):
     try:
         result = fn(*args, **kwargs)
         with JOBS_LOCK:
-            # A cancelled render doesn't raise -- run_render's subprocess
-            # just exits non-zero once terminated, do_rework/do_generate
-            # see that as an ordinary failure, print "render FAILED", and
-            # return NORMALLY (see their own loops) -- so without this
-            # check, a user-cancelled job would still get marked "done"
-            # right here, overwriting the cancel handler's own status
-            # update in a straight race (whichever one runs last wins).
-            # The "cancelled" flag is set by h_cancel_job BEFORE it kills
-            # anything, specifically so this check can't lose that race.
+            # A cancelled batch returns normally, like a finished one. The
+            # "cancelled" flag is set by h_cancel_job BEFORE it stops
+            # anything, so this check can't lose a race with it.
             if JOBS[job_id].get("cancelled"):
                 JOBS[job_id]["status"] = "failed"
                 JOBS[job_id]["error"] = "Cancelled by user"
             elif result is False:
-                # do_generate/do_rework returning normally after a
-                # NON-cancellation failure (e.g. fml2v prerequisites not
-                # met) is indistinguishable from a real success here
-                # otherwise -- they return False on that path (see their
-                # own "render FAILED" branches) specifically so this can
-                # tell the two apart.
                 JOBS[job_id]["status"] = "failed"
                 JOBS[job_id]["error"] = "See log above for what failed."
             else:
                 JOBS[job_id]["status"] = "done"
-    except Exception as e:
+    except (Exception, SystemExit) as e:
+        # SystemExit too: it is how dream_step refuses things, and a job
+        # that ended with one stayed "running" forever.
+        why = str(e)
+        if not isinstance(e, (SystemExit, RuntimeError, ValueError)):
+            traceback.print_exc(file=sys.stdout)  # a fault in the tool: the log says where
+            why = f"{type(e).__name__}: {e}"
         with JOBS_LOCK:
             JOBS[job_id]["status"] = "failed"
-            JOBS[job_id]["error"] = "Cancelled by user" if JOBS[job_id].get("cancelled") else str(e)
+            JOBS[job_id]["error"] = "Cancelled by user" if JOBS[job_id].get("cancelled") else why
     finally:
         _STDOUT_ROUTER.clear_target()
 
@@ -396,9 +391,11 @@ def _run_feedback_queue():
             FEEDBACK_STATUS["current"] = {"number": item["number"]}
         ds.resolve_project_globals(item["project"])
         error = None
-        job_id = _start_job(item["project"], "feedback-rework", [item["number"]],
-                             ds.with_vram_guard, ds.do_rework, [item["number"]],
-                             randomize_seeds=False, type_arg=None, verbose=False, cancel_check=None)
+        job_id = uuid.uuid4().hex[:12]
+        _start_job(item["project"], "feedback-rework", [item["number"]],
+                   ds.with_vram_guard, ds.do_rework, [item["number"]],
+                   randomize_seeds=False, type_arg=None, verbose=False, job_id=job_id,
+                   cancel_check=lambda j=job_id: JOBS.get(j, {}).get("cancelled", False))
         while True:
             with JOBS_LOCK:
                 status = JOBS.get(job_id, {}).get("status")
@@ -536,7 +533,9 @@ def h_feedback_queue_status(qs, body):
 
 
 def h_cancel_job(qs, body, job_id):
-    """Cancels purely through ComfyUI's own API -- no local process
+    """Cancels through ComfyUI's own API, plus the "cancelled" flag that
+    dream_step passes on to the render (see _run_render_command), so one
+    that is waiting for ComfyUI to come back stops too -- no local process
     killing. Killing the tracked render_dream.py subprocess doesn't work:
     it does a BLOCKING subprocess.run() for generate_dream.py (the actual
     ComfyUI-polling worker) as a further child, and terminating just the
@@ -1169,6 +1168,11 @@ def h_generate_or_rework(qs, body, is_rework):
     numbers = ds.parse_number_spec(str(body["numbers"]))
     numbers = ds.resolve_all(numbers, candidates, f"all valid for {kind}")
     numbers = [n for n in numbers if n in candidates]
+    if not numbers:
+        # "Render video" asks both routes, and each takes the numbers that are
+        # its own. A job without any still freed the GPU's memory, just as the
+        # other one began, and its log covered the other's on the page.
+        return {"job_id": None}
     type_choice = (body.get("type") or "keep").strip().lower()
     type_arg = None if type_choice in ("keep", "default", "") else type_choice
     verbose = bool(body.get("verbose"))
@@ -1432,14 +1436,15 @@ def h_keyframes_row_save(qs, body):
     """Writes this row's keyframe prompt(s) -- non-blank fields save
     verbatim, any still-needed blank prompt is composed by AI
     automatically (see write_row_keyframes), unless text_only is set --
-    same meaning as in h_spec_row_save."""
+    same meaning as in h_spec_row_save. keep_pictures: the slots whose
+    picture stays although its words changed."""
     _project_from_body(body)
     number = int(body["number"])
     workflow = ds.TYPE_TO_WORKFLOW.get((body.get("type") or "t2v").strip().lower(), "fp8_t2v")
     fields = body.get("fields") or {}
     verbose = bool(body.get("verbose"))
     ok, log = _capture(ds.write_row_keyframes, number, workflow, fields, verbose=verbose,
-                       text_only=bool(body.get("text_only")))
+                       text_only=bool(body.get("text_only")), keep_pictures=body.get("keep_pictures") or ())
     return {"ok": ok, "log": log}
 
 
@@ -1453,7 +1458,25 @@ def h_image_upload(qs, body):
         raise ValueError(f"unsupported image extension: {ext!r}")
     data = base64.b64decode(body["data_base64"])
     path = ds.replace_slot_image(number, slot, data, ext)
+    ds.record_picture(path, by="file")
     return {"ok": True, "path": str(path)}
+
+
+def h_manage_earlier_pictures(qs, body):
+    _project_from_qs(qs)
+    return {"pictures": ds.list_earlier_pictures(int(qs["number"][0]), qs["slot"][0])}
+
+
+def h_manage_use_earlier_picture(qs, body):
+    _project_from_body(body)
+    ds.use_earlier_picture(int(body["number"]), body["slot"], body["id"])
+    return {"ok": True}
+
+
+def h_manage_delete_earlier_picture(qs, body):
+    _project_from_body(body)
+    ds.delete_earlier_picture(int(body["number"]), body["slot"], body["id"])
+    return {"ok": True}
 
 
 def h_manage_reference_photo(qs, body):
@@ -1494,6 +1517,7 @@ def h_manage_clear_staged_image(qs, body):
 
 
 def h_manage_delete_image(qs, body):
+    """Takes a picture out of its slot; it stays under Earlier pictures."""
     _project_from_body(body)
     number = int(body["number"])
     slot = body["slot"]
@@ -1961,7 +1985,9 @@ def h_youtube_project_channel_status(qs, body):
     template, _template_error = ds.load_upload_template()
     expected_handle = (template or {}).get("channel_handle")
     youtube_dir = ds.DATA_DIR / "youtube"
-    return upload_dream.check_project_channel(youtube_dir, expected_handle)
+    status = upload_dream.check_project_channel(youtube_dir, expected_handle)
+    _HEALTH.pop(f"youtube:{ds.PROJECT_DIR.name}", None)  # what the light remembers may be out of date now
+    return status
 
 
 def _connect_project_channel_job(youtube_dir, job_id):
@@ -2482,6 +2508,80 @@ def h_active_jobs(qs, body):
     return {"jobs": jobs}
 
 
+# --- Connection light ---------------------------------------------------
+#
+# Whether the GPU machine and the YouTube sign-in work, asked by every open
+# page about once a minute. Remembered here so that many pages, or an
+# impatient tap, never turn into many requests.
+
+_HEALTH = {}
+_HEALTH_LOCKS = {}
+_HEALTH_LOCK = threading.Lock()
+COMFYUI_CHECK_S = 15
+YOUTUBE_CHECK_S = 6 * 3600
+
+
+def _remembered(key, max_age_s, check, force):
+    """The last result of check(previous result) if it is recent enough,
+    else a new one. One that could not tell ("unknown") is only kept for a
+    minute. "since" is when the present state was first seen."""
+    asked = time.time()
+    with _HEALTH_LOCK:
+        lock = _HEALTH_LOCKS.setdefault(key, threading.Lock())
+    with lock:  # whoever asks meanwhile shares the answer
+        last = _HEALTH.get(key)
+        if last and last["state"] == "unknown":
+            max_age_s = min(max_age_s, 60)
+        if last and last["at"] > (asked if force else asked - max_age_s):
+            return last
+        result = check(last)
+        same = last and last["state"] == result["state"]
+        _HEALTH[key] = {**result, "at": time.time(), "since": last["since"] if same else int(time.time())}
+        return _HEALTH[key]
+
+
+def _check_comfyui(last):
+    import generate_dream
+    url = ds.load_config()["comfyui_url"]
+    for attempt in (1, 2):
+        try:
+            # Looks on the same ports a render does, so the light can't be
+            # red for a ComfyUI that a render would find.
+            return {"state": "ok", "url": generate_dream.probe_comfyui()}
+        except Exception as e:
+            error = str(e)
+        if last and last["state"] == "down":
+            break
+        if attempt == 1:
+            time.sleep(1)  # a busy ComfyUI misses one now and then
+    return {"state": "down", "url": url, "detail": error}
+
+
+def _check_youtube(data_dir):
+    try:
+        import upload_dream
+        return {"state": upload_dream.sign_in_state(data_dir / "youtube")}
+    except Exception as e:
+        return {"state": "unknown", "detail": f"{type(e).__name__}: {e}"}
+
+
+def h_health(qs, body):
+    """{"comfyui": {"state": "ok"/"down", "since", ...}, "youtube": the same
+    with "ok"/"expired"/"not_connected"/"unknown", or null without a
+    project}. ?force=1 asks again now; ?only=comfyui leaves YouTube out.
+
+    Asked in the background by every open page, so it must not switch the
+    tool to another project the way opening one does (a render may be
+    running in it)."""
+    force = qs.get("force", [""])[0] == "1"
+    out = {"comfyui": _remembered("comfyui", COMFYUI_CHECK_S, _check_comfyui, force), "youtube": None}
+    if qs.get("project", [""])[0] and qs.get("only", [""])[0] != "comfyui":
+        folder = ds._validate_project_folder_name(qs["project"][0])
+        out["youtube"] = _remembered(f"youtube:{folder.name}", YOUTUBE_CHECK_S,
+                                     lambda last: _check_youtube(folder / "_data"), force)
+    return out
+
+
 ROUTES = {
     ("GET", "/api/projects"): h_projects,
     ("GET", "/api/status"): h_status,
@@ -2496,6 +2596,7 @@ ROUTES = {
     ("POST", "/api/manage/accept-feedback"): h_accept_feedback,
     ("GET", "/api/manage/feedback-queue-status"): h_feedback_queue_status,
     ("GET", "/api/active-jobs"): h_active_jobs,
+    ("GET", "/api/health"): h_health,
     ("POST", "/api/upload"): h_upload,
     ("POST", "/api/upload/rename-video"): h_upload_rename_video,
     ("POST", "/api/upload/update-metadata"): h_upload_update_metadata,
@@ -2544,6 +2645,9 @@ ROUTES = {
     ("POST", "/api/manage/reference-photo"): h_manage_reference_photo,
     ("POST", "/api/manage/generate-keyframe-image"): h_manage_generate_keyframe_image,
     ("POST", "/api/manage/clear-staged-image"): h_manage_clear_staged_image,
+    ("GET", "/api/manage/earlier-pictures"): h_manage_earlier_pictures,
+    ("POST", "/api/manage/use-earlier-picture"): h_manage_use_earlier_picture,
+    ("POST", "/api/manage/delete-earlier-picture"): h_manage_delete_earlier_picture,
     ("POST", "/api/manage/delete-image"): h_manage_delete_image,
     ("POST", "/api/manage/rename-image"): h_manage_rename_image,
     ("POST", "/api/manage/guide-strengths"): h_manage_guide_strengths_save,
@@ -2679,30 +2783,20 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(404)
             self.end_headers()
             return
-        data = path.read_bytes()
-        ext = path.suffix.lower().lstrip(".")
-        ctype = "image/jpeg" if ext == "jpg" else f"image/{ext}"
-        self.send_response(200)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
+        self._send_picture(path)
 
-    def _serve_staged_slot_image(self, project, number, slot):
-        """The file currently sitting in uploads staging for this slot.
-        Manage no longer shows it as a separate "New" thumbnail
-        (2026-12-18: one picture per slot, the one the next render uses,
-        served by _serve_slot_image); kept for anything else that reads
-        staging directly."""
+    def _serve_earlier_picture(self, project, number, slot, picture_id):
+        """One of a slot's earlier pictures, see ds.keep_earlier_picture."""
         try:
             ds.resolve_project_globals(urllib.parse.unquote(project))
-            path = ds.staged_upload_path(int(number), urllib.parse.unquote(slot))
-            if path is None:
-                raise FileNotFoundError
-        except Exception:
+            path = ds.earlier_picture_path(int(number), urllib.parse.unquote(slot), urllib.parse.unquote(picture_id))
+        except (Exception, SystemExit):
             self.send_response(404)
             self.end_headers()
             return
+        self._send_picture(path)
+
+    def _send_picture(self, path):
         data = path.read_bytes()
         ext = path.suffix.lower().lstrip(".")
         ctype = "image/jpeg" if ext == "jpg" else f"image/{ext}"
@@ -2810,9 +2904,9 @@ class Handler(BaseHTTPRequestHandler):
             self._serve_slot_image(*m.groups())
             return
 
-        m = re.match(r"^/staged-slot-image/([^/]+)/(\d+)/([^/]+)$", parsed.path)
+        m = re.match(r"^/earlier-picture/([^/]+)/(\d+)/([^/]+)/([^/]+)$", parsed.path)
         if method == "GET" and m:
-            self._serve_staged_slot_image(*m.groups())
+            self._serve_earlier_picture(*m.groups())
             return
 
         m = re.match(r"^/api/workflow-files/test-video/([a-f0-9]+)$", parsed.path)
@@ -2900,12 +2994,14 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.3.0</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.4.0</span></h1>
+  <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row">
     <button onclick="openHelp()">Help</button>
     <button onclick="openSettings()">Settings</button>
   </div>
 </div>
+<div id="health-banner" role="status"></div>
 <div id="settings-modal" class="modal-overlay" style="display:none" onclick="closeSettingsOnOverlay(event)">
   <div class="modal-card" onclick="event.stopPropagation()">
     <h2>Settings</h2>
@@ -4749,32 +4845,24 @@ function promptModal(message, placeholder, initialValue) {
   });
 }
 
-// Used where a destructive action (deleteSlotImage) is about to reload
-// a row from disk, which would silently discard any unsaved edits still
-// sitting in that row's form -- e.g. typing a reworded keyframe prompt
-// then deleting that slot's image (the normal "reword + regenerate"
-// flow) would reload the row and throw the just-typed text away with no
-// warning, forcing a re-type. Returns
-// 'save' (save the row first, then proceed), 'discard' (proceed
-// without saving), or null (cancelled, do nothing).
-function confirmModalSaveOrDiscard(message) {
+// A question with more answers than yes or no. answers: [{ label, value,
+// primary }] in the order shown, after Cancel. Resolves to the chosen
+// value, or null for Cancel and for a tap outside.
+function choiceModal(message, answers) {
   return new Promise((resolve) => {
     const overlay = document.createElement('div');
     overlay.className = 'mf-confirm-overlay';
     overlay.innerHTML = `
       <div class="card mf-confirm-card">
         <p class="mf-confirm-message">${esc(message)}</p>
-        <div class="row row-end">
-          <button type="button" id="confirm-modal-cancel">Cancel</button>
-          <button type="button" id="confirm-modal-discard">Discard changes</button>
-          <button type="button" id="confirm-modal-save" class="btn-primary">Save first</button>
+        <div class="row row-end ${answers.length > 1 ? 'mf-choices' : ''}">
+          <button type="button">Cancel</button>
+          ${answers.map(a => `<button type="button" class="${a.primary ? 'btn-primary' : ''}">${esc(a.label)}</button>`).join('')}
         </div>
       </div>`;
     document.body.appendChild(overlay);
     const finish = (result) => { overlay.remove(); resolve(result); };
-    overlay.querySelector('#confirm-modal-save').onclick = () => finish('save');
-    overlay.querySelector('#confirm-modal-discard').onclick = () => finish('discard');
-    overlay.querySelector('#confirm-modal-cancel').onclick = () => finish(null);
+    overlay.querySelectorAll('button').forEach((b, i) => { b.onclick = () => finish(i ? answers[i - 1].value : null); });
     overlay.onclick = (ev) => { if (ev.target === overlay) finish(null); };
   });
 }
@@ -4954,6 +5042,7 @@ async function selectProject(name) {
   state.status = await api('GET', `/api/status?project=${encodeURIComponent(name)}`);
   renderMenu();
   renderSidebar();
+  checkHealth();
 }
 
 // Videos and Chat are two SEPARATE tabs on the same dock, not one panel
@@ -6242,7 +6331,7 @@ async function pollFeedbackQueueOnce() {
 const VIEWS = [
   { key: 'creative', label: 'Creative', always: true, title: 'Creative Content Editor', body: () => creativeEditorForm() },
   { key: 'manage', label: 'Manage', always: true, title: 'Manage', body: () => manageForm() },
-  { key: 'upload', label: 'Upload', when: s => s.rendered_not_uploaded.length || s.upload_template_error, title: 'Upload to YouTube', body: () => uploadForm() },
+  { key: 'upload', label: 'Upload', when: s => s.rendered_not_uploaded.length || s.upload_template_error || state.channelAsked === state.project, title: 'Upload to YouTube', body: () => uploadForm() },
   // Gated on youtube_authorized (a real OAuth token existing -- see
   // h_status), NOT on this project's own upload history. The tab queries
   // YouTube directly (fetch_channel_analytics pulls the whole channel's
@@ -6367,7 +6456,7 @@ async function loadUploadTab(preservedScrollY) {
     (data.error ? '<div class="muted">Fix the template above before uploading.</div>' : uploadActionForm()) +
     '<div id="upload-retry-status"></div>';
   window.scrollTo(0, scrollY);
-  loadProjectChannelStatus();
+  if (state.connectOnLoad) { state.connectOnLoad = false; startConnectProjectChannel(); } else loadProjectChannelStatus();
   refreshUploadRetryStatus();
 }
 
@@ -6404,6 +6493,7 @@ async function loadProjectChannelStatus() {
   try {
     const data = await api('GET', `/api/youtube/project-channel-status?project=${encodeURIComponent(state.project)}`);
     renderProjectChannelStatus(el, data);
+    checkHealth();   // the header's light must not say otherwise
   } catch (e) {
     el.innerHTML = `ERROR: ${esc(e.message)}`;
   }
@@ -6415,6 +6505,16 @@ function renderProjectChannelStatus(el, data) {
   // (click Connect channel) -- what happens to be connected for some
   // OTHER project isn't this project's business, so neither state
   // mentions it, just what this project still needs.
+  if (data.problem === 'unknown') {
+    el.innerHTML = `<span class="badge badge-warn">NOT CHECKED</span> ${esc(data.error)} ` +
+      `<button onclick="loadProjectChannelStatus()">Check again</button>`;
+    return;
+  }
+  if (data.problem === 'expired') {
+    el.innerHTML = `<span class="badge badge-danger">SIGN-IN EXPIRED</span> for ${esc(expected)} ` +
+      `<button class="btn-primary" onclick="startConnectProjectChannel()">Reconnect</button>`;
+    return;
+  }
   if (!data.connected || data.matches === false) {
     el.innerHTML = `<span class="badge badge-danger">NOT CONNECTED</span> expects ${esc(expected)} -- ` +
       `<button onclick="startConnectProjectChannel()">Connect channel</button> ` +
@@ -7014,7 +7114,7 @@ function renderManageTable() {
               title="Saves every row with unsaved edits, ticked or not, exactly as typed. Never calls the AI and never renders. If a video is already on YouTube, use Update metadata in the Upload tab afterwards to change it there.">Save text</button>
       </div>
       <button id="manage-clear-btn" class="btn-danger" onclick="runManageClearContent()">Clear content</button>
-      <span class="mf-help" title="Wipes spec content (and any staged reference images) for every selected+visible row back to a blank 'new' state, ready for a completely fresh generation. Never touches an already-rendered video -- use Delete video for that.">?</span>
+      <span class="mf-help" title="Wipes the script of every selected row back to blank, ready for a completely fresh generation. Its pictures stay under Earlier. Never touches an already-rendered video -- use Delete video for that.">?</span>
       <label class="w-auto gap-3 ml-auto row" title="Re-renders normally reuse the current video's seeds, so only what you changed differs between two takes. Tick this for new random seeds, which give different motion. Applies to the next Render video only.">
         <input type="checkbox" id="manage-new-seed" class="w-auto">New seed
       </label>
@@ -7209,13 +7309,13 @@ function manageSlotsHtml(row, type) {
   const deleteAllBtn = rowItems.length > 1
     ? `<button type="button" class="text-xs w-full mb-3"
          onclick="deleteSlotImagesBulk(getRowImageItems(state.manageRows.find(r=>r.number===${row.number}), '${type}'))"
-         title="Deletes every image slot currently populated for this row in one confirmation -- each will need to be regenerated (automatically, at the next render) before it can be used again.">
-         Delete all images
+         title="Takes every picture out of this Tale. The next render draws new ones; these stay under Earlier.">
+         Remove all pictures
        </button>`
     : '';
   if (type === 'i2v') {
     return deleteAllBtn + manageSlotHtml(row.number, 'i2v', 'image', row.image_status.single, row.i2v_prompt,
-      'i2v_generate_image_prompt', undefined);
+      'i2v_generate_image_prompt', undefined, (row.pictures || {}).image);
   }
   // 2026-08-12: per-slot now, not row.image_status.triple -- that flag
   // is deliberately all-or-nothing (render-readiness), which used to
@@ -7228,12 +7328,12 @@ function manageSlotsHtml(row, type) {
   // are ticked under their pictures -- see generateTickedKeyframes.
   const generateBtn = `<button type="button" class="text-xs w-full mt-3 mf-generate-ticked-btn"
        onclick="generateTickedKeyframes(${row.number})"
-       title="Generates every frame ticked above from its prompt, F first, with the service Settings' kf_backend selects. Each new picture replaces that frame's picture. Asks before it starts.">
+       title="Generates every frame ticked above from its prompt, F first, with the service Settings' kf_backend selects. Each new picture replaces that frame's picture, which stays under Earlier. Asks before it starts.">
        Generate now
      </button>`;
   return deleteAllBtn + ['first', 'middle', 'last'].map(slot =>
     manageSlotHtml(row.number, 'fml2v', slot, !!slotHas[slot], row.fml_prompts[slot], slot,
-      guideStrengths[slot])).join('') + generateBtn;
+      guideStrengths[slot], (row.pictures || {})[slot])).join('') + generateBtn;
 }
 
 // "Online photo" only applies to the FIRST frame of a workflow ('image'
@@ -7245,8 +7345,16 @@ const ONLINE_PHOTO_ELIGIBLE_SLOTS = new Set(['image', 'first']);
 
 const FML2V_SLOTS = ['first', 'middle', 'last'];
 const SLOT_LETTER = { first: 'F', middle: 'M', last: 'L' };
+const SLOT_NAME = { image: 'picture', first: 'first picture (F)', middle: 'middle picture (M)', last: 'last picture (L)' };
 
-function manageSlotHtml(number, workflow, slot, hasImage, promptValue, promptField, guideStrength) {
+// Who made a picture ("" for one from before that was recorded).
+function pictureBy(info) {
+  return { gemini: 'Drawn by Gemini', local: 'Drawn by ComfyUI', file: 'Your file' }[(info || {}).by] || '';
+}
+
+// picture: { info: what is recorded about the slot's picture, service: who
+// draws the next one, earlier: how many are kept } -- see ds.get_manage_row.
+function manageSlotHtml(number, workflow, slot, hasImage, promptValue, promptField, guideStrength, picture = {}) {
   // Weight (2026-08-12): fml2v_guide_strengths exposed per-slot -- how
   // strongly this keyframe anchors the video's motion at that point.
   // Middle tends to need a lower value than boundary slots (first/last)
@@ -7273,13 +7381,20 @@ function manageSlotHtml(number, workflow, slot, hasImage, promptValue, promptFie
          ${FML2V_SLOTS.filter(s => s !== slot).map(s => `<option value="${s}">${s}</option>`).join('')}
        </select>`
     : '';
+  const info = picture.info || {};
+  // info.note: a picture the checks had doubts about, but the best there was.
+  const doubt = info.note ? ` <button type="button" class="badge badge-warn" title="${esc(info.note)}">look closely</button>` : '';
   const thumb = hasImage
-    ? `<div class="text-xs muted">
-         <button type="button" style="font-size:0.9em;padding:0 0.3em" title="Delete this rendered image permanently -- it'll need to be regenerated (locally, or via Gemini if 'online' sourcing is set) before the next render can use this slot again."
+    ? `<div class="mf-picture-head text-xs muted"><span>${pictureBy(info)}${doubt}</span>
+         <button type="button" aria-label="Remove this picture" title="Takes this picture out. The next render draws a new one; this one stays under Earlier."
                  onclick="deleteSlotImage(${number}, '${slot}')">&times;</button>
        </div>
-       <img src="/slot-image/${encodeURIComponent(state.project)}/${number}/${workflow}/${slot}?t=${Date.now()}" style="width:48px;height:48px;object-fit:cover;border-radius:4px;display:block;cursor:zoom-in" onclick="enlargeSlotImage(this.src)" title="Click to enlarge">
+       <img src="/slot-image/${encodeURIComponent(state.project)}/${number}/${workflow}/${slot}?t=${Date.now()}" alt="${SLOT_NAME[slot]}" style="width:48px;height:48px;object-fit:cover;border-radius:4px;display:block;cursor:zoom-in" onclick="enlargeSlotImage(this.src)" title="Click to enlarge">
        ${reassign}`
+    : `<div class="text-xs muted">${(promptValue || '').trim() ? `The next render draws it with ${picture.service === 'gemini' ? 'Gemini (billed)' : 'ComfyUI'}` : 'No picture yet'}</div>`;
+  const earlierBtn = picture.earlier
+    ? `<button type="button" class="text-xs w-full" onclick="openEarlierPictures(${number}, '${slot}')"
+         title="The pictures this slot had before, next to the one in use">Earlier (${picture.earlier})</button>`
     : '';
   // The prompt textarea ALWAYS exists in the DOM, even when an image
   // already satisfies this slot -- if it only rendered in the "no image
@@ -7340,10 +7455,11 @@ function manageSlotHtml(number, workflow, slot, hasImage, promptValue, promptFie
     <div class="mf-slot" data-slot="${slot}">
       <div class="muted">${slot}${workflow === 'fml2v' ? ` (${SLOT_LETTER[slot]})` : ''}</div>
       ${thumb}
+      ${earlierBtn}
       ${tick}
       ${promptSection}
       ${weightInput}
-      <input type="file" accept="image/*" class="text-xxs" onchange="uploadSlotImage(${number}, '${slot}', this)" title="Choose a picture for this slot. It replaces the current one and the next render uses it.">
+      <input type="file" accept="image/*" class="text-xxs" onchange="uploadSlotImage(${number}, '${slot}', this)" title="Choose a picture for this slot. It replaces the current one, which stays under Earlier, and the next render uses it.">
       ${onlineBtn}
       ${workflow === 'fml2v' ? '' : generateBtn}
     </div>`;
@@ -7359,12 +7475,6 @@ async function saveGuideStrength(number, slot, value) {
   }
 }
 
-// Permanently deletes the CURRENT (already-rendered, or manually
-// dropped) image for a slot -- every copy of it, staged or rendered
-// (see ds.delete_slot_image). Real
-// deletion, no undo -- confirms first. After this, the slot has
-// nothing until the next render regenerates it (locally, or via
-// Gemini if "online" sourcing is set for this row).
 function enlargeSlotImage(src) {
   const overlay = document.createElement('div');
   overlay.className = 'img-zoom-overlay';
@@ -7378,146 +7488,139 @@ function enlargeSlotImage(src) {
   document.body.appendChild(overlay);
 }
 
+// Takes a picture out of its slot, so the next render draws a new one. The
+// picture stays under Earlier (ds.delete_slot_image), and text typed but not
+// saved yet stays in the form (renderManageRowSlots).
 async function deleteSlotImage(number, slot) {
-  const tr = document.querySelector(`tr[data-number="${number}"]`);
-  const row = state.manageRows.find(r => r.number === number);
-  const unsaved = row && tr && rowHasUnsavedChanges(row, tr);
-  let saveAfterDelete = false;
-  if (unsaved) {
-    const choice = await confirmModalSaveOrDiscard(
-      `#${number} has unsaved edits in this row's fields. Deleting the ${slot} slot's image ` +
-      `reloads this row from disk, which would DISCARD those edits. Save them first, or discard ` +
-      `and delete anyway?`);
-    if (choice === null) return;
-    saveAfterDelete = choice === 'save';
-  } else {
-    const ok = await confirmModal(
-      `This will PERMANENTLY delete the current rendered image for #${number}'s ${slot} slot. ` +
-      `It can't be recovered -- the slot will need to be regenerated before the next render can ` +
-      `use it. Continue?`);
-    if (!ok) return;
-  }
-  // Captured BEFORE the delete/reload below can touch the DOM -- saving
-  // has to happen AFTER the image is actually gone (see below), by
-  // which point the row's own textareas have been reset to whatever's
-  // on disk, so the user's typed text has to be preserved here and
-  // reapplied afterward.
-  const preDeleteFields = saveAfterDelete ? readManageRow(tr) : null;
-  try {
-    await api('POST', '/api/manage/delete-image', { project: state.project, number, slot });
-    const data = await api('GET', `/api/manage-rows?project=${encodeURIComponent(state.project)}&numbers=${number}`);
-    const idx = state.manageRows.findIndex(r => r.number === number);
-    const freshRow = data.rows[0];
-    if (idx >= 0) state.manageRows[idx] = freshRow;
-    renderManageRowSlots(number);
-    if (saveAfterDelete && preDeleteFields) {
-      // Re-apply the captured edits on top of the just-reloaded (now
-      // one-slot-lighter) row -- write_row_keyframes' own "already
-      // satisfied by image, nothing to write" gate only trips while
-      // ALL THREE fml2v images (or the single i2v one) still exist, so
-      // saving only works cleanly in THIS order: delete first, then
-      // save, never the reverse.
-      const trAfter = document.querySelector(`tr[data-number="${number}"]`);
-      Object.entries(preDeleteFields.fields).forEach(([field, value]) => {
-        if (field === 'tags' || field === 'negative_prompt') setTagsValue(trAfter, field, value);
-        else setCellValue(trAfter, field, value);
-      });
-      Object.entries(preDeleteFields.kfFields).forEach(([field, value]) => setSlotPromptValue(trAfter, field, value));
-      const verbose = document.getElementById('manage-verbose')?.checked;
-      const results = await saveManageRowContent(freshRow, trAfter, verbose);
-      const data2 = await api('GET', `/api/manage-rows?project=${encodeURIComponent(state.project)}&numbers=${number}`);
-      const idx2 = state.manageRows.findIndex(r => r.number === number);
-      if (idx2 >= 0) state.manageRows[idx2] = data2.rows[0];
-      renderManageRowSlots(number);
-      if (results.length) {
-        const resultsEl = document.getElementById('manage-results');
-        if (resultsEl) resultsEl.innerHTML = `<div class="card"><pre>${esc(results.join('\n\n'))}</pre></div>`;
-      }
-    }
-  } catch (e) { alert(e.message); }
+  if (!await confirmModal(`Remove the ${SLOT_NAME[slot]} of #${number}? The next render draws a new one. ` +
+    `This one stays under Earlier.`, 'Remove')) return;
+  await removeSlotImages([{ number, slot }]);
 }
 
-// Bulk sibling of deleteSlotImage -- deletes many (number, slot) image
-// slots for a row behind a SINGLE confirmation, instead of one popup per
-// slot -- used by the per-row "Delete all images" button. Any row with
-// unsaved edits is called out in the dialog, and choosing "Save first"
-// saves it before any deletion runs (never partial -- a row's edits are
-// either saved before its images are touched, or the op is cancelled).
+// The same for several at once, behind one question: "Remove all pictures".
 async function deleteSlotImagesBulk(items) {
-  if (!items.length) { alert('No image slots to delete.'); return; }
-  const unsavedNumbers = [...new Set(items
-    .map(it => it.number)
-    .filter(number => {
-      const tr = document.querySelector(`tr[data-number="${number}"]`);
-      const row = state.manageRows.find(r => r.number === number);
-      return row && tr && rowHasUnsavedChanges(row, tr);
-    }))];
-  const slotList = items.map(it => `#${it.number}/${it.slot}`).join(', ');
-  let saveAfterDelete = false;
-  if (unsavedNumbers.length) {
-    const choice = await confirmModalSaveOrDiscard(
-      `This will PERMANENTLY delete ${items.length} image slot(s): ${slotList}. ` +
-      `Row(s) ${unsavedNumbers.map(n => '#' + n).join(', ')} also have unsaved edits, which ` +
-      `deleting their images would DISCARD (each affected row reloads from disk). Save all ` +
-      `unsaved rows first, or discard and delete anyway?`);
-    if (choice === null) return;
-    saveAfterDelete = choice === 'save';
-  } else {
-    const ok = await confirmModal(
-      `This will PERMANENTLY delete ${items.length} image slot(s): ${slotList}. None can be ` +
-      `recovered -- each slot will need to be regenerated before the next render can use it. Continue?`);
-    if (!ok) return;
-  }
-  const preDeleteByNumber = {};
-  if (saveAfterDelete) {
-    for (const number of unsavedNumbers) {
-      const tr = document.querySelector(`tr[data-number="${number}"]`);
-      if (tr) preDeleteByNumber[number] = readManageRow(tr);
-    }
-  }
+  if (!items.length) { alert('There are no pictures to remove.'); return; }
+  const tales = fmtRanges([...new Set(items.map(it => it.number))]);
+  if (!await confirmModal(`Remove all ${items.length} pictures of #${tales}? The next render draws new ones. ` +
+    `These stay under Earlier.`, 'Remove')) return;
+  await removeSlotImages(items);
+}
+
+async function removeSlotImages(items) {
   for (const { number, slot } of items) {
     try {
       await api('POST', '/api/manage/delete-image', { project: state.project, number, slot });
-    } catch (e) { alert(`#${number}/${slot}: ${e.message}`); }
+    } catch (e) { alert(`#${number}, ${SLOT_NAME[slot]}: ${e.message}`); }
   }
-  const numbers = [...new Set(items.map(it => it.number))];
-  const data = await api('GET', `/api/manage-rows?project=${encodeURIComponent(state.project)}&numbers=${numbers.join(',')}`);
-  data.rows.forEach(freshRow => {
-    const idx = state.manageRows.findIndex(r => r.number === freshRow.number);
-    if (idx >= 0) state.manageRows[idx] = freshRow;
-    renderManageRowSlots(freshRow.number);
+  for (const number of new Set(items.map(it => it.number))) {
+    try { await refreshManageRow(number); } catch (e) { alert(e.message); }
+  }
+}
+
+// The pictures a slot had before (ds.keep_earlier_picture), each shown next
+// to the one in use: which is better is a question for the eye. One that is
+// put back changes places with the one in use, so nothing is lost by trying.
+async function openEarlierPictures(number, slot) {
+  const overlay = document.createElement('div');
+  overlay.className = 'mf-confirm-overlay';
+  const close = () => overlay.remove();
+  overlay.onclick = (ev) => { if (ev.target === overlay) close(); };
+  let pictures = [], chosen = 0;
+  const post = async (path, id) => {
+    try {
+      await api('POST', path, { project: state.project, number, slot, id });
+      await refreshManageRow(number);
+      return true;
+    } catch (e) { alert(e.message); return false; }
+  };
+  const caption = (title, info) => `<figcaption><strong>${title}</strong>
+    <span>${[pictureBy(info), info.at ? fmtWhen(info.at) : ''].filter(Boolean).join(', ') || 'From before this was recorded'}</span>
+    ${info.note ? `<span>${esc(info.note)}</span>` : ''}</figcaption>`;
+  const address = p => `/earlier-picture/${encodeURIComponent(state.project)}/${number}/${slot}/${encodeURIComponent(p.id)}`;
+  const draw = () => {
+    const row = state.manageRows.find(r => r.number === number);
+    const inUse = slotHasPicture(row, slot);
+    const p = pictures[chosen];
+    const strip = overlay.querySelector('.mf-earlier-strip');
+    const scrolled = strip ? strip.scrollLeft : 0;
+    overlay.innerHTML = `
+      <div class="card mf-confirm-card mf-earlier" role="dialog" aria-label="Earlier pictures">
+        <h3>#${number}: ${SLOT_NAME[slot]}</h3>
+        <div class="mf-compare">
+          <figure>${inUse
+            ? `<img src="/slot-image/${encodeURIComponent(state.project)}/${number}/${slot === 'image' ? 'i2v' : 'fml2v'}/${slot}?t=${Date.now()}" alt="The picture in use">
+               ${caption('In use', ((row.pictures || {})[slot] || {}).info || {})}`
+            : '<div class="mf-no-picture muted">No picture in use</div>'}</figure>
+          <figure><img src="${address(p)}" alt="The earlier picture">
+            ${caption(pictures.length > 1 ? `Earlier, ${chosen + 1} of ${pictures.length}` : 'Earlier', p)}</figure>
+        </div>
+        ${pictures.length > 1 ? `<div class="mf-earlier-strip">${pictures.map((q, i) =>
+          `<button type="button" aria-pressed="${i === chosen}" aria-label="Earlier picture ${i + 1}"><img src="${address(q)}" alt=""></button>`).join('')}</div>` : ''}
+        ${p.prompt ? `<details><summary>The words it was drawn from</summary><p class="mf-confirm-message">${esc(p.prompt)}</p></details>` : ''}
+        <div class="mt-5 row row-end">
+          <button type="button" id="earlier-delete">Delete</button>
+          <button type="button" id="earlier-close">Close</button>
+          <button type="button" id="earlier-use" class="btn-primary">Use this one</button>
+        </div>
+      </div>`;
+    overlay.querySelectorAll('.mf-earlier-strip button').forEach((b, i) => { b.onclick = () => { chosen = i; draw(); }; });
+    if (scrolled) overlay.querySelector('.mf-earlier-strip').scrollLeft = scrolled;
+    overlay.querySelector('#earlier-close').onclick = close;
+    overlay.querySelector('#earlier-use').onclick = async () => {
+      if (!await post('/api/manage/use-earlier-picture', p.id)) return;
+      close();
+      const results = document.getElementById('manage-results');
+      if (results) results.innerHTML = `<pre>#${number}: the earlier ${esc(SLOT_NAME[slot])} is back, and the next render uses it.${inUse ? ' The one it replaced is under Earlier.' : ''}</pre>`;
+    };
+    overlay.querySelector('#earlier-delete').onclick = async () => {
+      if (!await confirmModal('Delete this earlier picture for good?', 'Delete')) return;
+      if (await post('/api/manage/delete-earlier-picture', p.id)) await load();
+    };
+  };
+  const load = async () => {
+    try {
+      pictures = (await api('GET', `/api/manage/earlier-pictures?project=${encodeURIComponent(state.project)}&number=${number}&slot=${slot}`)).pictures;
+    } catch (e) { alert(e.message); close(); return; }
+    if (!pictures.length) { close(); return; }
+    chosen = Math.min(chosen, pictures.length - 1);
+    draw();
+    if (!overlay.isConnected) document.body.appendChild(overlay);
+  };
+  await load();
+}
+
+// The slots whose picture goes when this row's text is saved: drawn from
+// other words than the ones typed now, and not a file the human chose. The
+// same rule as ds._settle_changed_prompts, so it can be asked about first.
+function slotsToRedraw(row, current) {
+  const typed = current.type === 'i2v' ? { image: current.kfFields.i2v_generate_image_prompt }
+    : current.type === 'fml' ? current.kfFields : {};
+  return Object.keys(typed).filter(slot => {
+    const before = ((slot === 'image' ? row.i2v_prompt : (row.fml_prompts || {})[slot]) || '').trim();
+    const now = (typed[slot] || '').trim();
+    const info = ((row.pictures || {})[slot] || {}).info || {};
+    return before && now && before !== now && slotHasPicture(row, slot) &&
+      info.by !== 'file' && (info.prompt || '').trim() !== now;
   });
-  if (saveAfterDelete) {
-    for (const number of unsavedNumbers) {
-      const pre = preDeleteByNumber[number];
-      const trAfter = document.querySelector(`tr[data-number="${number}"]`);
-      if (!pre || !trAfter) continue;
-      Object.entries(pre.fields).forEach(([field, value]) => {
-        if (field === 'tags' || field === 'negative_prompt') setTagsValue(trAfter, field, value);
-        else setCellValue(trAfter, field, value);
-      });
-      Object.entries(pre.kfFields).forEach(([field, value]) => setSlotPromptValue(trAfter, field, value));
-    }
-    const verbose = document.getElementById('manage-verbose')?.checked;
-    const allResults = [];
-    for (const number of unsavedNumbers) {
-      const freshRow = state.manageRows.find(r => r.number === number);
-      const trAfter = document.querySelector(`tr[data-number="${number}"]`);
-      if (!freshRow || !trAfter) continue;
-      const results = await saveManageRowContent(freshRow, trAfter, verbose);
-      allResults.push(...results);
-    }
-    const data2 = await api('GET', `/api/manage-rows?project=${encodeURIComponent(state.project)}&numbers=${unsavedNumbers.join(',')}`);
-    data2.rows.forEach(freshRow => {
-      const idx2 = state.manageRows.findIndex(r => r.number === freshRow.number);
-      if (idx2 >= 0) state.manageRows[idx2] = freshRow;
-      renderManageRowSlots(freshRow.number);
-    });
-    if (allResults.length) {
-      const resultsEl = document.getElementById('manage-results');
-      if (resultsEl) resultsEl.innerHTML = `<div class="card"><pre>${esc(allResults.join('\n\n'))}</pre></div>`;
-    }
-  }
+}
+
+// Asks before new words cost a slot its picture. Resolves to { number:
+// [slots that keep their picture] }, or null for Cancel.
+async function askAboutPictures(rows, when = 'the next render draws') {
+  const affected = rows.map(row => {
+    const tr = document.querySelector(`tr[data-number="${row.number}"]`);
+    return { number: row.number, slots: tr ? slotsToRedraw(row, readManageRow(tr)) : [] };
+  }).filter(a => a.slots.length);
+  if (!affected.length) return {};
+  const one = affected.reduce((n, a) => n + a.slots.length, 0) === 1;
+  const which = affected.map(a => `#${a.number}: ${a.slots.map(s => SLOT_NAME[s]).join(', ')}`).join('\n');
+  const answer = await choiceModal(
+    `You changed the words ${one ? 'this picture was' : 'these pictures were'} drawn from.\n\n${which}\n\n` +
+    `Redraw: ${when} ${one ? 'a new one' : 'new ones'}. ${one ? 'The one it has now stays' : 'The ones they have now stay'} under Earlier.\n\n` +
+    `Keep: ${one ? 'the picture stays' : 'the pictures stay'} in use, with the new words.`,
+    [{ label: one ? 'Keep picture' : 'Keep pictures', value: 'keep' }, { label: 'Redraw', value: 'redraw', primary: true }]);
+  if (!answer) return null;
+  return Object.fromEntries(affected.map(a => [a.number, answer === 'keep' ? a.slots : []]));
 }
 
 // Reassigns an already-existing fml2v keyframe image to a DIFFERENT
@@ -7546,7 +7649,7 @@ async function fetchSlotReferencePhoto(number, slot) {
   if (slotHasPicture(row, slot)) {
     const ok = await confirmModal(
       `This will generate a new picture via Gemini (a real, billed API call) and ` +
-      `overwrite the current ${slot} picture for #${number}. Continue?`);
+      `replace the ${SLOT_NAME[slot]} of #${number}, which stays under Earlier. Continue?`);
     if (!ok) return;
   }
   const tr = document.querySelector(`tr[data-number="${number}"]`);
@@ -7598,10 +7701,12 @@ async function generateSlotKeyframeImage(number, slot, type) {
   const row = (state.manageRows || []).find(r => r.number === number);
   if (slotHasPicture(row, slot)) {
     const ok = await confirmModal(
-      `This will generate a new ${slot} picture for #${number} and overwrite the current one. Continue?`);
+      `This will generate a new picture for #${number}, using ${keyframeServiceText(row, [slot])}. ` +
+      `The current one stays under Earlier. Continue?`);
     if (!ok) return;
   }
   const btn = tr.querySelector(`.mf-slot[data-slot="${slot}"] .mf-generate-keyframe-btn`);
+  if (!await comfyuiReadyFor(row, [slot], btn)) return;
   if (btn) { btn.disabled = true; btn.textContent = 'Generating...'; }
   try {
     await api('POST', '/api/manage/generate-keyframe-image', {
@@ -7647,21 +7752,22 @@ function slotHasPicture(row, slot) {
   return slot === 'image' ? !!(row.image_status || {}).single : !!(row.slot_has_image || {})[slot];
 }
 
-// Which service Generate now will use for each frame -- the same
-// kf_backend decision generate_dream.generate_one_keyframe_candidate
-// makes (Gemini only once a key is saved), said up front because Gemini
-// is billed per picture.
-function keyframeServiceText(slots) {
-  const backend = state.kfBackend || 'all_local';
-  const viaGemini = slot => !!state.geminiEnabled && (slot === 'first'
-    ? ['all_gemini', 'first_gemini_rest_local'].includes(backend)
-    : ['all_gemini', 'first_local_rest_gemini'].includes(backend));
+// Which service draws each of these frames: the server's own decision
+// (ds.picture_service), said up front because Gemini is billed per picture.
+function drawnByGemini(row, slot) { return (((row || {}).pictures || {})[slot] || {}).service === 'gemini'; }
+function keyframeServiceText(row, slots) {
   const letters = list => list.map(s => SLOT_LETTER[s]).join(', ');
-  const gemini = slots.filter(viaGemini);
-  const local = slots.filter(s => !viaGemini(s));
-  if (!gemini.length) return 'local ComfyUI';
+  const gemini = slots.filter(s => drawnByGemini(row, s));
+  const local = slots.filter(s => !drawnByGemini(row, s));
+  if (!gemini.length) return 'ComfyUI';
   if (!local.length) return 'Gemini (billed per picture)';
-  return `Gemini (billed) for ${letters(gemini)} and local ComfyUI for ${letters(local)}`;
+  return `Gemini (billed) for ${letters(gemini)} and ComfyUI for ${letters(local)}`;
+}
+
+// Drawing with ComfyUI only makes sense when it answers.
+async function comfyuiReadyFor(row, slots, btn) {
+  return slots.every(s => drawnByGemini(row, s)) ||
+    await comfyuiReady('Drawing waits 20 seconds for it, then gives up.', btn);
 }
 
 // "Generate now" (2026-12-18, the human's design): tick F, M and/or L
@@ -7698,14 +7804,15 @@ async function generateTickedKeyframes(number) {
   }
   const letters = list => list.map(s => SLOT_LETTER[s]).join(', ');
   lines.push(`You will now generate ${slots.length > 1 ? 'frames' : 'frame'} ${letters(slots)}, ` +
-    `using ${keyframeServiceText(slots)}.`);
+    `using ${keyframeServiceText(row, slots)}.`);
   const overwritten = slots.filter(s => slotHasPicture(row, s));
   if (overwritten.length) {
     lines.push(`This will overwrite the current ${overwritten.length > 1 ? 'images' : 'image'} ` +
-      `for ${letters(overwritten)}.`);
+      `for ${letters(overwritten)}. ${overwritten.length > 1 ? 'They stay' : 'It stays'} under Earlier.`);
   }
   lines.push('Click Proceed, or Cancel to go back.');
   if (!(await confirmModal(lines.join('\n\n'), 'Proceed'))) return;
+  if (!await comfyuiReadyFor(row, slots, tr.querySelector('.mf-generate-ticked-btn'))) return;
   const results = document.getElementById('manage-results');
   // Re-rendering after each frame replaces the button and the ticks, so
   // the button is looked up again each time.
@@ -7882,12 +7989,12 @@ if (state.manageRowSnapshots === undefined) state.manageRowSnapshots = {};
 // via AI (see write_row_spec/write_row_keyframes). No manual on/off
 // switch and no separate preview step -- review the result after it
 // saves, or edit and generate again.
-// Shared by runManageSave's loop and deleteSlotImage's "save first"
-// path (see rowHasUnsavedChanges) -- writes exactly one row's current
-// form fields to disk, verbatim, no AI. Returns a results array (0-2
-// lines: spec/keyframes) rather than printing anywhere itself, so both
-// callers can fold it into their own results display.
-async function saveManageRowContent(row, tr, verbose) {
+// Writes exactly one row's current form fields. Returns a results array
+// (0-2 lines: spec/keyframes) rather than printing anywhere itself, so
+// every caller can fold it into its own results display.
+// keepPictures: the slots whose picture stays although its words changed
+// (askAboutPictures; every caller asks first).
+async function saveManageRowContent(row, tr, verbose, keepPictures = []) {
   const results = [];
   const current = readManageRow(tr);
   if (specNeedsSave(row, current) || kfNeedsSave(row, current)) {
@@ -7906,14 +8013,12 @@ async function saveManageRowContent(row, tr, verbose) {
   }
   if (current.type !== 't2v') {
     // kfNeedsSave: text actually changed from what's on disk, OR a slot
-    // is still blank with no image to satisfy it either -- the server
-    // deletes stale images itself when real new prompt text shows up for
-    // a slot that already had one (see write_row_keyframes).
+    // is still blank with no image to satisfy it either.
     if (kfNeedsSave(row, current)) {
       try {
         const r = await api('POST', '/api/manage/keyframes', {
           project: state.project, number: current.number, type: current.type,
-          fields: current.kfFields, verbose,
+          fields: current.kfFields, verbose, keep_pictures: keepPictures,
         });
         results.push(`#${current.number} keyframes: ${r.ok ? (r.log || 'done') : 'FAILED - ' + r.log}`);
       } catch (e) { results.push(`#${current.number} keyframes: ERROR - ${e.message}`); }
@@ -7923,9 +8028,9 @@ async function saveManageRowContent(row, tr, verbose) {
 }
 
 // Whether this row's form currently has ANY edit not yet written to
-// disk -- used to warn before an action (like deleteSlotImage) that's
-// about to reload the row from disk and silently discard them, and to
-// decide the Revert button's visibility.
+// disk -- used to warn before an action that would reload the row from
+// disk and silently discard them, and to decide the Revert button's
+// visibility.
 function rowHasUnsavedChanges(row, tr) {
   const current = readManageRow(tr);
   if (!row.exists) {
@@ -8026,13 +8131,13 @@ async function restoreManageRowSnapshot(number, snapshot, tr) {
                         negative_prompt: snapshot.negative_prompt, description: snapshot.description, tags: snapshot.tags };
       // text_only: an undo must never be answered with a fresh AI draft.
       const post = async (path, postFields) => {
-        const r = await api('POST', path, { project: state.project, number, type, fields: postFields, note: '', text_only: true });
+        const r = await api('POST', path, { project: state.project, number, type, fields: postFields, note: '', text_only: true,
+          keep_pictures: ['image', ...FML2V_SLOTS] });
         if (!r.ok) throw new Error(r.log);
       };
       await post('/api/manage/spec', fields);
-      // Only when the undone save really changed them -- writing image
-      // prompts deletes the images made from them, so sending unchanged
-      // ones back would cost a row its approved keyframes.
+      // Only when the undone save really changed them. An undo brings
+      // words back; it never takes a picture out of its slot.
       const now = state.manageRows.find(r => r.number === number);
       const kfFields = type === 'i2v' ? { i2v_generate_image_prompt: snapshot.i2v_prompt } : snapshot.fml_prompts;
       const hadPrompts = Object.values(kfFields).every(v => (v || '').trim());
@@ -8046,6 +8151,8 @@ async function restoreManageRowSnapshot(number, snapshot, tr) {
 }
 
 async function runManageSave(selected) {
+  const keep = await askAboutPictures(selected);
+  if (!keep) return;
   const btn = document.getElementById('manage-run-video-btn');
   const verbose = document.getElementById('manage-verbose').checked;
   btn.disabled = true;
@@ -8057,7 +8164,7 @@ async function runManageSave(selected) {
   try {
     for (const row of selected) {
       const tr = document.querySelector(`tr[data-number="${row.number}"]`);
-      results.push(...await saveManageRowContent(row, tr, verbose));
+      results.push(...await saveManageRowContent(row, tr, verbose, keep[row.number]));
     }
   } finally {
     btn.disabled = false;
@@ -8153,14 +8260,11 @@ async function saveManageText(numbers) {
     const current = readManageRow(document.querySelector(`tr[data-number="${number}"]`));
     return { number, row, current, kfDirty: kfFieldsDirty(row, current) };
   });
-  // Both of these follow from the new text, and neither is obvious from a
-  // button called "Save text".
+  // Neither of these is obvious from a button called "Save text".
+  const keep = await askAboutPictures(jobs.map(j => j.row));
+  if (!keep) return;
   const warnings = [];
-  jobs.forEach(({ number, row, current, kfDirty }) => {
-    const hasImages = current.type === 'i2v' ? row.image_status.single : row.image_status.triple;
-    if (kfDirty && hasImages) {
-      warnings.push(`#${number}: its image prompts changed, so the current images made from the old prompts will be deleted.`);
-    }
+  jobs.forEach(({ number, row, current }) => {
     if (row.rendered && (row.title || '') !== current.fields.title) {
       warnings.push(`#${number}: its finished video is filed under the old title, so the tool will no longer find it to upload.`);
     }
@@ -8180,7 +8284,7 @@ async function saveManageText(numbers) {
           if (r.ok) wrote = true; else error = r.log;
         }
         if (!error && kfDirty) {
-          const r = await api('POST', '/api/manage/keyframes', { ...body, fields: current.kfFields });
+          const r = await api('POST', '/api/manage/keyframes', { ...body, fields: current.kfFields, keep_pictures: keep[number] || [] });
           if (r.ok) wrote = true; else error = r.log;
         }
         if (wrote) {
@@ -8271,6 +8375,20 @@ async function cancelVideoGenJobs() {
   await Promise.all(jobIds.map(id => api('POST', `/api/job/${id}/cancel`, {}).catch(() => {})));
 }
 
+// What a render draws before it films, and by whom: every slot that will be
+// without a picture once the typed words are saved.
+function picturesDrawnFirst(rows, keep) {
+  return rows.map(row => {
+    const current = readManageRow(document.querySelector(`tr[data-number="${row.number}"]`));
+    const slots = current.type === 'i2v' ? ['image'] : current.type === 'fml' ? FML2V_SLOTS : [];
+    const going = slotsToRedraw(row, current).filter(s => !(keep[row.number] || []).includes(s));
+    const missing = slots.filter(s => going.includes(s) || !slotHasPicture(row, s));
+    if (!missing.length) return '';
+    return `#${row.number} gets ${missing.length === 1 ? `a new ${SLOT_NAME[missing[0]]}` : `new pictures (${missing.map(s => SLOT_LETTER[s]).join(', ')})`} first, ` +
+      `drawn with ${keyframeServiceText(row, missing)}.`;
+  }).filter(Boolean).join('\n');
+}
+
 async function runManageVideoGen(selected) {
   const numbers = selected.map(r => r.number);
   // Render reads the spec/keyframes actually saved on disk, not the
@@ -8292,6 +8410,10 @@ async function runManageVideoGen(selected) {
   // (re-render) case -- explicit requirement: "On click a prompt for
   // what will be done and accept / cancel," for every render, not only
   // ones that overwrite something.
+  if (!await comfyuiReady('A render waits up to 10 minutes for it, and carries on when it is back.',
+                          document.getElementById('manage-run-video-btn'))) return;
+  const keep = await askAboutPictures(selected, 'this render draws');
+  if (!keep) return;
   const alreadyRendered = selected.filter(r => r.rendered).map(r => r.number);
   const saveNote = dirtyNumbers.length
     ? ` (unsaved edits to #${fmtRanges(dirtyNumbers)} are saved first)`
@@ -8301,10 +8423,12 @@ async function runManageVideoGen(selected) {
     ? 'New seeds, so the motion will differ.'
     : 'Same seeds, so only your changes differ (tick New seed for different motion).';
   const firstTime = numbers.filter(n => !alreadyRendered.includes(n));
-  const message = alreadyRendered.length
+  const draws = picturesDrawnFirst(selected, keep);
+  const message = (alreadyRendered.length
     ? `Render #${fmtRanges(alreadyRendered)} again${saveNote}? The new video replaces the current one. ${seedNote}` +
       (firstTime.length ? `\n\n#${fmtRanges(firstTime)} ${firstTime.length === 1 ? 'renders' : 'render'} for the first time.` : '')
-    : `Render video for #${fmtRanges(numbers)}${saveNote}? This starts real GPU rendering. Continue?`;
+    : `Render video for #${fmtRanges(numbers)}${saveNote}? This starts real GPU rendering. Continue?`) +
+    (draws ? `\n\n${draws}` : '');
   // Asked fresh: the reserve may have changed since the page loaded. Only
   // videos a render will really replace (Active, with a file) can be kept.
   let replaced = [], limit = 0;
@@ -8329,7 +8453,7 @@ async function runManageVideoGen(selected) {
     for (const number of dirtyNumbers) {
       const row = selected.find(r => r.number === number);
       const tr = document.querySelector(`tr[data-number="${number}"]`);
-      try { await saveManageRowContent(row, tr, false); } catch (e) {
+      try { await saveManageRowContent(row, tr, false, keep[number]); } catch (e) {
         btn.disabled = false;
         btn.textContent = originalLabel;
         alert(`Saving #${number} failed, render was not started: ${e.message}`);
@@ -8342,9 +8466,22 @@ async function runManageVideoGen(selected) {
     `<div class="card"><span class="mf-spinner"></span><span class="badge">working</span> starting render(s)...</div>`;
   const numbersStr = numbers.join(',');
   const verbose = document.getElementById('manage-verbose').checked;
-  const jobIds = [];
-  try { jobIds.push((await api('POST', '/api/generate', { project: state.project, numbers: numbersStr, type: '', verbose })).job_id); } catch (e) {}
-  try { jobIds.push((await api('POST', '/api/rework', { project: state.project, numbers: numbersStr, type: '', verbose, new_seed: newSeed, keep_reserve: keepReserve })).job_id); } catch (e) {}
+  // New videos and re-renders are two jobs; each route takes the numbers
+  // that are its own and answers without a job when there are none.
+  const jobIds = [], refused = [];
+  for (const [route, options] of [['generate', {}], ['rework', { new_seed: newSeed, keep_reserve: keepReserve }]]) {
+    try {
+      const { job_id } = await api('POST', `/api/${route}`, { project: state.project, numbers: numbersStr, type: '', verbose, ...options });
+      if (job_id) jobIds.push(job_id);
+    } catch (e) { refused.push(e.message); }
+  }
+  if (refused.length || !jobIds.length) alert(refused.join('\n') || `Nothing was started: #${fmtRanges(numbers)} has no script to render.`);
+  if (!jobIds.length) {
+    document.getElementById('manage-results').innerHTML = '';
+    btn.disabled = false;
+    btn.textContent = originalLabel;
+    return;
+  }
   // One render at a time: a forgotten tick would quietly re-roll the next take too.
   const seedBox = document.getElementById('manage-new-seed');
   if (seedBox) seedBox.checked = false;
@@ -8362,17 +8499,16 @@ async function runManageClearContent() {
   if (!selected.length) { alert('No rows selected (untick the header checkbox to deselect all, or tick at least one row).'); return; }
   const numbers = selected.map(r => r.number);
   if (!await confirmModal(
-    `Clear all spec content for #${fmtRanges(numbers)}? This discards their current title/premise/` +
-    `prompts/etc and any staged reference images, back to blank -- any already-rendered video for ` +
-    `these numbers is NOT affected. Cannot be undone.`)) return;
+    `Clear the script of #${fmtRanges(numbers)}? Title, premise, prompts and tags go back to blank. ` +
+    `Finished videos are not affected. The tool keeps a copy of the old script on its disk ` +
+    `(_data/replaced) and the pictures under Earlier, but there is no undo button.`)) return;
   const btn = document.getElementById('manage-clear-btn');
   btn.disabled = true;
   const originalLabel = btn.textContent;
   btn.textContent = 'Clearing...';
   try {
     await api('POST', '/api/manage/clear-content', { project: state.project, numbers });
-    // "Cannot be undone" above is a real promise -- any save-snapshot
-    // recorded for these rows is now stale (it would just re-clear an
+    // Any save-snapshot recorded for these rows is now stale (it would just re-clear an
     // already-blank row if used, which is exactly the "Revert row stays
     // visible but doing nothing" bug this fixes), so drop it here too.
     if (state.manageRowSnapshots) {
@@ -8387,51 +8523,36 @@ async function runManageClearContent() {
   await loadManageTable();
 }
 
-// Dumping the whole raw log into a <pre> with "ERROR: See log above for
-// what failed." would be readable only by scrolling through everything
-// to find the one line that mattered. dream_step.py's own
-// "[dream_step] >>> ..." lines are ALREADY written to be human-readable
-// explanations (many end with "ASK THE USER: ... would you like to...",
-// meant for an agent driving this CLI but just as useful read directly
-// by a human at this GUI) -- pull those out and put them front and
-// center instead of leaving them buried.
-// Where the fix is something this GUI can actually just DO (the most
-// common real case: fml2v keyframe images/prompts missing), offer a real
-// button instead of only telling the human where to click -- otherwise
-// falls back to a "go look at this row" jump link, since even "I don't
-// know exactly what's wrong, but here's where to look" beats nothing.
-function renderFailureCallout(combinedLog, combinedError) {
-  const lines = (combinedLog + '\n' + combinedError).split('\n');
-  const guidance = lines.filter(l => l.includes('[dream_step] >>>'))
-    .map(l => l.replace(/^.*\[dream_step\] >>>\s*/, '').trim());
-  const numberMatch = (guidance.join(' ') || lines.join(' ')).match(/#(\d+)/);
+// Why a job failed, in front of its raw log: the job's own error, which
+// dream_step words for a human (RenderFailed, SystemExit). Where the fix is
+// one tap away, the tap is offered; otherwise the way to the Tale.
+function renderFailureCallout(log, error) {
+  // Two jobs run for one click (generate and rework), so a reason can come twice.
+  const reasons = [...new Set(error.split('\n').map(l => l.replace(/^\[\w+\] /, '').trim()).filter(Boolean))];
+  const said = log.split('\n').filter(l => l.includes('] >>> ')).map(l => l.replace(/^.*?\] >>>\s*/, '').trim());
+  const cancelled = reasons.length > 0 && reasons.every(r => r === 'Cancelled by user');
+  let lines = reasons;
+  if (cancelled) {
+    lines = said.filter(l => l.startsWith('cancelled.')).map(l => 'C' + l.slice(1));
+    if (!lines.length) lines = ['Cancelled.'];
+  } else if (reasons.every(r => r.startsWith('See log above'))) {
+    lines = said.length ? said : log.split('\n').map(l => l.trim()).filter(Boolean).slice(-1);
+  }
+  const text = lines.join(' ');
+  const fault = /(^|was not rendered: )[A-Z]\w*(Error|Exception): /.test(text)
+    ? '<div class="mt-4">This looks like a fault in the tool, not in your input. The log below says where.</div>' : '';
+  const numberMatch = text.match(/#(\d+)/);
   const number = numberMatch ? parseInt(numberMatch[1], 10) : null;
-
-  if (!guidance.length) {
-    // No guided refusal found -- this is an unexpected internal error
-    // (a real code bug, not "the user needs to answer a question"), not
-    // something this callout can offer a fix for. Surface the actual
-    // last meaningful line instead of the human having to find it in
-    // the full raw log below, and say plainly that it's unexpected.
-    const meaningful = lines.map(l => l.trim()).filter(Boolean);
-    const lastLine = meaningful[meaningful.length - 1] || '(no error text captured)';
-    return `<div class="mf-failure-callout">
-      <strong>Unexpected internal error</strong> -- this isn't a normal "fix your input" refusal,
-      it looks like a real bug: <code>${esc(lastLine)}</code>
-      ${number ? `<div class="mt-4 row"><button type="button" onclick="jumpToManageRow(${number})">Jump to #${number}</button></div>` : ''}
-    </div>`;
-  }
-
-  const wantsKeyframes = guidance.some(g => /keyframe images found|first image found/.test(g));
   const actions = [];
-  if (number !== null && wantsKeyframes) {
-    actions.push(`<button type="button" onclick="generateKeyframesForRow(${number})">Yes -- generate with AI</button>`);
+  if (number !== null && /no keyframe images found|no first image found/.test(text)) {
+    actions.push(`<button type="button" onclick="generateKeyframesForRow(${number})">Describe them with AI</button>`);
   }
-  if (number !== null) {
-    actions.push(`<button type="button" onclick="jumpToManageRow(${number})">Jump to #${number}</button>`);
+  if (!cancelled && number !== null) {
+    actions.push(`<button type="button" onclick="jumpToManageRow(${number})">Go to #${number}</button>`);
   }
   return `<div class="mf-failure-callout">
-    ${guidance.map(g => `<div>${esc(g)}</div>`).join('<hr style="margin:0.4rem 0;border-color:var(--border-soft)">')}
+    ${lines.map(l => `<div>${esc(l)}</div>`).join('<hr style="margin:0.4rem 0;border-color:var(--border-soft)">')}
+    ${fault}
     ${actions.length ? `<div class="mt-5 row">${actions.join('')}</div>` : ''}
   </div>`;
 }
@@ -8461,7 +8582,9 @@ async function generateKeyframesForRow(number) {
   const row = state.manageRows.find(r => r.number === number);
   if (!row) return;
   const verbose = document.getElementById('manage-verbose')?.checked;
-  const results = await saveManageRowContent(row, tr, verbose);
+  const keep = await askAboutPictures([row]);
+  if (!keep) return;
+  const results = await saveManageRowContent(row, tr, verbose, keep[number]);
   await loadManageTable();
   const resultsEl = document.getElementById('manage-results');
   if (resultsEl) resultsEl.innerHTML =
@@ -8544,6 +8667,9 @@ async function pollManageJobs(jobIds, btn, originalLabel) {
       ? ` -- current stage: ${j.percent}% (step ${j.step}/${j.total_steps})` : '';
     return `${numberText}ComfyUI: ${j.comfyui}${stageText}${step}${j.queue_pending ? ` (${j.queue_pending} queued)` : ''}`;
   }).filter(Boolean))].join(' | ');
+  // While ComfyUI is down its own status is "unknown", which shows nothing.
+  const waiting = active.some(j => j.stage === 'waiting for ComfyUI')
+    ? 'ComfyUI is not answering. Waiting for it, then this carries on.' : '';
   const combinedLog = jobs.map(j => j.log).filter(Boolean).join('\n');
   const combinedError = jobs.map(j => j.error).filter(Boolean).join('\n');
   const spinner = active.length ? '<span class="mf-spinner"></span>' : '';
@@ -8564,7 +8690,7 @@ async function pollManageJobs(jobIds, btn, originalLabel) {
     : overallStatus === 'failed' ? 'badge-danger' : 'badge-warn';
   const failureCallout = overallStatus === 'failed' ? renderFailureCallout(combinedLog, combinedError) : '';
   const html = `<div class="card">
-    <div class="row">${spinner}<span class="badge ${statusBadgeClass}">${esc(overallStatus)}</span>${comfy ? `<span class="muted">${esc(comfy)}</span>` : ''}${elapsedText ? `<span class="muted">${esc(elapsedText)}</span>` : ''}</div>
+    <div class="row">${spinner}<span class="badge ${statusBadgeClass}">${esc(overallStatus)}</span>${waiting || comfy ? `<span class="muted">${esc(waiting || comfy)}</span>` : ''}${elapsedText ? `<span class="muted">${esc(elapsedText)}</span>` : ''}</div>
     ${progressBar}
     ${failureCallout}
     <pre>${esc(combinedLog)}${combinedError ? '\n\nERROR:\n' + esc(combinedError) : ''}</pre>
@@ -10337,19 +10463,21 @@ let helpBubble = null;
 function closeHelpBubble() { if (helpBubble) { helpBubble.remove(); helpBubble = null; } }
 document.addEventListener('click', (ev) => {
   if (helpBubble && helpBubble.contains(ev.target)) return;   // its links
-  const el = ev.target.closest('.mf-help[title], .badge[title], svg rect');
+  const el = ev.target.closest('.mf-help[title], .badge[title], .health-light, svg rect');
   const chartTitle = el && el.querySelector('title');
   const text = el && (chartTitle ? chartTitle.textContent : el.title);
+  const light = el && el.matches('.health-light');
   const reopen = el && !(helpBubble && helpBubble.anchor === el);
   closeHelpBubble();
-  if (!reopen || !text || typeof text !== 'string') return;
+  if (!reopen || !(light || (text && typeof text === 'string'))) return;
   ev.preventDefault();   // inside a <label> it would also toggle the field
   ev.stopPropagation();
   helpBubble = document.createElement('div');
   helpBubble.className = 'help-bubble';
   helpBubble.setAttribute('role', 'status');
   // Upload's notes end with the address of YouTube's own page.
-  helpBubble.innerHTML = esc(text).replace(/https?:\/\/[^\s<]+[^\s<.,)]/g, u => `<a href="${u}" target="_blank" rel="noopener">${u}</a>`);
+  helpBubble.innerHTML = light ? healthDetailsHtml()
+    : esc(text).replace(/https?:\/\/[^\s<]+[^\s<.,)]/g, u => `<a href="${u}" target="_blank" rel="noopener">${u}</a>`);
   helpBubble.anchor = el;
   document.body.appendChild(helpBubble);
   const at = chartTitle ? new DOMRect(ev.clientX, ev.clientY, 0, 0) : el.getBoundingClientRect(), box = helpBubble.getBoundingClientRect();
@@ -10363,8 +10491,139 @@ document.addEventListener('keydown', (ev) => {
 });
 window.addEventListener('scroll', (ev) => { if (ev.target !== helpBubble) closeHelpBubble(); }, { passive: true, capture: true });
 
+// ---- Connection light ------------------------------------------------
+// Whether the GPU machine (ComfyUI) and the project's YouTube sign-in work
+// (h_health), asked once a minute while the page is on screen. The light is
+// always in view; a banner says in words what is broken and offers the fix.
+const HEALTH_EVERY_MS = 60000;
+let health = null, healthAt = 0, healthMissed = 0;
+
+async function checkHealth({ force = false, only = '' } = {}) {
+  const project = state.project;
+  const query = new URLSearchParams({ ...(project ? { project } : {}), ...(force ? { force: '1' } : {}), ...(only ? { only } : {}) });
+  try {
+    const answer = await api('GET', `/api/health?${query}`);
+    if (project !== state.project) return;   // another project was opened meanwhile
+    if (only) answer.youtube = health && health.youtube;
+    health = answer;
+    healthMissed = 0;
+  } catch (e) {
+    healthMissed += 1;
+  }
+  healthAt = Date.now();
+  renderHealth();
+}
+
+// One entry per thing that is not as it should be, worst first. banner:
+// false for what only the light's details mention.
+function healthProblems() {
+  if (healthMissed > 1) {
+    return [{ key: 'tool', short: 'Tool not answering', text: 'Dream Pipeline is not answering. It may be restarting, or this device is offline.',
+              button: '<button type="button" onclick="checkHealthNow(this)">Check again</button>' }];
+  }
+  const out = [], h = health || {};
+  if (h.comfyui && h.comfyui.state === 'down') {
+    out.push({ key: `comfyui ${h.comfyui.since}`, short: 'ComfyUI not answering',
+               text: `ComfyUI (the GPU machine) has not answered since ${sinceText(h.comfyui.since)}. Drawing and rendering wait for it.`,
+               button: '<button type="button" onclick="checkHealthNow(this)">Check again</button>' });
+  }
+  if (h.youtube && h.youtube.state === 'expired') {
+    out.push({ key: 'youtube', short: 'YouTube sign-in expired',
+               text: 'The YouTube sign-in has expired. Uploads fail and the numbers stand still until you reconnect.',
+               button: '<button type="button" class="btn-primary" onclick="reconnectYoutube()">Reconnect</button>' });
+  }
+  return out;
+}
+
+function sinceText(seconds) {
+  const at = new Date(seconds * 1000);
+  return at.toDateString() === new Date().toDateString()
+    ? at.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' }) : fmtWhen(at.toISOString());
+}
+
+function renderHealth() {
+  const problems = healthProblems();
+  const light = document.getElementById('health-light');
+  light.classList.toggle('is-bad', problems.length > 0);
+  light.classList.toggle('is-ok', !problems.length && !!health);
+  const label = problems.length > 1 ? `${problems.length} connections down`
+    : problems.length ? problems[0].short : health ? 'Connected' : 'Checking...';
+  light.querySelector('.health-label').textContent = label;
+  light.setAttribute('aria-label', `Connections: ${label}`);
+  if (helpBubble && helpBubble.anchor === light) helpBubble.innerHTML = healthDetailsHtml();
+  // A hidden banner comes back when the same thing breaks again later.
+  const hidden = sessionStorage.getItem('healthHidden') || '';
+  const show = problems.filter(p => !hidden.split('|').includes(p.key));
+  const html = show.map(p => `<div class="health-banner"><span>${esc(p.text)}</span>
+    <span class="row">${p.button}<button type="button" onclick="hideHealthBanner('${p.key}')">Hide</button></span></div>`).join('');
+  const banner = document.getElementById('health-banner');
+  if (banner.dataset.html !== html) { banner.innerHTML = html; banner.dataset.html = html; }
+}
+
+function hideHealthBanner(key) {
+  const kept = healthProblems().map(p => p.key).filter(k => (sessionStorage.getItem('healthHidden') || '').split('|').includes(k));
+  sessionStorage.setItem('healthHidden', [...kept, key].join('|'));
+  renderHealth();
+}
+
+function healthDetailsHtml() {
+  const line = (ok, name, text) => `<div class="health-line"><span class="health-dot ${ok}"></span><span><strong>${name}</strong><br>${text}</span></div>`;
+  if (healthMissed > 1) return line('is-bad', 'Dream Pipeline', 'Not answering. It may be restarting, or this device is offline.') + againButton();
+  if (!health) return '<p class="m-0">Checking...</p>';
+  const c = health.comfyui, y = health.youtube;
+  let html = c.state === 'ok' ? line('is-ok', 'ComfyUI (the GPU machine)', `Answering<br><span class="muted">${esc(c.url)}</span>`)
+    : line('is-bad', 'ComfyUI (the GPU machine)', `Not answering since ${sinceText(c.since)}<br><span class="muted">${esc(c.detail || c.url)}</span>`);
+  if (y) {
+    html += { ok: () => line('is-ok', 'YouTube', 'Signed in'),
+              expired: () => line('is-bad', 'YouTube', 'Sign-in expired. <a href="#" onclick="reconnectYoutube(); return false">Reconnect</a>'),
+              not_connected: () => line('', 'YouTube', 'No channel connected to this project. <a href="#" onclick="reconnectYoutube(); return false">Connect one</a>'),
+            }[y.state]?.() || line('', 'YouTube', 'Could not be checked just now');
+  }
+  return html + againButton();
+}
+function againButton() { return '<button type="button" class="w-full" onclick="checkHealthNow(this)">Check again</button>'; }
+
+async function checkHealthNow(btn) {
+  btn.disabled = true;
+  btn.textContent = 'Checking...';
+  await checkHealth({ force: true });
+  if (btn.isConnected) { btn.disabled = false; btn.textContent = 'Check again'; }
+}
+
+// To Upload, with the connecting already started: the rest happens in the
+// channel's card there. channelAsked shows that tab even when no video is
+// waiting to be uploaded.
+function reconnectYoutube() {
+  closeHelpBubble();
+  if (!state.project) return;
+  setPhonePane('app');
+  state.connectOnLoad = true;
+  state.channelAsked = state.project;
+  renderMenu('upload');
+  window.scrollTo(0, 0);
+}
+
+// Before something is drawn or rendered: better to hear it now than from a
+// job that failed. Resolves to whether to go ahead. A machine that is off
+// takes a few seconds to find out; btn says so meanwhile.
+async function comfyuiReady(whatHappens, btn) {
+  const label = btn?.textContent;
+  if (btn) btn.disabled = true;
+  const slow = setTimeout(() => { if (btn) btn.textContent = 'Checking ComfyUI...'; }, 400);
+  await checkHealth({ force: true, only: 'comfyui' });
+  clearTimeout(slow);
+  if (btn) { btn.disabled = false; btn.textContent = label; }
+  if (healthMissed || !health || health.comfyui.state === 'ok') return true;   // can't tell: don't stand in the way
+  return !!await choiceModal(`ComfyUI (the GPU machine) is not answering.\n\n${whatHappens}`,
+    [{ label: 'Start anyway', value: true, primary: true }]);
+}
+
+setInterval(() => { if (!document.hidden && Date.now() - healthAt >= HEALTH_EVERY_MS - 1000) checkHealth(); }, 10000);
+document.addEventListener('visibilitychange', () => { if (!document.hidden && Date.now() - healthAt > 15000) checkHealth(); });
+
 renderProjectList();
 checkDependenciesOnBoot();
+checkHealth();
 </script>
 </body></html>
 """

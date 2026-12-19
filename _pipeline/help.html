@@ -166,7 +166,11 @@
         <dt>Description</dt><dd>The public-facing YouTube description text.</dd>
         <dt>Graph type</dt><dd>t2v / i2v / fml — see workflow types above.</dd>
         <dt>AI direction</dt><dd>Free-text creative guidance for the AI, used only for fields still blank. Does nothing to fields you've already filled in — see the field-locking rule.</dd>
-        <dt>Image(s)</dt><dd>Reference image slot(s) for i2v/fml. Auto-generate missing content only writes each blank slot's <em>prompt</em> text — the actual image (and the video itself) is only produced during Render video, using whatever prompt is saved at that point. A slot with a prompt but no image yet already counts as ready to render.</dd>
+        <dt>Image(s)</dt><dd>Reference image slot(s) for i2v/fml. Auto-generate missing content only writes each blank slot's <em>prompt</em> text — the actual image (and the video itself) is only produced during Render video, using whatever prompt is saved at that point. A slot with a prompt but no image yet already counts as ready to render.
+            Each picture says who drew it: Gemini, ComfyUI, or your own file. A picture that is replaced or removed
+            stays under <strong>Earlier</strong> (the last 8 per slot), where <strong>Use this one</strong> brings it back.
+            When you change the words a picture was drawn from, saving asks whether to keep or redraw that picture;
+            the other pictures are never touched.</dd>
       </div>
 
       <h3>Running things</h3>
@@ -180,7 +184,7 @@
             picture) is the only difference between two takes. Tick <strong>New seed</strong> next to
             Verbose for new seeds when the motion itself needs to change; the tick applies to that one
             render. The player shows each video's seeds.</li>
-        <li><strong>Clear content</strong> — wipes spec content (and any staged reference images) for the selected rows back to blank, ready for a completely fresh generation. Never touches an already-rendered video.</li>
+        <li><strong>Clear content</strong> — wipes the script of the selected rows back to blank, ready for a completely fresh generation. Their pictures stay under Earlier. Never touches an already-rendered video.</li>
       </ul>
       <div class="card tip">
         <p>Every cell with content has a small <strong>×</strong> button to clear just that
@@ -219,6 +223,11 @@
          because that type's extra fields (image, i2v/fml prompts) haven't been filled in yet —
          go back to Manage and fill them in, or just leave them blank and click Auto-generate
          missing content, which composes them automatically, then retry.</p>
+      <p>If ComfyUI stops answering during a render, the render waits up to 10 minutes for it. If ComfyUI
+         was restarted, the same job is sent again with the same seeds. A render that fails says why, and
+         the other Tales in the batch still get rendered.</p>
+      <p>The light at the top shows whether ComfyUI and YouTube are connected. Tap it for details, to check
+         again, or to reconnect YouTube when its sign-in has expired.</p>
     </section>
 
     <section id="video-review">

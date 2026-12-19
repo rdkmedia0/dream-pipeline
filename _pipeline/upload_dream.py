@@ -69,6 +69,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from google.auth.exceptions import RefreshError, TransportError
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import Flow, InstalledAppFlow
@@ -333,6 +334,63 @@ def get_authenticated_service(youtube_dir, expected_channel_handle=None, return_
     return (client, creds) if return_creds else client
 
 
+def _project_credentials(youtube_dir):
+    """The credentials that reach this project's channel, without ever
+    opening a browser: (credentials or None, whether they were borrowed from
+    another session, problem or None). problem is "not_connected" (nobody
+    signed in yet), "expired" (Google no longer accepts the sign-in, so a
+    human must connect again) or "unknown" (Google could not be asked).
+
+    Until December 2026 an expired sign-in read as "no channel connected
+    yet", and the channel's numbers stood still for 66 days before anyone
+    noticed.
+
+    Asks Google for a fresh token even if the current one still runs: only
+    that shows whether a sign-in has been revoked."""
+    token_path = youtube_dir / "token.json.enc"
+    client_secret_path = _secrets_base_dir() / "youtube" / "client_secret.json.enc"
+    secret_store.migrate_plaintext_if_present(youtube_dir / "token.json", token_path)
+    secret_store.migrate_plaintext_if_present(
+        _secrets_base_dir() / "youtube" / "client_secret.json", client_secret_path)
+
+    problem = "not_connected"
+    if token_path.exists():
+        try:
+            creds = Credentials.from_authorized_user_info(
+                json.loads(secret_store.decrypt_text(token_path.read_bytes())), SCOPES)
+            if creds.refresh_token:
+                creds.refresh(Request())
+            if creds.valid:
+                return creds, False, None
+            problem = "expired"
+        except RefreshError as e:
+            problem = "unknown" if getattr(e, "retryable", False) else "expired"
+        except TransportError:
+            return None, False, "unknown"
+        except Exception:
+            problem = "expired"  # unreadable: connecting again is the way out of that too
+    if client_secret_path.exists():
+        client_config = json.loads(secret_store.decrypt_text(client_secret_path.read_bytes()))
+        creds = _find_reusable_credentials(client_config)
+        if creds is not None:
+            return creds, True, None
+    return None, False, problem
+
+
+_SIGN_IN_PROBLEMS = {
+    "not_connected": "no channel connected yet for this project",
+    "expired": "the YouTube sign-in has expired: connect the channel again",
+    "unknown": "Google could not be reached to check the sign-in. Try again in a minute",
+}
+
+
+def sign_in_state(youtube_dir):
+    """"ok", "expired", "not_connected" or "unknown", for the light in the
+    page's header. Costs no YouTube quota: it only asks Google to renew the
+    sign-in."""
+    return _project_credentials(youtube_dir)[2] or "ok"
+
+
 def check_project_channel(youtube_dir, expected_channel_handle):
     """Non-interactive status check for the Upload tab's live per-project
     connection display. What actually matters is a real, successful API
@@ -355,34 +413,10 @@ def check_project_channel(youtube_dir, expected_channel_handle):
     outcome a real upload through get_authenticated_service would reach;
     no reason to make the human repeat that verification on every check."""
     token_path = youtube_dir / "token.json.enc"
-    client_secret_path = _secrets_base_dir() / "youtube" / "client_secret.json.enc"
-    secret_store.migrate_plaintext_if_present(youtube_dir / "token.json", token_path)
-    secret_store.migrate_plaintext_if_present(
-        _secrets_base_dir() / "youtube" / "client_secret.json", client_secret_path)
-
-    creds = None
-    newly_adopted = False
-    if token_path.exists():
-        try:
-            creds = Credentials.from_authorized_user_info(
-                json.loads(secret_store.decrypt_text(token_path.read_bytes())), SCOPES)
-        except Exception:
-            creds = None
-    if creds and not creds.valid and creds.expired and creds.refresh_token:
-        try:
-            creds.refresh(Request())
-        except Exception:
-            creds = None
-    if not creds or not creds.valid:
-        creds = None
-        if client_secret_path.exists():
-            client_config = json.loads(secret_store.decrypt_text(client_secret_path.read_bytes()))
-            creds = _find_reusable_credentials(client_config)
-            newly_adopted = creds is not None
-
+    creds, newly_adopted, problem = _project_credentials(youtube_dir)
     if creds is None:
         return {"connected": False, "expected_handle": expected_channel_handle,
-                "error": "no channel connected yet for this project"}
+                "problem": problem, "error": _SIGN_IN_PROBLEMS[problem]}
 
     try:
         result = query_channel(creds)

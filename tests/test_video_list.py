@@ -277,7 +277,9 @@ class VideoListTest(ProjectFixture):
         self.assertIn(f"{OLD!r} in Active", reasons)
         self.assertIn("Renumber", reasons)
         self.assertIn("Move it back to Active", reasons)
-        self.assertFalse(ds.run_render(141, "rework"))
+        with self.assertRaises(ds.RenderFailed) as failed:
+            ds.run_render(141, "rework")
+        self.assertIn("Renumber", str(failed.exception))
         self.assertEqual(ds.render_blockers(146, self.spec(146)), [])
         self.folder("Dream #146 The Horse's Weather Complaint")
         self.assertEqual(ds.render_blockers(146, self.spec(146)), [])

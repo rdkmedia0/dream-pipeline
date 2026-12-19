@@ -57,7 +57,7 @@ def main():
               "both and require a manual kill. Check Ollama's own status -- something else may still "
               "be loaded, or the model just needs more time. Try again once it's "
               "confirmed clear.", flush=True)
-        print(json.dumps({"ok": False, "error": "Ollama model not unloaded before render", "path": None}), flush=True)
+        print(json.dumps({"ok": False, "error": "the writing model is still loaded on the graphics card (Ollama did not let go of it), so there was no room to render. Try again in a minute", "path": None}), flush=True)
         sys.exit(1)
 
     cmd = [sys.executable, str(PIPELINE_DIR / "generate_dream.py"), "--spec", args.spec]

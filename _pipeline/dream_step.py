@@ -96,6 +96,7 @@ reworks.
 import argparse
 import base64
 import concurrent.futures
+import hashlib
 import json
 import os
 import random
@@ -105,10 +106,13 @@ import socket
 import string
 import subprocess
 import sys
+import threading
 import time
+import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -2217,10 +2221,9 @@ def accept_feedback_revision(number, content):
     do_write_spec(number, json.dumps(content))
 
 
-def write_row_keyframes(number, workflow, fields, verbose=False, text_only=False):
+def write_row_keyframes(number, workflow, fields, verbose=False, text_only=False, keep_pictures=()):
     """One manage-table row's keyframe-prompt write. `fields` carries
-    whatever prompt text the human typed for slots that don't already have
-    an image (uploaded or found): i2v -- {"i2v_generate_image_prompt": ...};
+    the prompt text of its slots: i2v -- {"i2v_generate_image_prompt": ...};
     fml2v -- {"first":..., "middle":..., "last":...}. A row whose images
     already fully satisfy its workflow (1 for i2v, 3 named 1/2/3 for fml2v)
     needs nothing written here at all -- the image alone is enough.
@@ -2235,109 +2238,86 @@ def write_row_keyframes(number, workflow, fields, verbose=False, text_only=False
 
     Whenever this function is the one actually composing a first-frame
     prompt (never when the human typed it verbatim), it sets
-    "first_frame_source": "online" on the spec, so a real CC0 photo seeds
-    the same T2I/I2I graph instead of the blank placeholder -- fixes the
-    species accuracy an AI-authored image prompt alone can't guarantee.
+    "first_frame_source": "online" on the spec, so Gemini draws the first
+    frame from that prompt -- fixes the species accuracy an AI-authored
+    image prompt alone can't guarantee.
+
+    Only the slots whose words changed have anything done to their
+    picture, see _settle_changed_prompts; keep_pictures names the slots
+    whose picture the human chose to keep all the same.
 
     text_only: see write_row_spec -- a blank prompt is refused, never
-    composed. Checked before anything below can delete an image."""
-    if text_only:
-        needed = {"i2v": ("i2v_generate_image_prompt",), "fml2v": ("first", "middle", "last")}
-        blank = [k for k in needed.get(workflow, ()) if not (fields.get(k) or "").strip()]
-        if blank:
-            raise SystemExit(_text_only_refusal(number, [f"{k} image prompt" if workflow == "fml2v"
-                                                         else "image prompt" for k in blank]))
-    images = find_reference_images(number)
-
-    if workflow == "i2v":
-        text = (fields.get("i2v_generate_image_prompt") or "").strip()
-        if len(images) == 1:
-            if not text:
-                return  # already satisfied, nothing new to record
-            # Same stale-image-vs-rewritten-story fix as the fml2v branch
-            # below -- fresh prompt text arriving while an image already
-            # exists means an explicit new one was composed for this save.
-            images[0].unlink(missing_ok=True)
-            images = []
-        if text:
-            merge_and_write_spec(number, {"i2v_generate_image_prompt": text})
-            return
-        payload = build_keyframes_request_payload(number, 1)
-        if payload is None:
-            raise SystemExit(f"[dream_step] #{number}: no spec exists yet.")
-        ok = _generate_and_write_keyframes(
-            number, _render_creative_prompt(payload), verbose=verbose,
-            extra_locked_fields={"first_frame_source": "online"})
-        if not ok:
-            raise SystemExit(f"[dream_step] #{number}: the AI couldn't produce an "
-                              f"image prompt that passed validation -- see the attempts "
-                              f"above. Try a clearer description, or type one in yourself.")
+    composed."""
+    if workflow not in ("i2v", "fml2v"):
         return
+    slots = ("image",) if workflow == "i2v" else ("first", "middle", "last")
+    field_of = {"image": "i2v_generate_image_prompt"}
+    typed = {slot: text for slot in slots
+             if (text := (fields.get(field_of.get(slot, slot)) or "").strip())}
+    if text_only and len(typed) < len(slots):
+        raise SystemExit(_text_only_refusal(number, [f"{slot} image prompt" if workflow == "fml2v"
+                                                     else "image prompt" for slot in slots if slot not in typed]))
+    before = load_json(DATA_DIR / f"spec_{number:03d}.json", {})
+    if workflow == "i2v":
+        saved = {"image": before.get("i2v_generate_image_prompt")}
+        has_pictures = len(find_reference_images(number)) == 1
+    else:
+        saved = before.get("fml2v_keyframe_prompts")
+        saved = saved if isinstance(saved, dict) else {}
+        has_pictures = fml2v_images_satisfied(number)
+    if has_pictures and all(text == (saved.get(slot) or "").strip() for slot, text in typed.items()):
+        return  # already satisfied, nothing new to record
 
-    if workflow == "fml2v":
-        typed = {k: (fields.get(k) or "").strip() for k in ("first", "middle", "last")
-                 if (fields.get(k) or "").strip()}
-        if len(images) == 3 and {p.stem for p in images} == {"1", "2", "3"}:
-            if not typed:
-                return  # already satisfied, nothing new to record
-            # A story rewrite that leaves stale keyframe images in place
-            # would otherwise silently drop freshly-typed/composed
-            # keyframe text right here -- fields is never even looked at
-            # once images satisfy the workflow, so the spec would keep
-            # pointing at images from the OLD story with no record the
-            # human/AI had just written new prompts for it. Any
-            # real text arriving here means an explicit new set was
-            # composed for this save -- delete the stale images so they
-            # can't keep being silently reused, same as the manual
-            # delete-image-then-retype-then-save GUI workaround this
-            # mirrors, and fall through to the normal write path below.
-            for img in images:
-                img.unlink(missing_ok=True)
-            images = []
-        locked = typed
-        if len(locked) == 3:
-            updates = {"fml2v_keyframe_prompts": locked}
-            # Deleting the FILES isn't enough on its own -- the spec's own
-            # fml2v_first_image/middle/last fields (set by a prior render
-            # to the old images' paths) survive a merge untouched
-            # otherwise, since merge_and_write_spec only
-            # overwrites keys actually present in `updates`. The next
-            # render then tries to load a path that no longer exists and
-            # fails outright ("spec's fml2v_first_image does not exist")
-            # instead of falling back to generating fresh images from
-            # fml2v_keyframe_prompts. Clear all three explicitly whenever
-            # they don't match what's currently on disk.
-            spec_path = DATA_DIR / f"spec_{number:03d}.json"
-            if spec_path.exists():
-                existing = json.loads(spec_path.read_text(encoding="utf-8"))
-                for field in ("fml2v_first_image", "fml2v_middle_image", "fml2v_last_image"):
-                    if existing.get(field) and not resolve_stored_rel_path(DREAMS_ROOT, existing[field]).exists():
-                        updates[field] = None
-            merge_and_write_spec(number, updates)
-            return
-        payload = build_keyframes_request_payload(number, 3)
+    if len(typed) == len(slots):
+        merge_and_write_spec(number, {"i2v_generate_image_prompt": typed["image"]} if workflow == "i2v"
+                             else {"fml2v_keyframe_prompts": typed})
+    else:
+        payload = build_keyframes_request_payload(number, len(slots))
         if payload is None:
             raise SystemExit(f"[dream_step] #{number}: no spec exists yet.")
-        if locked:
+        locked_fields = {"first_frame_source": "online"}
+        if typed:
             # Same verbatim-wins pattern as the spec row: only ask the
             # model for whichever of first/middle/last isn't already locked.
             payload["schema_hint"]["fml2v_keyframe_prompts"] = {
                 k: v for k, v in payload["schema_hint"]["fml2v_keyframe_prompts"].items()
-                if k not in locked}
+                if k not in typed}
             payload["instructions"] += (f" first/middle/last already locked by the human: "
-                                         f"{list(locked)} -- write ONLY the remaining "
+                                         f"{list(typed)} -- write ONLY the remaining "
                                          f"sub-key(s) shown in schema_hint's "
                                          f"fml2v_keyframe_prompts, consistent with those.")
-        prompt = _render_creative_prompt(payload)
-        extra_locked_fields = {"fml2v_keyframe_prompts": locked} if locked else {}
-        extra_locked_fields["first_frame_source"] = "online"
-        ok = _generate_and_write_keyframes(number, prompt, verbose=verbose,
-                                            extra_locked_fields=extra_locked_fields)
-        if not ok:
-            raise SystemExit(f"[dream_step] #{number}: the AI couldn't produce keyframe "
-                              f"prompts that passed validation -- see the attempts above. "
-                              f"Try clearer descriptions, or type them in yourself.")
-        return
+            locked_fields["fml2v_keyframe_prompts"] = typed
+        if not _generate_and_write_keyframes(number, _render_creative_prompt(payload), verbose=verbose,
+                                             extra_locked_fields=locked_fields):
+            raise SystemExit(f"[dream_step] #{number}: the AI couldn't produce the image "
+                              f"prompt(s) in a form that passed validation -- see the attempts "
+                              f"above. Try clearer descriptions, or type them in yourself.")
+    _settle_changed_prompts(number, workflow, saved, typed, keep_pictures)
+
+
+def _settle_changed_prompts(number, workflow, saved, typed, keep_pictures):
+    """Once new picture prompts are saved: a picture drawn from the old
+    words moves to the slot's earlier pictures, so the next render draws a
+    new one from the new words. Everything else stays, and stays in use:
+    the other slots, a picture already drawn from the new words (Generate
+    now works with unsaved text), a file the human chose themselves, and
+    whatever keep_pictures names.
+
+    (Until December 2026 any changed word deleted all three pictures of a
+    Tale, for good, including ones approved hours before.)"""
+    names = {"image": "the picture", "first": "the first frame (F)", "middle": "the middle frame (M)",
+             "last": "the last frame (L)"}
+    for slot, text in typed.items():
+        old = (saved.get(slot) or "").strip()
+        picture = resolve_slot_image_lenient(number, workflow, slot)
+        if not old or old == text or slot in keep_pictures or picture is None:
+            continue
+        info = picture_info(picture)
+        if info.get("by") == "file" or (info.get("prompt") or "").strip() == text:
+            continue
+        delete_slot_image(number, slot)
+        print(f"[dream_step] #{number}: {names[slot]} has a new description, so the next render draws it "
+              f"again. The picture it had is under Earlier pictures.", flush=True)
 
 
 def resolve_slot_image_lenient(number, workflow, slot):
@@ -2439,23 +2419,6 @@ def rename_slot_image(number, workflow, from_slot, to_slot):
                 changed = True
         if changed:
             spec_path.write_text(json.dumps(spec, indent=2), encoding="utf-8")
-    # The Dream folder's _fml2v_keyframe_prompts.json sidecar (see
-    # generate_dream.py's generate_keyframes) tracks "this image FILE was
-    # generated from this PROMPT TEXT," keyed by role name -- after a
-    # rename/swap, that mapping is just wrong (the file sitting at '1.png'
-    # is no longer whatever 'first' used to mean), and left stale it would
-    # make role_changed('first') compare the NEW first-slot prompt against
-    # the OLD role's recorded text, see them differ, and trigger a full
-    # regeneration of every role -- silently undoing the whole point of
-    # reassigning slots to avoid unnecessary regeneration. Deleting it
-    # instead falls through to that function's own "no sidecar entry ->
-    # trust the existing image as-is" rule, which is exactly what a
-    # reassignment means: these files are good, don't touch them again
-    # until a human's own edited prompt text says otherwise.
-    for folder_name in existing_dream_folders(number):
-        sidecar = DREAMS_ROOT / folder_name / "_fml2v_keyframe_prompts.json"
-        if sidecar.exists():
-            sidecar.unlink()
     return True
 
 
@@ -2601,6 +2564,14 @@ def get_manage_row(number):
     # resolve_slot_image_lenient's own docstring for the bug this fixes).
     slot_has_image = {slot: resolve_slot_image_lenient(number, workflow, slot) is not None
                        for slot in ("first", "middle", "last")}
+    # What each slot's picture is, who draws the next one, and how many
+    # earlier ones there are -- "image" is i2v's single slot.
+    pictures = {}
+    for slot in ("image", "first", "middle", "last"):
+        path = resolve_slot_image_lenient(number, "i2v" if slot == "image" else "fml2v", slot)
+        pictures[slot] = {"info": picture_info(path) if path else None,
+                          "service": picture_service(spec, "first" if slot == "image" else slot),
+                          "earlier": len(_earlier_files(number, slot))}
     guide_strengths = spec.get("fml2v_guide_strengths") or {}
     if not isinstance(guide_strengths, dict):
         guide_strengths = {}
@@ -2630,6 +2601,7 @@ def get_manage_row(number):
         "workflow": workflow,
         "image_status": {"single": single_ok, "triple": triple_ok},
         "slot_has_image": slot_has_image,
+        "pictures": pictures,
         "real_images_present": real_images_present,
         "staged_slots": staged_slots,
         "i2v_prompt": spec.get("i2v_generate_image_prompt", ""),
@@ -3240,12 +3212,18 @@ def clear_spec_content(number):
     touches an already-RENDERED video -- that lives in its own folder
     under DREAMS_ROOT, a separate thing from spec content, only ever
     removed via delete_media_folder (the explicit "Delete video" action).
-    A no-op if there's nothing there yet."""
+    A no-op if there's nothing there yet. The script is copied to
+    _data/replaced/ first and the pictures go to the earlier pictures, so
+    clearing the wrong row can be put right."""
     spec_path = DATA_DIR / f"spec_{number:03d}.json"
     if spec_path.exists():
+        _keep_copy(spec_path, spec_path.stem)
         spec_path.unlink()
     staging_dir = uploaded_images_dir(number)
     if staging_dir.exists():
+        for picture in staging_dir.iterdir():
+            if picture.suffix.lower() in IMAGE_EXTENSIONS and picture.stem in IMAGE_SLOT_STEMS.values():
+                keep_earlier_picture(number, picture.stem, picture)
         shutil.rmtree(staging_dir)
 
 
@@ -3900,10 +3878,9 @@ def do_review_images(number):
 
     Looks up each image's intended description by mapping filename ->
     role via the same 1/2/3 = first/middle/last convention
-    generate_dream.py uses, since the sidecar's own keys are "first"/
-    "middle"/"last" rather than the actual filenames ("1", "2", "3").
+    generate_dream.py uses.
     The generic no-description fallback prompt below only checks natural
-    anatomy, not a specific art style, when no sidecar description is
+    anatomy, not a specific art style, when no description is
     available -- both photorealistic and animated/CGI are legitimate,
     Tale-by-Tale choices per CREATIVE.md, so the fallback must not
     hardcode "photorealistic nature-documentary style" as the only
@@ -3913,16 +3890,17 @@ def do_review_images(number):
         print(f"[dream_step] no reference images found for #{number} to review.", flush=True)
         return
 
-    sidecar_path = images[0].parent / "_fml2v_keyframe_prompts.json"
-    keyframe_prompts = load_json(sidecar_path, {}) if len(images) > 1 else {}
     role_by_index = {"1": "first", "2": "middle", "3": "last"}
     spec = load_json(DATA_DIR / f"spec_{number:03d}.json", {})
+    keyframe_prompts = (spec.get("fml2v_keyframe_prompts") or {}) if len(images) > 1 else {}
     i2v_prompt = spec.get("i2v_generate_image_prompt")
 
     try:
         for img in images:
             role = role_by_index.get(img.stem)
-            intended = (keyframe_prompts.get(role) if role else None) or \
+            # What it was drawn from, when that is known: the prompt may
+            # have been edited since.
+            intended = picture_info(img).get("prompt") or (keyframe_prompts.get(role) if role else None) or \
                 (i2v_prompt if len(images) == 1 else None)
             b64 = [base64.b64encode(img.read_bytes()).decode("utf-8")]
             if intended:
@@ -4047,6 +4025,145 @@ def uploaded_images_dir(number):
 IMAGE_SLOT_STEMS = {"image": "1", "first": "1", "middle": "2", "last": "3"}
 
 
+# --- What is known about each picture, and the pictures it replaced ------
+#
+# Manage shows one picture per slot, the one the next render uses. Two
+# things were lost with that (December 2026): who had drawn it (a failed
+# Gemini picture was replaced by a local one and nothing showed it), and
+# every picture a new one replaced.
+#
+# What is known about a picture is filed under a fingerprint of the file
+# itself, so it stays with the picture through a swap, a move, the reserve
+# or a Renumber without any of those having to know about it.
+
+EARLIER_PICTURES = 8  # kept per slot
+
+
+def _picture_fingerprint(path):
+    """Size plus the first and last 64 KB: reading whole pictures for
+    every row Manage loads would be slow, and no two pictures agree on all
+    three (a PNG ends in a checksum of its contents)."""
+    size = path.stat().st_size
+    digest = hashlib.sha1(str(size).encode())
+    with open(path, "rb") as f:
+        digest.update(f.read(65536))
+        if size > 65536:
+            f.seek(max(65536, size - 65536))
+            digest.update(f.read())
+    return digest.hexdigest()
+
+
+def picture_info(path):
+    """{"by": "gemini"/"local"/"file", "prompt", "model", "at", "note"},
+    or {} for a picture from before this was recorded."""
+    info = load_json(DATA_DIR / "picture_info" / f"{_picture_fingerprint(path)}.json", {})
+    return info if isinstance(info, dict) else {}
+
+
+def _write_picture_info(path, info):
+    try:
+        folder = DATA_DIR / "picture_info"
+        folder.mkdir(exist_ok=True)
+        (folder / f"{_picture_fingerprint(path)}.json").write_text(json.dumps(info, indent=2), encoding="utf-8")
+    except OSError as e:  # never worth losing a picture over
+        print(f"[dream_step] WARNING: could not record where {path.name} came from: {e}", flush=True)
+
+
+def record_picture(path, by, prompt=None, model=None):
+    """Note where a new picture came from. A chosen file that was once
+    drawn here keeps what is known about it."""
+    if by == "file" and picture_info(path):
+        return
+    info = {"by": by, "at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+    info.update({k: v for k, v in (("prompt", prompt), ("model", model)) if v})
+    _write_picture_info(path, info)
+
+
+def note_picture(path, note):
+    """Attach a remark that Manage shows with the picture."""
+    _write_picture_info(path, {**picture_info(path), "note": note[:600]})
+
+
+def gemini_wanted(spec, role):
+    """Whether Gemini was asked for to draw this Tale's frame: in Settings,
+    or for this Tale's first frame alone (first_frame_source)."""
+    backend = load_config().get("kf_backend", "all_local")
+    if role == "first":
+        return backend in ("all_gemini", "first_gemini_rest_local") or spec.get("first_frame_source") == "online"
+    return backend in ("all_gemini", "first_local_rest_gemini")
+
+
+def picture_service(spec, role):
+    """Who draws this frame, "gemini" or "local". The only place that
+    decides it, so what Manage says is what a render and Generate now do."""
+    import gemini_image
+    return "gemini" if gemini_wanted(spec, role) and gemini_image.is_enabled() else "local"
+
+
+def _earlier_dir(number, slot):
+    stem = IMAGE_SLOT_STEMS.get(slot, slot)
+    if stem not in IMAGE_SLOT_STEMS.values():
+        raise SystemExit(f"[dream_step] invalid image slot: {slot!r}")
+    return DATA_DIR / "earlier_pictures" / str(number) / stem
+
+
+def _earlier_files(number, slot):
+    folder = _earlier_dir(number, slot)
+    if not folder.is_dir():
+        return []
+    return sorted((p for p in folder.iterdir() if p.suffix.lower() in IMAGE_EXTENSIONS),
+                  key=lambda p: p.stem, reverse=True)
+
+
+def keep_earlier_picture(number, slot, path):
+    """Move a picture out of its slot to that slot's earlier pictures,
+    where "Use this" brings it back. Everything that replaces or removes a
+    picture goes through here; only the oldest ones over EARLIER_PICTURES
+    are really deleted."""
+    folder = _earlier_dir(number, slot)
+    folder.mkdir(parents=True, exist_ok=True)
+    fingerprint = _picture_fingerprint(path)
+    for old in _earlier_files(number, slot):
+        if _picture_fingerprint(old) == fingerprint:
+            old.unlink()  # swapped back and forth: one copy is enough
+    taken = {p.stem for p in folder.iterdir()}
+    name = None
+    while name is None or name in taken:
+        # To the microsecond: the names are also the order, oldest first.
+        name = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ-%f")
+    shutil.move(str(path), str(folder / f"{name}{path.suffix.lower()}"))
+    for old in _earlier_files(number, slot)[EARLIER_PICTURES:]:
+        old.unlink()
+
+
+def list_earlier_pictures(number, slot):
+    """Newest first: what Manage shows when a slot's Earlier is opened."""
+    return [{"id": p.name, "kept_at": datetime.strptime(p.stem[:16], "%Y%m%dT%H%M%SZ").strftime("%Y-%m-%dT%H:%M:%SZ"),
+             **picture_info(p)} for p in _earlier_files(number, slot)]
+
+
+def earlier_picture_path(number, slot, picture_id):
+    # Looked up in the list, never built from the id: it is request data.
+    for p in _earlier_files(number, slot):
+        if p.name == picture_id:
+            return p
+    raise SystemExit(f"[dream_step] #{number}: that earlier picture is no longer there.")
+
+
+def use_earlier_picture(number, slot, picture_id):
+    """Put an earlier picture back in its slot. The one it replaces takes
+    its place among the earlier ones, so this can be undone."""
+    path = earlier_picture_path(number, slot, picture_id)
+    data = path.read_bytes()
+    replace_slot_image(number, slot, data, path.suffix)
+    path.unlink(missing_ok=True)
+
+
+def delete_earlier_picture(number, slot, picture_id):
+    """Really delete one earlier picture."""
+    earlier_picture_path(number, slot, picture_id).unlink()
+
+
 def fml2v_images_satisfied(number):
     """True when three real, correctly-named (1/2/3) reference images
     already exist for this number -- fml2v_keyframe_prompts is only
@@ -4116,9 +4233,10 @@ def find_reference_images(number):
 
 def save_uploaded_image(number, slot, data, ext):
     """Write one manage-table image upload to its stable slot location.
-    Overwrites whatever was there before for that slot (any extension --
-    a human replacing a .png with a .jpg for the same slot shouldn't leave
-    the old file behind to confuse find_reference_images' count)."""
+    Takes the place of whatever was there before for that slot (any
+    extension -- a human replacing a .png with a .jpg for the same slot
+    shouldn't leave the old file behind to confuse find_reference_images'
+    count); the old one goes to the earlier pictures."""
     if slot not in IMAGE_SLOT_STEMS:
         raise SystemExit(f"[dream_step] invalid image slot: {slot!r}")
     ext = ext.lower()
@@ -4129,8 +4247,11 @@ def save_uploaded_image(number, slot, data, ext):
     updir = uploaded_images_dir(number)
     updir.mkdir(parents=True, exist_ok=True)
     stem = IMAGE_SLOT_STEMS[slot]
-    for p in updir.glob(f"{stem}.*"):
-        p.unlink()
+    for p in list(updir.glob(f"{stem}.*")):
+        if p.read_bytes() == data:
+            p.unlink()
+        else:
+            keep_earlier_picture(number, slot, p)
     path = updir / f"{stem}{ext}"
     path.write_bytes(data)
     return path
@@ -4147,11 +4268,12 @@ def _move_staged_into_folder(number):
 
 def replace_slot_image(number, slot, data, ext):
     """Make a new picture THE picture of one Manage slot: the one Manage
-    shows and the one the next render uses. Chosen files, "Generate now"
-    and "Online photo" all come through here. The old picture of that
-    slot is replaced, not kept for comparison -- the human's rule
+    shows and the one the next render uses. Chosen files, "Generate now",
+    "Online photo" and "Use this" on an earlier picture all come through
+    here. The old picture of that slot leaves the slot -- the human's rule
     (2026-12-18): what is visible is what is used, and choosing a new one
-    replaces the old. Moved straight into the Dream folder when one
+    replaces the old -- and can be brought back from the slot's earlier
+    pictures. Moved straight into the Dream folder when one
     exists (the same step a render runs first, with the same spec field
     updates), else left in staging, which the render moves in."""
     save_uploaded_image(number, slot, data, ext)
@@ -4182,11 +4304,11 @@ def clear_staged_upload(number, slot):
     upload a human decides they don't want after seeing the "new"
     thumbnail, without forcing a real render+migrate_uploaded_images
     cycle just to get rid of it. No-op if nothing is staged for that
-    slot."""
+    slot. It can be brought back from the slot's earlier pictures."""
     path = staged_upload_path(number, slot)
     if path is None:
         return
-    path.unlink()
+    keep_earlier_picture(number, slot, path)
     updir = uploaded_images_dir(number)
     try:
         updir.rmdir()  # only succeeds once empty -- leaves it if other slots still have staged files
@@ -4195,51 +4317,40 @@ def clear_staged_upload(number, slot):
 
 
 def delete_slot_image(number, slot):
-    """Deletes the exact file currently shown/loaded for this slot --
-    resolve_slot_image_lenient's per-slot exact-stem lookup (1.*/2.*/3.*
-    for fml2v, the sole image for i2v), NOT resolve_slot_image's
-    all-or-nothing "only counts as real once all three exist" check.
-    Using resolve_slot_image (the stricter check) for delete would
-    silently delete NOTHING whenever that check fails to resolve a path
-    for any reason (e.g. an unrelated extra file in the Dream folder
-    makes the "exactly 3" count wrong) -- the confirm dialog would fire,
-    the API call would report success, but nothing on disk would
-    change. Delete must only ever act on the one file actually
-    displayed for this slot, never re-derive "is this a complete,
-    render-ready set" as a precondition for removing it.
+    """Take the picture shown for this slot out of it, to the slot's
+    earlier pictures -- resolve_slot_image_lenient's per-slot exact-stem
+    lookup (1.*/2.*/3.* for fml2v, the sole image for i2v), never "is this
+    a complete, render-ready set": that stricter check silently removed
+    NOTHING whenever an unrelated extra file sat in the Dream folder,
+    while the web UI reported success.
 
     Clears whichever spec field pointed at it (image_path /
     fml2v_first_image / etc). Deliberately does NOT try to regenerate
-    anything itself -- this just removes what's there so the NEXT
+    anything itself -- this just empties the slot so the NEXT
     render/rework has nothing to reuse and falls through to its own
     generate-prompt path (i2v_generate_image_prompt /
     fml2v_keyframe_prompts) instead, same as if that image had never
-    existed. No-op (returns False) if nothing is actually there to
-    delete. Confirming with the human BEFORE calling this is the
-    caller's job (the web UI does, via confirmModal) -- this is a real,
-    permanent deletion with no undo."""
-    spec_path = DATA_DIR / f"spec_{number:03d}.json"
-    if not spec_path.exists():
-        return False
-    spec = json.loads(spec_path.read_text(encoding="utf-8"))
-    workflow = spec.get("workflow") or ""
-    changed = False
+    existed. No-op (returns False) if the slot is already empty."""
+    workflow = "i2v" if slot == "image" else "fml2v"
     # A slot can have a staged copy AND the folder's own file; to the
-    # human they are one picture, so delete until nothing is left --
-    # deleting only the staged one would bring the older picture back.
+    # human they are one picture. Moving the staged one in first leaves
+    # one, and nothing older comes back into the slot once it is gone.
+    _move_staged_into_folder(number)
+    changed = False
     for _ in range(4):
         path = resolve_slot_image_lenient(number, workflow, slot)
         if not (path and path.exists()):
             break
-        path.unlink()
+        keep_earlier_picture(number, slot, path)
         changed = True
+    spec_path = DATA_DIR / f"spec_{number:03d}.json"
+    spec = load_json(spec_path, {})
     field = {"image": "image_path", "first": "fml2v_first_image",
               "middle": "fml2v_middle_image", "last": "fml2v_last_image"}.get(slot)
     if field and spec.get(field):
         spec[field] = ""
-        changed = True
-    if changed:
         spec_path.write_text(json.dumps(spec, indent=2), encoding="utf-8")
+        changed = True
     return changed
 
 
@@ -4261,7 +4372,7 @@ def generate_reference_image_to_slot(number, slot, query, scene_prompt=None):
     (i2v_generate_image_prompt / fml2v_keyframe_prompts["first"]) if the
     web UI had one to send -- used verbatim (prefixed with an explicit
     size instruction) instead of a generic "a photo of the animal"
-    description, same fix as generate_dream.py's try_online_first_frame
+    description, same fix as generate_dream.py's draw_first_from_prompt
     and for the same confirmed-live reason: a generic species-only
     prompt gives Gemini no framing/pose guidance and real renders came
     back with parts of the subject cut off. Falls back to a generic
@@ -4282,13 +4393,14 @@ def generate_reference_image_to_slot(number, slot, query, scene_prompt=None):
         f"coloring, natural habitat, high detail.")
     prompt = f"512x896 portrait image: {scene_prompt}"
     tmp_path = DATA_DIR / f"_gemini_tmp_{number}_{slot}.png"
+    model = load_config().get("gemini_model") or gemini_image.MODEL
     try:
         gemini_image.generate_reference_image(prompt, tmp_path)
+        record_picture(tmp_path, by="gemini", model=model, prompt=scene_prompt)
         data = tmp_path.read_bytes()
     finally:
         tmp_path.unlink(missing_ok=True)
     path = replace_slot_image(number, slot, data, ".png")
-    model = load_config().get("gemini_model") or gemini_image.MODEL
     return {"path": str(path), "query": query, "model": model}
 
 
@@ -4296,9 +4408,9 @@ def generate_keyframe_image_to_slot(number, workflow, slot, prompt_text):
     """Manage's "Generate now" for one keyframe slot: one new picture from
     the slot's prompt, which REPLACES the slot's picture (replace_slot_image
     -- what is visible is what the next render uses). Local-vs-Gemini for
-    this slot follows config.json's kf_backend, the same decision a real
-    render makes (see generate_dream.generate_one_keyframe_candidate) --
-    never a per-click override, so this can't drift from what Render/
+    this slot follows picture_service, the same decision a real render
+    makes (see generate_dream.generate_one_keyframe_candidate) -- never a
+    per-click override, so this can't drift from what Render/
     Rework would actually produce for this role.
 
     The reference picture, as the human set it out (2026-12-18): the
@@ -4386,9 +4498,13 @@ def migrate_uploaded_images(number, spec):
         # on disk -- clear every existing file sharing this upload's
         # STEM (any extension), not just an exact filename match, before
         # moving the new one in.
-        for stale in dest_folder.glob(f"{p.stem}.*"):
-            if stale.suffix.lower() in IMAGE_EXTENSIONS:
+        for stale in list(dest_folder.glob(f"{p.stem}.*")):
+            if stale.suffix.lower() not in IMAGE_EXTENSIONS:
+                continue
+            if _picture_fingerprint(stale) == _picture_fingerprint(p):
                 stale.unlink()
+            else:
+                keep_earlier_picture(number, p.stem, stale)
         shutil.move(str(p), str(dest))
         moved_map[rel_path_str(p, DREAMS_ROOT)] = rel_path_str(dest, DREAMS_ROOT)
     try:
@@ -4866,6 +4982,12 @@ def renumber_media_folder(folder_name, location, new_number):
         # Its idea's line is overwritten too, and a row can have that
         # line without a script yet.
         _keep_copy(concept_path, concept_path.stem)
+    # The earlier pictures of the idea that is replaced go with its script.
+    earlier = DATA_DIR / "earlier_pictures" / str(new_number)
+    if earlier.is_dir():
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        (DATA_DIR / "replaced").mkdir(exist_ok=True)
+        shutil.move(str(earlier), str(DATA_DIR / "replaced" / f"earlier_pictures_{new_number:03d}_{stamp}"))
     _rename_render_folder(src, new_folder)
 
     spec = {"title": title, "premise": premise, "workflow": workflow,
@@ -5020,14 +5142,25 @@ def render_blockers(number, spec):
 
 def delete_media_folder(folder_name, location):
     """Permanently delete a render folder (and everything in it -- the
-    .mp4, its .txt sidecar, any reference images). No undo; the web UI is
-    expected to confirm with the human before calling this.
+    .mp4, its .txt sidecar, its reserve). No undo; the web UI is expected
+    to confirm with the human before calling this. Only the pictures of
+    the row's own Tale survive, as earlier pictures in Manage: they are
+    the row's as much as the video's.
 
     Also drops the video's line from the video list, unless that line
     records a YouTube upload (it holds the video's link) or a same-named
     copy is still in the other location. A deleted video's line left
     behind made the tool count the number as rendered from then on."""
     path = _resolve_media_folder(folder_name, location)
+    label = get_episode_label()
+    m = re.match(rf"^{re.escape(label)} #(\d+) ", folder_name)
+    if m:
+        number = int(m.group(1))
+        title = load_json(DATA_DIR / f"spec_{number:03d}.json", {}).get("title")
+        if title and render_folder_name(label, number, title) == folder_name:
+            for p in list(path.iterdir()):
+                if p.suffix.lower() in IMAGE_EXTENSIONS and p.stem in IMAGE_SLOT_STEMS.values():
+                    keep_earlier_picture(number, p.stem, p)
     shutil.rmtree(path)
     other = _media_base("reviewed" if location == "active" else "active") / folder_name
     if other.is_dir() or not INDEX_PATH.exists():
@@ -5245,9 +5378,15 @@ def restore_reserve(folder_name, location, take_id):
             tmp.replace(dest)
     pictures = sorted((made_with / "pictures").iterdir()) if (made_with / "pictures").is_dir() else []
     if pictures:
-        for p in folder.iterdir():
+        coming_back = {_picture_fingerprint(p) for p in pictures}
+        for p in list(folder.iterdir()):
             if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS and not p.name.startswith("_"):
-                p.unlink()
+                # Usually the current video's own, which are in the reserve
+                # with it; but one may be a picture for the next take.
+                if p.stem in IMAGE_SLOT_STEMS.values() and _picture_fingerprint(p) not in coming_back:
+                    keep_earlier_picture(number, p.stem, p)
+                else:
+                    p.unlink()
         for p in pictures:
             shutil.copy2(p, folder / p.name)
     shutil.rmtree(folder / MADE_WITH_DIR, ignore_errors=True)
@@ -5312,7 +5451,8 @@ def check_image_prerequisites(number, spec):
     so a missing image surfaces as a clean, expected question here in
     dream_step.py instead of a generate_dream.py subprocess failure
     further down the pipeline. Checks the Dream's own project folder
-    (find_reference_images) for an already-available image first."""
+    (find_reference_images) for an already-available image first. Raises
+    RenderFailed when there is neither."""
     workflow = spec.get("workflow")
 
     if workflow == "i2v":
@@ -5321,7 +5461,7 @@ def check_image_prerequisites(number, spec):
         if img_path.name and not img_path.is_absolute():
             img_path = DREAMS_ROOT / img_path
         if img_path.name and img_path.exists():
-            return True
+            return
         existing = find_reference_images(number)
         if len(existing) == 1:
             # Auto-repoint rather than refuse -- same reasoning as
@@ -5338,34 +5478,20 @@ def check_image_prerequisites(number, spec):
             spec_path.write_text(json.dumps(spec, indent=2), encoding="utf-8")
             print(f"[dream_step] #{number}: image_path was stale -- auto-updated to "
                   f"the real file found in its Dream folder: {new_rel}", flush=True)
-            return True
+            return
         if spec.get("i2v_generate_image_prompt"):
-            return True  # generate_dream.py auto-generates it via T2I
-        print(f"[dream_step] >>> no first image found in the project path for "
-              f"#{number}. ASK THE USER: \"no first image found in the project "
-              f"path, would you like to create one?\" If yes, set "
-              f"\"i2v_generate_image_prompt\" (a still-image description of the "
-              f"opening frame -- appearance/pose/setting, not animation) via "
-              f"--write-spec and run this again -- that generates it via T2I "
-              f"automatically. If no, stop and report.", flush=True)
-        return False
+            return  # generate_dream.py auto-generates it via T2I
+        raise RenderFailed("no first image found, and no description to draw one from. Choose a picture "
+                           "in Manage or describe it there.")
 
     if workflow == "fml2v":
         existing = find_reference_images(number)
         if len(existing) == 3:
-            return True
+            return
         if spec.get("fml2v_keyframe_prompts"):
-            return True  # generate_dream.py auto-generates all three via T2I/I2I
-        print(f"[dream_step] >>> no keyframe images found in the project path for "
-              f"#{number}. ASK THE USER: \"no keyframe images found in the project "
-              f"path, would you like to create them?\" If yes, set "
-              f"\"fml2v_keyframe_prompts\" ({{\"first\": ..., \"middle\": ..., "
-              f"\"last\": ...}}, still-image descriptions of each beat) via "
-              f"--write-spec and run this again -- that generates all three via "
-              f"T2I/I2I automatically. If no, stop and report.", flush=True)
-        return False
-
-    return True
+            return  # generate_dream.py auto-generates all three via T2I/I2I
+        raise RenderFailed("no keyframe images found, and no descriptions to draw them from. Choose the "
+                           "pictures in Manage or describe them there.")
 
 
 def current_video_seeds(number, spec):
@@ -5404,9 +5530,80 @@ def render_seed_args(number, spec, randomize_seeds):
     return [], f"[dream_step] #{number}: no seeds recorded for a current video; the workflow's saved seeds are used"
 
 
+class RenderFailed(RuntimeError):
+    """Why a Tale, or part of a batch, was not rendered, in words for the
+    human. stop: the Tales after it can't be rendered now either."""
+
+    def __init__(self, why, stop=False):
+        super().__init__(" ".join(str(why).split()))
+        self.stop = stop
+
+
+def _run_render_command(cmd, cancel_check):
+    """Run the render and pass its output on line by line. Returns the
+    result it ends with: {"ok": ..., "error": ..., ...}."""
+    # subprocess.run() with no stdout capture would write straight to
+    # this process's inherited file descriptor, which bypasses the web
+    # UI's own sys.stdout redirect entirely (_LiveLog) -- nothing
+    # render_dream.py/generate_dream.py/vram_guard prints, including the
+    # ACTUAL REASON a render failed, would reach the GUI's job log. Popen +
+    # reading stdout line by line makes each line a real print() in THIS
+    # process instead, so it flows through whatever sys.stdout currently is
+    # (the GUI's _LiveLog mid-job, or the real console for the CLI), live.
+    # text=True with no explicit encoding defaults to
+    # locale.getpreferredencoding(), which on Windows is the console's
+    # ANSI codepage (cp1252 here) -- NOT
+    # UTF-8. A vision-model response (real Ollama JSON, genuinely UTF-8)
+    # containing so much as one curly quote/em-dash/etc. outside cp1252's
+    # range crashes this read outright ('charmap' codec can't decode byte
+    # ...), killing an otherwise-successful multi-minute render at
+    # whatever random point that byte happens to appear. errors="replace"
+    # rather than strict UTF-8, since a still-wrong byte from some other
+    # source shouldn't be able to repeat this failure mode ever again --
+    # worst case a mangled character in the log, never a crashed render.
+    result = {}
+    stop_file = DATA_DIR / f"_stop_{uuid.uuid4().hex}"
+    over = threading.Event()
+
+    def watch_for_cancel():
+        # Cancel interrupts ComfyUI, which ends a running job but not a
+        # render that is waiting for ComfyUI to come back (see
+        # generate_dream._stop_requested).
+        while not over.wait(1):
+            if cancel_check():
+                stop_file.touch()
+                return
+    if cancel_check is not None:
+        threading.Thread(target=watch_for_cancel, daemon=True).start()
+    try:
+        # with-block (not a bare Popen()) so an exception mid-stream (e.g.
+        # the print() below failing) still closes stdout and waits on the
+        # process instead of leaking the pipe/subprocess handle.
+        with subprocess.Popen(cmd, cwd=str(PIPELINE_DIR), stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT, text=True, bufsize=1,
+                               encoding="utf-8", errors="replace",
+                               env={**os.environ, "DREAM_PIPELINE_STOP_FILE": str(stop_file)}) as proc:
+            for line in proc.stdout:
+                if line.startswith('{"ok":'):
+                    try:
+                        result = json.loads(line)
+                        continue
+                    except ValueError:
+                        pass
+                print(line, end="", flush=True)
+    finally:
+        over.set()
+        stop_file.unlink(missing_ok=True)
+    if proc.returncode != 0 or not result:
+        result["ok"] = False
+        result.setdefault("error", f"the render program ended without saying why (exit code {proc.returncode})")
+    return result
+
+
 def run_render(number, event_type, randomize_seeds=False, verbose=False, cancel_check=None,
                keep_reserve=None):
-    """Call render_dream.py for one number. Returns True on success.
+    """Call render_dream.py for one number. Raises RenderFailed with the
+    reason if no new video came out of it.
     On success, automatically records a history entry -- this is the only
     place rework_history.json ever gets written.
 
@@ -5424,11 +5621,15 @@ def run_render(number, event_type, randomize_seeds=False, verbose=False, cancel_
     spec = json.loads(spec_path.read_text(encoding="utf-8"))
     blockers = render_blockers(number, spec)
     if blockers:
-        for reason in blockers:
-            print(f"[dream_step] >>> #{number} not rendered: {reason}", flush=True)
-        return False
-    if not check_image_prerequisites(number, spec):
-        return False
+        raise RenderFailed(" ".join(blockers))
+    folder = DREAMS_ROOT / render_folder_name(get_episode_label(), number, spec.get("title", ""))
+    if spec.get("workflow") in ("i2v", "fml2v") and uploaded_images_dir(number).is_dir():
+        # A Tale rendered for the first time has no folder yet, so pictures
+        # chosen for it are still in staging, where the render wouldn't
+        # find them: it drew its own in their place.
+        folder.mkdir(exist_ok=True)
+        migrate_uploaded_images(number, spec)
+    check_image_prerequisites(number, spec)
     # True when the spec already points at real, already-existing image
     # file(s) BEFORE this render even starts (image_path / fml2v_first_
     # image+middle+last are only ever set from real files on disk --
@@ -5451,44 +5652,15 @@ def run_render(number, event_type, randomize_seeds=False, verbose=False, cancel_
     if verbose:
         print(f"[dream_step] full command: {' '.join(cmd)}", flush=True)
         print(f"[dream_step] spec content:\n{json.dumps(spec, indent=2)}", flush=True)
-    # subprocess.run() with no stdout capture would write straight to
-    # this process's inherited file descriptor, which bypasses the web
-    # UI's own sys.stdout redirect entirely (_LiveLog) -- nothing
-    # render_dream.py/generate_dream.py/vram_guard prints, including the
-    # ACTUAL REASON a render failed, would reach the GUI's job log (which
-    # would show status "done" even for a real failure -- see _run_job --
-    # with zero evidence why). Popen + reading stdout line by
-    # line makes each line a real print() in THIS process instead, so it
-    # flows through whatever sys.stdout currently is (the GUI's _LiveLog
-    # mid-job, or the real console for the CLI), live, not just the two or
-    # three lines dream_step itself happens to print directly.
-    # text=True with no explicit encoding defaults to
-    # locale.getpreferredencoding(), which on Windows is the console's
-    # ANSI codepage (cp1252 here) -- NOT
-    # UTF-8. A vision-model response (real Ollama JSON, genuinely UTF-8)
-    # containing so much as one curly quote/em-dash/etc. outside cp1252's
-    # range crashes this read outright ('charmap' codec can't decode byte
-    # ...), killing an otherwise-successful multi-minute render at
-    # whatever random point that byte happens to appear. errors="replace"
-    # rather than strict UTF-8, since a still-wrong byte from some other
-    # source shouldn't be able to repeat this failure mode ever again --
-    # worst case a mangled character in the log, never a crashed render.
-    # with-block (not a bare Popen()) so an exception mid-stream (e.g. the
-    # print() below failing) still closes stdout and waits on the process
-    # instead of leaking the pipe/subprocess handle.
     # Read before the render starts: a render takes minutes, and a picture
     # changed in Manage meanwhile belongs to the next one.
-    folder = DREAMS_ROOT / render_folder_name(get_episode_label(), number, spec.get("title", ""))
     pictures = {p.name: p.read_bytes() for p in find_reference_images(number)}
     staged = stage_reserve(folder, number) if wants_reserve(folder, keep_reserve) else None
     ok = False
+    started = time.monotonic()
     try:
-        with subprocess.Popen(cmd, cwd=str(PIPELINE_DIR), stdout=subprocess.PIPE,
-                               stderr=subprocess.STDOUT, text=True, bufsize=1,
-                               encoding="utf-8", errors="replace") as proc:
-            for line in proc.stdout:
-                print(line, end="", flush=True)
-        ok = proc.returncode == 0
+        result = _run_render_command(cmd, cancel_check)
+        ok = result["ok"]
     finally:
         if staged and not ok:
             # A failed render normally leaves the current video alone, so
@@ -5501,46 +5673,53 @@ def run_render(number, event_type, randomize_seeds=False, verbose=False, cancel_
                 finish_reserve(staged)
                 print(f"[dream_step] >>> #{number}: the render failed after it had started replacing the "
                       f"video. The previous one is in the reserve: restore it from the player.", flush=True)
-    if ok:
-        if staged:
-            finish_reserve(staged, reserve_limit())
-            print(f"[dream_step] #{number}: the previous video is kept in the reserve", flush=True)
-        if folder.is_dir():
-            # Pictures the workflow drew itself only exist now.
-            for p in find_reference_images(number):
-                pictures.setdefault(p.name, p.read_bytes())
-            _record_made_with(folder, spec, pictures)
-        record_history(number, event_type)
-        if spec.get("workflow") in ("i2v", "fml2v"):
-            migrate_uploaded_images(number, spec)
-            if images_are_human_provided:
-                print(f"[dream_step] #{number}: reference image(s) were provided "
-                      f"directly, not AI-generated -- skipping the vision QC review "
-                      f"(that check exists to catch the WORKFLOW's own generation "
-                      f"mistakes, not to second-guess an image a human already chose).",
-                      flush=True)
-            elif cancel_check is not None and cancel_check():
-                print(f"[dream_step] #{number}: cancelled -- skipping the (advisory, "
-                      f"non-essential) post-render vision QC pass.", flush=True)
-                backfill_generated_image_path(number, spec)
-            else:
-                # Same gap as migrate_uploaded_images closes for the human-
-                # upload case, just for images the WORKFLOW just generated
-                # via T2I this render -- without this, the real file(s) sit
-                # in the Dream folder but the spec's own image_path/
-                # fml2v_first_image/etc never point at them, so a later
-                # rework's "is this already configured for the image
-                # that's there" check (do_rework) fails and skips instead
-                # of reworking -- e.g. a render that goes clean via
-                # i2v_generate_image_prompt can still leave the spec with
-                # no image_path afterward.
-                backfill_generated_image_path(number, spec)
-                # Automatic, not dependent on the agent remembering to run
-                # --review-images separately -- the local coding agent is
-                # text-only and has repeatedly not thought to check its own
-                # generated images without being told to every single time.
-                do_review_images(number)
-    return ok
+    if not ok:
+        if cancel_check is not None and cancel_check():
+            raise RenderFailed("cancelled", stop=True)
+        raise RenderFailed(result["error"], stop=bool(result.get("comfyui_down")))
+    print(f"[dream_step] #{number} rendered in {round((time.monotonic() - started) / 60, 1)} min"
+          + (f" (seeds {', '.join(map(str, result['seeds']))})" if result.get("seeds") else ""), flush=True)
+    if staged:
+        finish_reserve(staged, reserve_limit())
+        print(f"[dream_step] #{number}: the previous video is kept in the reserve", flush=True)
+    if folder.is_dir():
+        # Pictures the workflow drew itself only exist now.
+        for p in find_reference_images(number):
+            pictures.setdefault(p.name, p.read_bytes())
+        _record_made_with(folder, spec, pictures)
+    record_history(number, event_type)
+    if spec.get("workflow") in ("i2v", "fml2v"):
+        # Read again: what follows writes the spec back, and text saved in
+        # Manage during the render must not be undone by it.
+        spec = json.loads(spec_path.read_text(encoding="utf-8"))
+        migrate_uploaded_images(number, spec)
+        if images_are_human_provided:
+            print(f"[dream_step] #{number}: reference image(s) were provided "
+                  f"directly, not AI-generated -- skipping the vision QC review "
+                  f"(that check exists to catch the WORKFLOW's own generation "
+                  f"mistakes, not to second-guess an image a human already chose).",
+                  flush=True)
+        elif cancel_check is not None and cancel_check():
+            print(f"[dream_step] #{number}: cancelled -- skipping the (advisory, "
+                  f"non-essential) post-render vision QC pass.", flush=True)
+            backfill_generated_image_path(number, spec)
+        else:
+            # Same gap as migrate_uploaded_images closes for the human-
+            # upload case, just for images the WORKFLOW just generated
+            # via T2I this render -- without this, the real file(s) sit
+            # in the Dream folder but the spec's own image_path/
+            # fml2v_first_image/etc never point at them, so a later
+            # rework's "is this already configured for the image
+            # that's there" check (do_rework) fails and skips instead
+            # of reworking -- e.g. a render that goes clean via
+            # i2v_generate_image_prompt can still leave the spec with
+            # no image_path afterward.
+            backfill_generated_image_path(number, spec)
+            # Automatic, not dependent on the agent remembering to run
+            # --review-images separately -- the local coding agent is
+            # text-only and has repeatedly not thought to check its own
+            # generated images without being told to every single time.
+            do_review_images(number)
 
 
 def backfill_generated_image_path(number, spec):
@@ -5566,6 +5745,307 @@ def backfill_generated_image_path(number, spec):
             spec_path.write_text(json.dumps(spec, indent=2), encoding="utf-8")
 
 
+def _render_batch(numbers, render_one, cancel_check):
+    """Render each number in turn. One that fails doesn't take the rest of
+    the batch with it (as it did until December 2026), unless the rest
+    can't work either. Ends by saying what was not rendered and why; for
+    the caller that is a RenderFailed with the same text.
+
+    cancel_check: an optional zero-arg callable the web UI's Cancel button
+    flips to True. Checked BEFORE each number, so a mid-batch Cancel stops
+    the batch instead of only interrupting the render that happened to be
+    in flight."""
+    done, failed, left = [], [], []
+    for i, number in enumerate(numbers):
+        if cancel_check is not None and cancel_check():
+            left = numbers[i:]
+            break
+        try:
+            render_one(number)
+        except (Exception, SystemExit) as e:  # SystemExit: how most checks in this file refuse
+            why = " ".join(str(e).replace("[dream_step] ", "").split())
+            if not isinstance(e, (RenderFailed, SystemExit)):
+                traceback.print_exc(file=sys.stdout)
+                why = f"{type(e).__name__}: {why}"
+            print(f"[dream_step] >>> #{number} was not rendered: {why}", flush=True)
+            failed.append((number, why))
+            if getattr(e, "stop", False):
+                left = numbers[i + 1:]
+                break
+        else:
+            done.append(number)
+
+    def tales(ns):
+        return ", ".join(f"#{n}" for n in ns)
+    if cancel_check is not None and cancel_check():
+        print(f"[dream_step] >>> cancelled. Rendered: {tales(done) or 'nothing'}."
+              + (f" Not started: {tales(left)}." if left else ""), flush=True)
+        return True
+    if not failed:
+        print(f"[dream_step] rendered: {tales(done) or 'nothing'}", flush=True)
+        return True
+    summary = " ".join([f"#{n} was not rendered: {why.rstrip('.')}." for n, why in failed]
+                       + ([f"Not started: {tales(left)}."] if left else []))
+    if len(numbers) > 1:
+        summary = f"{len(done)} of {len(numbers)} rendered. {summary}"
+        print(f"[dream_step] >>> {summary}", flush=True)
+    raise RenderFailed(summary)
+
+
+def _rework_one(number, randomize_seeds, type_arg, verbose, cancel_check, keep_reserve):
+    """One number of do_rework."""
+    spec_path = DATA_DIR / f"spec_{number:03d}.json"
+    if not spec_path.exists():
+        raise RenderFailed("it has no script yet. Write one in Manage first.")
+    spec = json.loads(spec_path.read_text(encoding="utf-8"))
+
+    if type_arg:
+        ensure_workflow_type(number, spec, type_arg)
+
+    # Running this only AFTER a successful render (see
+    # migrate_uploaded_images' own docstring) would leave every case
+    # other than the special-cased 1-of-3 fml2v branch below --
+    # most commonly, replacing 2 of 3 (or all 3) keyframe images on a
+    # Dream that's already been rendered once -- completely
+    # unmigrated: find_reference_images below only looks at what's
+    # actually IN the Dream folder already, so it would keep finding
+    # the OLD images (all 3 still present from the previous render),
+    # take the "already configured, nothing to do" branch, and
+    # render with the stale images -- reporting success ("done")
+    # while visually nothing had changed, since the newly staged
+    # uploads were never even looked at. Migrating unconditionally
+    # here, before find_reference_images runs, means any pending
+    # staged upload always wins over what's currently in the folder,
+    # for every branch below, not just the 1-of-3 special case.
+    migrate_uploaded_images(number, spec)
+    ref_images = find_reference_images(number)
+    if (len(ref_images) == 1 and spec.get("workflow") == "fml2v"
+            and ref_images[0].stem in ("1", "2", "3")
+            and all((spec.get("fml2v_keyframe_prompts") or {}).get(r) for r in ("first", "middle", "last"))):
+        # A single fml2v keyframe image provided (uploaded or manually
+        # dropped in) with the other two roles still covered by
+        # written keyframe prompts -- same legitimate-partial-set
+        # reasoning as the 2-of-3 branch below, just for 1-of-3.
+        # Without this branch, a human uploading just the
+        # 'first' image (intending 'middle'/'last' to be AI-generated
+        # off it) would hit the len==1 branch below instead, which
+        # assumes ANY single image found means "switch this to i2v"
+        # and refuses to render at all -- even though this is exactly
+        # what fml2v with a partially-provided keyframe set looks like.
+        #
+        # generate_dream.py's generate_keyframes() decides whether to
+        # skip regenerating a role purely by whether that role's file
+        # already sits in the REAL Dream folder (dest_paths[role]),
+        # not by any spec field -- and nothing in the render pipeline
+        # ever migrates a still-staged upload into that real folder
+        # BEFORE the render starts (migrate_uploaded_images only runs
+        # AFTER a successful render). So this image needs migrating
+        # into place, and its spec field set, right here, before
+        # falling through to run_render below -- otherwise the
+        # T2I/I2I pass would silently regenerate this role from
+        # scratch, discarding the human-provided image entirely.
+        migrate_uploaded_images(number, spec)
+        ref_images = find_reference_images(number)
+        role = {"1": "first", "2": "middle", "3": "last"}[ref_images[0].stem]
+        field = {"first": "fml2v_first_image", "middle": "fml2v_middle_image",
+                  "last": "fml2v_last_image"}[role]
+        rel = rel_path_str(ref_images[0], DREAMS_ROOT)
+        if spec.get(field) != rel:
+            spec[field] = rel
+            spec_path.write_text(json.dumps(spec, indent=2), encoding="utf-8")
+    elif len(ref_images) == 1:
+        ref_image = ref_images[0]
+        expected_path = Path(spec.get("image_path", "").replace("\\", "/"))
+        if not expected_path.is_absolute():
+            expected_path = DREAMS_ROOT / expected_path
+        configured_for_this_image = (
+            spec.get("workflow") == "i2v"
+            and expected_path.resolve() == ref_image.resolve()
+        )
+        if not configured_for_this_image and spec.get("workflow") == "i2v":
+            # workflow is ALREADY i2v -- the human already confirmed
+            # image-conditioning intent when the spec was written;
+            # image_path just went stale -- manually replacing the
+            # image with a different filename/extension -- e.g.
+            # dropping in a downloaded .jpg where the spec still
+            # points at an old .png -- leaves image_path pointing at
+            # a file that no longer exists. Refusing to render here
+            # while the web UI's job still reports "done" would read
+            # as "clicking render does nothing". Auto-repoint to
+            # the real file and proceed -- same auto-detection
+            # determine_code_owned_spec_fields already does at
+            # spec-write time, just also applied here at render
+            # time since a human replacing an image rarely goes
+            # through a spec-write step first.
+            spec["image_path"] = rel_path_str(ref_image, DREAMS_ROOT)
+            spec_path.write_text(json.dumps(spec, indent=2), encoding="utf-8")
+            print(f"[dream_step] #{number}: image_path was stale (pointed at a file "
+                  f"that no longer exists) -- auto-updated to the real file found in "
+                  f"its Dream folder: {spec['image_path']}", flush=True)
+        elif not configured_for_this_image:
+            raise RenderFailed(f"there is a picture ({ref_image.name}) in its folder, but its graph type "
+                               f"doesn't use one. Set the type to i2v in Manage to use the picture, or "
+                               f"remove it.")
+    elif len(ref_images) == 3 and {p.stem for p in ref_images} == {"1", "2", "3"}:
+        # First-Middle-Last multi-keyframe i2v (fml2v workflow): the user
+        # dropped exactly three images named 1/2/3 (first/middle/last
+        # frame stills) into the Dream's folder -- use them as FML2V
+        # guide images instead of a fresh render.
+        images_by_stem = {p.stem: p for p in ref_images}
+        keyframe_prompts = spec.get("fml2v_keyframe_prompts") or {}
+        is_auto_generated = (
+            spec.get("workflow") == "fml2v"
+            and all(keyframe_prompts.get(r) for r in ("first", "middle", "last"))
+        )
+        configured_for_fml2v = (
+            spec.get("workflow") == "fml2v"
+            and spec.get("fml2v_first_image") and spec.get("fml2v_middle_image")
+            and spec.get("fml2v_last_image")
+        )
+        # workflow is ALREADY explicitly "fml2v" -- that's unambiguous
+        # confirmed intent already on record (same reasoning as the
+        # i2v auto-repoint above), it just needs the three fields
+        # synced to match what's actually in the folder. Refusing and
+        # asking for a manual JSON edit here would be wrong whenever
+        # workflow is already fml2v and the images are sitting right
+        # there correctly named -- e.g. after migrate_uploaded_images
+        # moved a staged upload in on an earlier render attempt,
+        # leaving nothing left in staging to re-trigger a sync on a
+        # later attempt. A human uploading through the GUI's own
+        # first/middle/last slots, with the spec already marked
+        # fml2v, has nothing left to confirm.
+        if spec.get("workflow") == "fml2v" and not configured_for_fml2v and not is_auto_generated:
+            role_field = {"1": "fml2v_first_image", "2": "fml2v_middle_image", "3": "fml2v_last_image"}
+            changed = False
+            for stem, field in role_field.items():
+                rel = rel_path_str(images_by_stem[stem], DREAMS_ROOT)
+                if spec.get(field) != rel:
+                    spec[field] = rel
+                    changed = True
+            if changed:
+                spec_path.write_text(json.dumps(spec, indent=2), encoding="utf-8")
+                print(f"[dream_step] #{number}: fml2v_first_image/middle/last were stale "
+                      f"or unset -- auto-synced to the real files found in its Dream "
+                      f"folder.", flush=True)
+            configured_for_fml2v = True
+        # If the spec is set up for T2I/I2I auto-generation
+        # (fml2v_keyframe_prompts), the 1/2/3 images sitting here are
+        # this pipeline's OWN output from a previous render, not
+        # something the user manually placed -- proceed straight to
+        # rendering with them instead of refusing. (A picture whose
+        # description changed has already been taken out of its slot, see
+        # _settle_changed_prompts.)
+        if not configured_for_fml2v and not is_auto_generated:
+            raise RenderFailed("there are three pictures (1, 2 and 3) in its folder, but its graph type "
+                               "doesn't use them. Set the type to fml in Manage to use them, or remove them.")
+    elif (len(ref_images) == 2 and spec.get("workflow") == "fml2v"
+          and {p.stem for p in ref_images} <= {"1", "2", "3"}
+          and all((spec.get("fml2v_keyframe_prompts") or {}).get(r) for r in ("first", "middle", "last"))):
+        # A partial fml2v set -- exactly 2 of the 3 named 1/2/3 files
+        # present, the missing one covered by a written keyframe
+        # prompt. The manage table's "Use as..." slot reassignment
+        # moves/swaps existing keyframe images between roles, which
+        # can legitimately leave exactly one slot needing a fresh
+        # generation while the other two (still-good, already-approved
+        # poses) stay untouched -- that must not fall into the generic
+        # "ambiguous, refuse" branch below since it's a perfectly
+        # resolvable state.
+        # generate_dream.py's generate_keyframes() already handles
+        # this correctly per-role (only draws a role whose image file is
+        # missing) -- nothing more to do here, just don't refuse.
+        pass
+    elif len(ref_images) > 1:
+        # Multi-keyframe i2v (one generation per scene, stitched together)
+        # was tried and abandoned -- stitching separate generations
+        # together produced a different voice/style per clip that never
+        # tied together, no matter how the prompts or frame allocation
+        # were tuned. Only single-image i2v and three-image (1/2/3)
+        # first-middle-last fml2v are supported now.
+        raise RenderFailed(f"it has {len(ref_images)} pictures ({', '.join(p.name for p in ref_images)}), and "
+                           f"it isn't clear what they are for: i2v uses one, fml uses three named 1, 2 and 3, "
+                           f"or fewer when all three descriptions are filled in.")
+
+    collision = find_title_collision(number, spec.get("title"))
+    if collision is not None:
+        raise RenderFailed(f"its title '{spec.get('title')}' is the same as #{collision}'s, so it would be a "
+                           f"duplicate. Give it its own title and story.")
+
+    prior_folders = existing_dream_folders(number)
+    if len(prior_folders) == 1:
+        # A title change since the last render would otherwise make
+        # run_render (generate_dream.py) create a BRAND NEW folder
+        # under the new title, orphaning the old one under its stale
+        # name instead of replacing it in place -- a rework batch that
+        # only changes titles/premises (images untouched) would
+        # otherwise leave every renamed Tale with two folders, one
+        # dead. Rename the existing folder to match
+        # up front so run_render's own folder_name computation lands
+        # on it and overwrites cleanly, same as when the title didn't
+        # change at all.
+        import generate_dream
+        label = get_episode_label()
+        new_name = generate_dream.sanitize_filename(f"{label} #{number} {spec.get('title', '')}")
+        old_name = prior_folders[0]
+        if new_name != old_name:
+            old_path = DREAMS_ROOT / old_name
+            if not any((base / new_name).exists() for base in (DREAMS_ROOT, DREAMS_ROOT / "Reviewed")):
+                # The .mp4 and .txt are named after the folder, so they
+                # are renamed with it. The render about to happen then
+                # overwrites them, instead of leaving the old-titled
+                # output next to the new one -- and until it succeeds
+                # they are still this Tale's video: the reserve can
+                # keep it, and a failed render loses nothing.
+                _rename_render_folder(old_path, new_name)
+                index = _index_lines()
+                if any(e.get("folder") == old_name for e in index):
+                    for e in index:
+                        if e.get("folder") == old_name:
+                            e["folder"] = new_name
+                    _write_index(index)
+                # Any code-owned image path field pointing INSIDE the
+                # renamed folder (image_path for i2v; fml2v_first_image/
+                # middle/last for fml2v) still has the OLD folder name
+                # baked into its stored path string -- left as-is, the
+                # very next render step fails with "does not exist"
+                # even though the file is right there under its new
+                # folder name. Rewrite each such field's leading
+                # folder-name segment
+                # to match, same rename, not a content change.
+                # Normalizes to forward-slash for BOTH the comparison
+                # and the rewritten value (matches rel_path_str's own
+                # convention) -- a value that happens to still have
+                # legacy backslashes (see rel_path_str's docstring)
+                # gets fixed to forward slashes here too, not just
+                # repointed to the new folder name.
+                repointed = False
+                for field in ("image_path", "fml2v_first_image",
+                              "fml2v_middle_image", "fml2v_last_image"):
+                    value = spec.get(field)
+                    if value:
+                        norm_value = str(value).replace("\\", "/")
+                        if norm_value.startswith(old_name + "/"):
+                            spec[field] = new_name + norm_value[len(old_name):]
+                            repointed = True
+                if repointed:
+                    spec_path.write_text(json.dumps(spec, indent=2), encoding="utf-8")
+                print(f"[dream_step] #{number}: title changed -- renamed its Dream "
+                      f"folder from {old_name!r} to {new_name!r} instead of leaving "
+                      f"the old one orphaned."
+                      + (" Also repointed its image path field(s) to the new folder "
+                         "name." if repointed else ""), flush=True)
+    elif len(prior_folders) > 1:
+        print(f"[dream_step] WARNING: #{number} already has {len(prior_folders)} "
+              f"different Dream folders on disk from earlier reworks: {prior_folders}. "
+              f"This usually means it's already been reworked at least once before "
+              f"(possibly in an earlier session you don't have visibility into). "
+              f"Rendering again anyway since the content genuinely differs from the "
+              f"last recorded render, but consider whether the most recent one already "
+              f"satisfies the request before assuming another change is needed.",
+              flush=True)
+    run_render(number, event_type="rework", randomize_seeds=randomize_seeds, verbose=verbose,
+               cancel_check=cancel_check, keep_reserve=keep_reserve)
+
+
 def do_rework(numbers, randomize_seeds=False, type_arg=None, verbose=False, cancel_check=None, keep_reserve=None):
     """type_arg: None/"keep" = use whatever the spec's own "workflow" field
     already says (the default -- decided back when the spec was written).
@@ -5574,313 +6054,11 @@ def do_rework(numbers, randomize_seeds=False, type_arg=None, verbose=False, canc
     skips this number and reports what's missing (ensure_workflow_type)
     rather than rendering with stale/wrong-type content.
 
-    cancel_check: see do_generate's own docstring -- same "stop before
-    the next number" check, for the same reason.
+    cancel_check: see _render_batch.
 
     keep_reserve: see wants_reserve."""
-    any_rendered = False
-    for number in numbers:
-        if cancel_check is not None and cancel_check():
-            print(f"[dream_step] >>> cancelled -- stopping before #{number} "
-                  f"(remaining: {numbers[numbers.index(number):]}).", flush=True)
-            return True
-        spec_path = DATA_DIR / f"spec_{number:03d}.json"
-        if not spec_path.exists():
-            print(f"[dream_step] >>> spec_{number:03d}.json does not exist -- "
-                  f"nothing to rework. Write it first if this is meant to be a new dream.")
-            continue
-        spec = json.loads(spec_path.read_text(encoding="utf-8"))
-
-        if type_arg and type_arg != "keep" and not ensure_workflow_type(number, spec, type_arg, kind="rework"):
-            continue  # missing fields reported, skip this number for now
-
-        # Running this only AFTER a successful render (see
-        # migrate_uploaded_images' own docstring) would leave every case
-        # other than the special-cased 1-of-3 fml2v branch below --
-        # most commonly, replacing 2 of 3 (or all 3) keyframe images on a
-        # Dream that's already been rendered once -- completely
-        # unmigrated: find_reference_images below only looks at what's
-        # actually IN the Dream folder already, so it would keep finding
-        # the OLD images (all 3 still present from the previous render),
-        # take the "already configured, nothing to do" branch, and
-        # render with the stale images -- reporting success ("done")
-        # while visually nothing had changed, since the newly staged
-        # uploads were never even looked at. Migrating unconditionally
-        # here, before find_reference_images runs, means any pending
-        # staged upload always wins over what's currently in the folder,
-        # for every branch below, not just the 1-of-3 special case.
-        migrate_uploaded_images(number, spec)
-        ref_images = find_reference_images(number)
-        if (len(ref_images) == 1 and spec.get("workflow") == "fml2v"
-                and ref_images[0].stem in ("1", "2", "3")
-                and all((spec.get("fml2v_keyframe_prompts") or {}).get(r) for r in ("first", "middle", "last"))):
-            # A single fml2v keyframe image provided (uploaded or manually
-            # dropped in) with the other two roles still covered by
-            # written keyframe prompts -- same legitimate-partial-set
-            # reasoning as the 2-of-3 branch below, just for 1-of-3.
-            # Without this branch, a human uploading just the
-            # 'first' image (intending 'middle'/'last' to be AI-generated
-            # off it) would hit the len==1 branch below instead, which
-            # assumes ANY single image found means "switch this to i2v"
-            # and refuses to render at all -- even though this is exactly
-            # what fml2v with a partially-provided keyframe set looks like.
-            #
-            # generate_dream.py's generate_keyframes() decides whether to
-            # skip regenerating a role purely by whether that role's file
-            # already sits in the REAL Dream folder (dest_paths[role]),
-            # not by any spec field -- and nothing in the render pipeline
-            # ever migrates a still-staged upload into that real folder
-            # BEFORE the render starts (migrate_uploaded_images only runs
-            # AFTER a successful render). So this image needs migrating
-            # into place, and its spec field set, right here, before
-            # falling through to run_render below -- otherwise the
-            # T2I/I2I pass would silently regenerate this role from
-            # scratch, discarding the human-provided image entirely.
-            migrate_uploaded_images(number, spec)
-            ref_images = find_reference_images(number)
-            role = {"1": "first", "2": "middle", "3": "last"}[ref_images[0].stem]
-            field = {"first": "fml2v_first_image", "middle": "fml2v_middle_image",
-                      "last": "fml2v_last_image"}[role]
-            rel = rel_path_str(ref_images[0], DREAMS_ROOT)
-            if spec.get(field) != rel:
-                spec[field] = rel
-                spec_path.write_text(json.dumps(spec, indent=2), encoding="utf-8")
-        elif len(ref_images) == 1:
-            ref_image = ref_images[0]
-            expected_path = Path(spec.get("image_path", "").replace("\\", "/"))
-            if not expected_path.is_absolute():
-                expected_path = DREAMS_ROOT / expected_path
-            configured_for_this_image = (
-                spec.get("workflow") == "i2v"
-                and expected_path.resolve() == ref_image.resolve()
-            )
-            if not configured_for_this_image and spec.get("workflow") == "i2v":
-                # workflow is ALREADY i2v -- the human already confirmed
-                # image-conditioning intent when the spec was written;
-                # image_path just went stale -- manually replacing the
-                # image with a different filename/extension -- e.g.
-                # dropping in a downloaded .jpg where the spec still
-                # points at an old .png -- leaves image_path pointing at
-                # a file that no longer exists. Refusing to render here
-                # while the web UI's job still reports "done" would read
-                # as "clicking render does nothing". Auto-repoint to
-                # the real file and proceed -- same auto-detection
-                # determine_code_owned_spec_fields already does at
-                # spec-write time, just also applied here at render
-                # time since a human replacing an image rarely goes
-                # through a spec-write step first.
-                spec["image_path"] = rel_path_str(ref_image, DREAMS_ROOT)
-                spec_path.write_text(json.dumps(spec, indent=2), encoding="utf-8")
-                print(f"[dream_step] #{number}: image_path was stale (pointed at a file "
-                      f"that no longer exists) -- auto-updated to the real file found in "
-                      f"its Dream folder: {spec['image_path']}", flush=True)
-            elif not configured_for_this_image:
-                print(f"[dream_step] >>> #{number}: found a reference image at {ref_image} in "
-                      f"its Dream folder -- this means the user wants the next render to use "
-                      f"image-to-video conditioning on it instead of a fresh text-to-video "
-                      f"render. To do that, edit spec_{number:03d}.json: set \"workflow\" to "
-                      f"\"i2v\" and set \"image_path\" to \"{ref_image}\" -- positive_prompt/"
-                      f"negative_prompt (already on the spec) are what render, same as any "
-                      f"other workflow; since the image already fixes appearance, prefer "
-                      f"describing the ANIMATION happening (dialogue, motion, camera "
-                      f"behaviour) over re-describing appearance, and drop appearance/"
-                      f"framing/anatomy terms from the negative prompt that the image "
-                      f"already locks in, keeping only terms about behavior the video model "
-                      f"still controls (see session notes / CREATIVE.md for the reasoning). "
-                      f"Then run 'dream_step.py --rework {number}' again. Not rendering yet.", flush=True)
-                continue
-        elif len(ref_images) == 3 and {p.stem for p in ref_images} == {"1", "2", "3"}:
-            # First-Middle-Last multi-keyframe i2v (fml2v workflow): the user
-            # dropped exactly three images named 1/2/3 (first/middle/last
-            # frame stills) into the Dream's folder -- use them as FML2V
-            # guide images instead of a fresh render.
-            images_by_stem = {p.stem: p for p in ref_images}
-            keyframe_prompts = spec.get("fml2v_keyframe_prompts") or {}
-            is_auto_generated = (
-                spec.get("workflow") == "fml2v"
-                and all(keyframe_prompts.get(r) for r in ("first", "middle", "last"))
-            )
-            configured_for_fml2v = (
-                spec.get("workflow") == "fml2v"
-                and spec.get("fml2v_first_image") and spec.get("fml2v_middle_image")
-                and spec.get("fml2v_last_image")
-            )
-            # workflow is ALREADY explicitly "fml2v" -- that's unambiguous
-            # confirmed intent already on record (same reasoning as the
-            # i2v auto-repoint above), it just needs the three fields
-            # synced to match what's actually in the folder. Refusing and
-            # asking for a manual JSON edit here would be wrong whenever
-            # workflow is already fml2v and the images are sitting right
-            # there correctly named -- e.g. after migrate_uploaded_images
-            # moved a staged upload in on an earlier render attempt,
-            # leaving nothing left in staging to re-trigger a sync on a
-            # later attempt. A human uploading through the GUI's own
-            # first/middle/last slots, with the spec already marked
-            # fml2v, has nothing left to confirm.
-            if spec.get("workflow") == "fml2v" and not configured_for_fml2v and not is_auto_generated:
-                role_field = {"1": "fml2v_first_image", "2": "fml2v_middle_image", "3": "fml2v_last_image"}
-                changed = False
-                for stem, field in role_field.items():
-                    rel = rel_path_str(images_by_stem[stem], DREAMS_ROOT)
-                    if spec.get(field) != rel:
-                        spec[field] = rel
-                        changed = True
-                if changed:
-                    spec_path.write_text(json.dumps(spec, indent=2), encoding="utf-8")
-                    print(f"[dream_step] #{number}: fml2v_first_image/middle/last were stale "
-                          f"or unset -- auto-synced to the real files found in its Dream "
-                          f"folder.", flush=True)
-                configured_for_fml2v = True
-            # If the spec is set up for T2I/I2I auto-generation
-            # (fml2v_keyframe_prompts), the 1/2/3 images sitting here are
-            # this pipeline's OWN output from a previous render, not
-            # something the user manually placed -- proceed straight to
-            # regeneration (generate_dream.py's generate_keyframes will
-            # overwrite them) instead of refusing, so iterating on keyframe
-            # prompt wording doesn't get stuck behind this check forever.
-            if not configured_for_fml2v and not is_auto_generated:
-                print(f"[dream_step] >>> #{number}: found three images named 1/2/3 in its Dream "
-                      f"folder ({images_by_stem['1'].name}, {images_by_stem['2'].name}, "
-                      f"{images_by_stem['3'].name}) -- this means the user wants the next render "
-                      f"to use first-middle-last multi-keyframe conditioning. To do that, edit "
-                      f"spec_{number:03d}.json: set \"workflow\" to \"fml2v\" and set "
-                      f"\"fml2v_first_image\"/\"fml2v_middle_image\"/\"fml2v_last_image\" to "
-                      f"\"{images_by_stem['1']}\"/\"{images_by_stem['2']}\"/\"{images_by_stem['3']}\" "
-                      f"-- positive_prompt/negative_prompt (already on the spec) are what "
-                      f"render, same as any other workflow; since the images already fix "
-                      f"appearance, prefer describing the ANIMATION happening across all "
-                      f"three beats (dialogue, motion, camera behaviour) over re-describing "
-                      f"appearance. Then run 'dream_step.py --rework {number}' again. Not "
-                      f"rendering yet.",
-                      flush=True)
-                continue
-        elif (len(ref_images) == 2 and spec.get("workflow") == "fml2v"
-              and {p.stem for p in ref_images} <= {"1", "2", "3"}
-              and all((spec.get("fml2v_keyframe_prompts") or {}).get(r) for r in ("first", "middle", "last"))):
-            # A partial fml2v set -- exactly 2 of the 3 named 1/2/3 files
-            # present, the missing one covered by a written keyframe
-            # prompt. The manage table's "Use as..." slot reassignment
-            # moves/swaps existing keyframe images between roles, which
-            # can legitimately leave exactly one slot needing a fresh
-            # generation while the other two (still-good, already-approved
-            # poses) stay untouched -- that must not fall into the generic
-            # "ambiguous, refuse" branch below since it's a perfectly
-            # resolvable state.
-            # generate_dream.py's generate_keyframes() already handles
-            # this correctly per-role (only regenerates a role whose
-            # image file is actually missing, via its own sidecar-based
-            # role_changed() check) -- nothing more to do here, just
-            # don't refuse.
-            pass
-        elif len(ref_images) > 1:
-            # Multi-keyframe i2v (one generation per scene, stitched together)
-            # was tried and abandoned -- stitching separate generations
-            # together produced a different voice/style per clip that never
-            # tied together, no matter how the prompts or frame allocation
-            # were tuned. Only single-image i2v and three-image (1/2/3)
-            # first-middle-last fml2v are supported now.
-            print(f"[dream_step] >>> #{number}: found {len(ref_images)} image files in its Dream "
-                  f"folder(s) ({[p.name for p in ref_images]}) -- ambiguous which are meant "
-                  f"for conditioning (only a single image, for i2v, or exactly three named "
-                  f"1/2/3, for fml2v, are supported). Remove the extras, then run this again.",
-                  flush=True)
-            continue
-
-        collision = find_title_collision(number, spec.get("title"))
-        if collision is not None:
-            print(f"[dream_step] >>> REFUSING TO RENDER #{number} -- its title "
-                  f"'{spec.get('title')}' is an EXACT match for spec_{collision:03d}.json's "
-                  f"title. This would create a brand-new duplicate instead of a unique "
-                  f"concept. Rewrite #{number}'s title AND premise/positive_prompt to be "
-                  f"genuinely different from #{collision} (not just re-check the title -- "
-                  f"the underlying idea must differ too), then run "
-                  f"'dream_step.py --rework {number}' again.", flush=True)
-            continue
-
-        prior_folders = existing_dream_folders(number)
-        if len(prior_folders) == 1:
-            # A title change since the last render would otherwise make
-            # run_render (generate_dream.py) create a BRAND NEW folder
-            # under the new title, orphaning the old one under its stale
-            # name instead of replacing it in place -- a rework batch that
-            # only changes titles/premises (images untouched) would
-            # otherwise leave every renamed Tale with two folders, one
-            # dead. Rename the existing folder to match
-            # up front so run_render's own folder_name computation lands
-            # on it and overwrites cleanly, same as when the title didn't
-            # change at all.
-            import generate_dream
-            label = get_episode_label()
-            new_name = generate_dream.sanitize_filename(f"{label} #{number} {spec.get('title', '')}")
-            old_name = prior_folders[0]
-            if new_name != old_name:
-                old_path = DREAMS_ROOT / old_name
-                if not any((base / new_name).exists() for base in (DREAMS_ROOT, DREAMS_ROOT / "Reviewed")):
-                    # The .mp4 and .txt are named after the folder, so they
-                    # are renamed with it. The render about to happen then
-                    # overwrites them, instead of leaving the old-titled
-                    # output next to the new one -- and until it succeeds
-                    # they are still this Tale's video: the reserve can
-                    # keep it, and a failed render loses nothing.
-                    _rename_render_folder(old_path, new_name)
-                    index = _index_lines()
-                    if any(e.get("folder") == old_name for e in index):
-                        for e in index:
-                            if e.get("folder") == old_name:
-                                e["folder"] = new_name
-                        _write_index(index)
-                    # Any code-owned image path field pointing INSIDE the
-                    # renamed folder (image_path for i2v; fml2v_first_image/
-                    # middle/last for fml2v) still has the OLD folder name
-                    # baked into its stored path string -- left as-is, the
-                    # very next render step fails with "does not exist"
-                    # even though the file is right there under its new
-                    # folder name. Rewrite each such field's leading
-                    # folder-name segment
-                    # to match, same rename, not a content change.
-                    # Normalizes to forward-slash for BOTH the comparison
-                    # and the rewritten value (matches rel_path_str's own
-                    # convention) -- a value that happens to still have
-                    # legacy backslashes (see rel_path_str's docstring)
-                    # gets fixed to forward slashes here too, not just
-                    # repointed to the new folder name.
-                    repointed = False
-                    for field in ("image_path", "fml2v_first_image",
-                                  "fml2v_middle_image", "fml2v_last_image"):
-                        value = spec.get(field)
-                        if value:
-                            norm_value = str(value).replace("\\", "/")
-                            if norm_value.startswith(old_name + "/"):
-                                spec[field] = new_name + norm_value[len(old_name):]
-                                repointed = True
-                    if repointed:
-                        spec_path.write_text(json.dumps(spec, indent=2), encoding="utf-8")
-                    print(f"[dream_step] #{number}: title changed -- renamed its Dream "
-                          f"folder from {old_name!r} to {new_name!r} instead of leaving "
-                          f"the old one orphaned."
-                          + (" Also repointed its image path field(s) to the new folder "
-                             "name." if repointed else ""), flush=True)
-        elif len(prior_folders) > 1:
-            print(f"[dream_step] WARNING: #{number} already has {len(prior_folders)} "
-                  f"different Dream folders on disk from earlier reworks: {prior_folders}. "
-                  f"This usually means it's already been reworked at least once before "
-                  f"(possibly in an earlier session you don't have visibility into). "
-                  f"Rendering again anyway since the content genuinely differs from the "
-                  f"last recorded render, but consider whether the most recent one already "
-                  f"satisfies the request before assuming another change is needed.",
-                  flush=True)
-        ok = run_render(number, event_type="rework", randomize_seeds=randomize_seeds, verbose=verbose,
-                         cancel_check=cancel_check, keep_reserve=keep_reserve)
-        if ok:
-            any_rendered = True
-        else:
-            print(f"[dream_step] >>> #{number} render FAILED (see output above). Stopping.")
-            return False
-    if not any_rendered:
-        print("[dream_step] Nothing was rendered this run.")
-    else:
-        print("[dream_step] Rework call complete.")
-    return True
+    return _render_batch(numbers, lambda n: _rework_one(n, randomize_seeds, type_arg, verbose, cancel_check,
+                                                        keep_reserve), cancel_check)
 
 
 ALL_NUMBERS = object()  # sentinel: spec_str was "all"/"*" -- caller must
@@ -6858,60 +7036,31 @@ def do_generate(numbers, type_arg, verbose=False, cancel_check=None):
     this project's history caused --range-end 83 to render #84 and #85 on
     top of it, unasked, before being caught (2026-08-06).
 
-    cancel_check: see run_render's own docstring -- checked here too,
-    BEFORE starting each number, so a mid-batch Cancel actually stops
-    the batch instead of just interrupting the render that happened to
-    be in flight and then silently continuing on to the next number --
-    without this check, a mid-batch Cancel keeps rendering later numbers
-    since nothing else in the loop checks the flag between numbers."""
-    for number in numbers:
-        if cancel_check is not None and cancel_check():
-            print(f"[dream_step] >>> cancelled -- stopping before #{number} "
-                  f"(remaining: {numbers[numbers.index(number):]}).", flush=True)
-            return True
+    cancel_check: see _render_batch."""
+    def render_one(number):
         spec_path = DATA_DIR / f"spec_{number:03d}.json"
         if not spec_path.exists():
-            print(f"[dream_step] >>> #{number}: no spec exists yet.\n"
-                  f"EXPECTED: a spec must exist before generating.\n"
-                  f"TO FIX: run: python dream_step.py --project {PROJECT_DIR.name} --write-spec {number}")
-            continue
-        spec = json.loads(spec_path.read_text(encoding="utf-8"))
-
-        if type_arg and not ensure_workflow_type(number, spec, type_arg, kind="generate"):
-            continue  # missing fields reported, skip this number for now
-
-        ok = run_render(number, event_type="origin", randomize_seeds=True, verbose=verbose,
-                         cancel_check=cancel_check)
-        if not ok:
-            print(f"[dream_step] >>> #{number} render FAILED (see output above). Stopping.")
-            return False
-    print(f"[dream_step] --generate complete for: {numbers}")
-    return True
+            raise RenderFailed("it has no script yet. Write one in Manage first.")
+        if type_arg:
+            ensure_workflow_type(number, json.loads(spec_path.read_text(encoding="utf-8")), type_arg)
+        run_render(number, event_type="origin", randomize_seeds=True, verbose=verbose, cancel_check=cancel_check)
+    return _render_batch(numbers, render_one, cancel_check)
 
 
-def ensure_workflow_type(number, spec, type_arg, kind):
+def ensure_workflow_type(number, spec, type_arg):
     """Shared by --generate and --rework's --type handling. If the spec
     already matches the requested type and has all its type-specific
-    fields, returns True (nothing to do). Otherwise returns False --
-    caller should skip this number (so a batch with a mix of numbers
-    still processes the ones that ARE ready) and report that the missing
-    fields need to be composed first via the manage table's
-    "Auto-generate missing content" (or typed in directly), not
-    silently rendered with stale/wrong-type content."""
+    fields, there is nothing to do. Otherwise the missing fields need to be
+    composed first via the manage table's "Auto-generate missing content"
+    (or typed in directly), not silently rendered with stale/wrong-type
+    content."""
     if type_arg == "keep":
-        return True
+        return
     target_workflow = TYPE_TO_WORKFLOW[type_arg]
     needed_fields = TYPE_SPECIFIC_FIELDS.get(target_workflow, [])
-    already_set = (spec.get("workflow") == target_workflow
-                   and all(spec.get(f) for f in needed_fields))
-    if already_set:
-        return True
-
-    print(f"[dream_step] >>> #{number}: switching to {type_arg} needs {needed_fields}, "
-          f"not yet set. TO FIX: load #{number} into the manage table, fill those "
-          f"fields in (or leave them blank to have AI compose them), click "
-          f"Auto-generate missing content, then retry this render.", flush=True)
-    return False
+    if spec.get("workflow") != target_workflow or not all(spec.get(f) for f in needed_fields):
+        raise RenderFailed(f"it isn't set up as {type_arg}. Load it in Manage, choose {type_arg}, fill in what "
+                           f"is missing (or let Auto-generate missing content do it), then render again.")
 
 
 def _merge_and_validate_spec(number, updates):
@@ -7371,10 +7520,13 @@ def _interactive_generate_or_rework(s, is_rework):
     type_choice = ask("Graph type -- 'keep' (use the spec's own), t2v, i2v, or fml?",
                        default="keep")
     type_arg = None if type_choice.strip().lower() in ("keep", "default", "") else type_choice.strip().lower()
-    if is_rework:
-        with_vram_guard(do_rework, numbers, randomize_seeds=False, type_arg=type_arg)
-    else:
-        with_vram_guard(do_generate, numbers, type_arg)
+    try:
+        if is_rework:
+            with_vram_guard(do_rework, numbers, randomize_seeds=False, type_arg=type_arg)
+        else:
+            with_vram_guard(do_generate, numbers, type_arg)
+    except RenderFailed:
+        pass  # already printed, with its reason
 
 
 def _interactive_upload(s):
@@ -7720,4 +7872,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except RenderFailed:
+        sys.exit(1)  # already printed, with its reason

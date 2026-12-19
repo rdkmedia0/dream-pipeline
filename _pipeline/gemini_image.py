@@ -15,9 +15,8 @@ generation, free-tier-priced or not). Settings' Gemini section states
 this plainly rather than implying a free option exists.
 
 Only used when explicitly enabled (a saved API key present) -- when
-not, or when a call fails, the caller (generate_dream.py's
-try_online_first_frame) falls back to ordinary local blank-placeholder-
-seeded generation. There is no other online fallback: the free CC0-
+not, the local model draws instead; when a call fails, nothing is drawn
+and the human is told why (generate_dream.py's _ask_gemini). There is no other online fallback: the free CC0-
 photo lookup (reference_photo.py) and Hugging Face (huggingface_image.py)
 were both removed after this session's testing -- the photo lookup for
 unreliable species matching, Hugging Face for no better accuracy than
@@ -112,10 +111,8 @@ def is_enabled():
     gemini_enabled, separate from the key itself -- see the config
     default's own comment on why: pausing spend shouldn't require
     deleting and later re-pasting the credential) is on. The single
-    gate generate_dream.py's try_online_first_frame checks before
-    calling this module at all, so either condition being false reads
-    as a normal, silent skip straight to local generation, not a
-    RuntimeError a caller has to specifically catch."""
+    gate dream_step.picture_service checks before this module is called at
+    all, so either condition being false means the local model draws."""
     if not _gemini_key_enc_path().is_file():
         return False
     import dream_step
@@ -257,10 +254,7 @@ class GeminiContentBlocked(RuntimeError):
     bad key, quota, network, service down) so callers can tell "this
     exact request got refused, retrying the same call might well work"
     apart from "the service itself isn't answering, retrying won't
-    help, fall back to something that doesn't depend on it" -- see
-    generate_dream.py's try_online_first_frame, which retries Gemini
-    itself on this, and only falls back to local generation on a plain
-    RuntimeError or after exhausting those retries."""
+    help" -- see generate_dream.py's _ask_gemini."""
 
 
 def generate_reference_image(prompt, dest_path, api_key=None, model=None):
@@ -281,8 +275,7 @@ def generate_reference_image(prompt, dest_path, api_key=None, model=None):
     call itself succeeded but no image came back -- see that class's own
     docstring for why this is split out from a plain RuntimeError (bad
     key, quota, network, service down). Never silently falls back to
-    anything; that decision belongs to the caller (see generate_dream.
-    py's try_online_first_frame)."""
+    anything; see generate_dream.py's _ask_gemini."""
     _check_pay_guard()
     api_key = api_key or load_api_key()
     model = model or _resolve_model()

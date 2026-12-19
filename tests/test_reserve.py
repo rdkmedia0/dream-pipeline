@@ -38,7 +38,8 @@ class FakeRender:
     def __init__(self, cmd, **_kwargs):
         cls = type(self)
         self.returncode = 1 if cls.fails or cls.dies_halfway else 0
-        self.stdout = ["rendering\n"]
+        self.stdout = ["rendering\n", json.dumps(
+            {"ok": not self.returncode, "error": "both tries failed: out of memory" if self.returncode else None}) + "\n"]
         if cls.fails:
             return
         cls.take += 1
@@ -101,7 +102,11 @@ class ReserveTest(unittest.TestCase):
         return json.loads((self.data / "spec_144.json").read_text(encoding="utf-8"))
 
     def render(self, keep=True):
-        return ds.do_rework([144], keep_reserve=keep)
+        try:
+            return ds.do_rework([144], keep_reserve=keep)
+        except ds.RenderFailed as e:
+            self.assertIn("out of memory", str(e))
+            return False
 
     def video(self, folder=None):
         folder = folder or self.folder

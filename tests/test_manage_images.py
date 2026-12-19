@@ -185,12 +185,11 @@ class _FirstFrameCase(SlotImageCase):
     def setUp(self):
         super().setUp()
         self.calls = []
-        for name in ("upload_image_to_comfyui", "generate_one_keyframe_attempt", "try_online_first_frame"):
-            original = getattr(generate_dream, name)
-            self.addCleanup(setattr, generate_dream, name, original)
-            setattr(generate_dream, name, self._recorder(name))
-        original = generate_dream.gemini_image.is_enabled
-        self.addCleanup(setattr, generate_dream.gemini_image, "is_enabled", original)
+        for target, name in ((generate_dream, "upload_image_to_comfyui"), (generate_dream, "generate_one_keyframe_attempt"),
+                             (generate_dream.gemini_image, "generate_reference_image")):
+            self.addCleanup(setattr, target, name, getattr(target, name))
+            setattr(target, name, self._recorder(name))
+        self.addCleanup(setattr, generate_dream.gemini_image, "is_enabled", generate_dream.gemini_image.is_enabled)
         generate_dream.gemini_image.is_enabled = lambda: True
         self.reference = _ROOT / "reference.png"
         self.reference.write_bytes(b"current first")
@@ -198,6 +197,8 @@ class _FirstFrameCase(SlotImageCase):
     def _recorder(self, name):
         def record(*args, **kwargs):
             self.calls.append((name, args, kwargs))
+            if name == "generate_reference_image":
+                args[1].write_bytes(b"from gemini")
         return record
 
     def draw_first(self, reference_path):
@@ -214,7 +215,7 @@ class LocalFirstFrameTest(_FirstFrameCase):
 
     def test_no_picture_yet_starts_from_the_blank_placeholder(self):
         self.draw_first(None)
-        self.assertIn("blank_placeholder", str(self.calls[1][1][1]))
+        self.assertIn("blank_placeholder", str(self.calls[0][1][1]))
 
 
 class GeminiFirstFrameTest(_FirstFrameCase):
@@ -225,7 +226,8 @@ class GeminiFirstFrameTest(_FirstFrameCase):
         self.assertEqual(self.calls[0][2]["gemini_reference_image_path"], self.reference)
 
     def test_no_picture_yet_is_a_gemini_text_to_image(self):
-        self.assertEqual(self.draw_first(None)[0], "try_online_first_frame")
+        self.assertEqual(self.draw_first(None), ["generate_reference_image"])
+        self.assertIn("a badger", self.calls[0][1][0])
 
 
 if __name__ == "__main__":

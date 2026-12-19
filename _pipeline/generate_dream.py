@@ -36,14 +36,20 @@ Prints one JSON line to stdout: {"ok": bool, "path": str, "duration": float, "er
 import argparse
 import base64
 import copy
+import http.client
 import json
+import os
 import random
+import re
 import shutil
 import sys
 import time
+import traceback
 import urllib.request
 import urllib.error
 import urllib.parse
+import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import av
@@ -382,31 +388,174 @@ MAX_DURATION_S = 30.0
 MAX_ATTEMPTS = 2
 
 
-def find_comfyui_base_url():
-    """Returns a full working base URL ("http://host:port"), not just a
-    bare port -- hardcoding "http://127.0.0.1:{port}" would silently
-    ignore the configured comfyui_url from config.json (which every
-    OTHER part of this pipeline -- web_ui.py, vram_guard.py -- already
-    honors) and make a remote ComfyUI (comfyui_url pointing at a
+# --- When ComfyUI does not answer ----------------------------------------
+#
+# ComfyUI runs on another machine and sometimes stops answering for a
+# minute, also in the middle of a render (#144, December 2026, twice; a
+# slow answer once ended a batch of four). The job usually survives that,
+# and if it doesn't, the same job can be sent again. So an unanswered call
+# is never by itself a reason to give up.
+
+# How long to wait for ComfyUI to answer again. Short by default, for
+# someone waiting for one picture; a render (main) is more patient.
+PATIENCE_S = 20
+RENDER_PATIENCE_S = 600
+PING_EVERY_S = 3
+# How often one job is sent again when ComfyUI came back without it.
+MAX_RESENDS = 3
+
+
+class ComfyUINotAnswering(RuntimeError):
+    """ComfyUI stayed silent for longer than PATIENCE_S."""
+
+
+class JobStopped(RuntimeError):
+    """The human cancelled, so nothing may be tried again."""
+
+
+class _JobLost(RuntimeError):
+    """ComfyUI answers, but no longer knows the job: it was restarted."""
+
+
+class UnusableVideo(RuntimeError):
+    """A video came out, but not one that can be used."""
+
+
+def _is_no_answer(error):
+    """Whether a failed call means "nobody answered" rather than "ComfyUI
+    said no". 502-504 come from a proxy in front of a ComfyUI that is down."""
+    if isinstance(error, urllib.error.HTTPError):
+        return error.code in (502, 503, 504)
+    return isinstance(error, (urllib.error.URLError, ConnectionError, TimeoutError, http.client.HTTPException))
+
+
+def _reason(error):
+    return str(getattr(error, "reason", None) or error) or type(error).__name__
+
+
+def _took(seconds):
+    seconds = round(seconds)
+    return f"{seconds // 60} min {seconds % 60} s" if seconds >= 60 else f"{seconds} s"
+
+
+def _stop_requested():
+    """Cancel in the web UI. It interrupts ComfyUI itself, but that never
+    arrives while ComfyUI is unreachable and means nothing between two
+    tries, so dream_step.run_render also leaves this process a file."""
+    path = os.environ.get("DREAM_PIPELINE_STOP_FILE")
+    return bool(path) and os.path.exists(path)
+
+
+_stage = None
+
+
+def set_stage(name):
+    """Tell the web UI which step is running (it reads these lines)."""
+    global _stage
+    _stage = name
+    print(f"[generate_dream] stage: {name}", flush=True)
+
+
+def _wait_for_answer(ping, error, since):
+    """Wait until ping() gets an answer. since: when this outage started,
+    None for a new one. Returns that time, so a call that keeps failing
+    while ComfyUI does answer pings still runs out of patience."""
+    if since is None:
+        since = time.monotonic()
+        print("[generate_dream] stage: waiting for ComfyUI", flush=True)
+        print(f"[generate_dream] ComfyUI is not answering ({_reason(error)}). "
+              f"Waiting up to {_took(PATIENCE_S)} for it...", flush=True)
+    while True:
+        if _stop_requested():
+            raise JobStopped("cancelled")
+        if time.monotonic() - since > PATIENCE_S:
+            raise ComfyUINotAnswering(f"ComfyUI (the GPU machine) did not answer for {_took(PATIENCE_S)}: "
+                                      f"{_reason(error)}")
+        time.sleep(PING_EVERY_S)
+        try:
+            ping()
+            return since
+        except Exception as e:
+            if not _is_no_answer(e):
+                return since
+            error = e
+
+
+def _answered(since):
+    if since is not None:
+        print(f"[generate_dream] ComfyUI answers again after {_took(time.monotonic() - since)}.", flush=True)
+        if _stage:
+            print(f"[generate_dream] stage: {_stage}", flush=True)
+
+
+def _get_json(url, timeout=10):
+    with urllib.request.urlopen(url, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def _ask_comfyui(comfyui_base, call):
+    """Run one call that is safe to repeat, waiting out an outage."""
+    since = None
+    while True:
+        try:
+            result = call()
+        except Exception as e:
+            if not _is_no_answer(e):
+                raise
+            since = _wait_for_answer(lambda: _get_json(f"{comfyui_base}/queue", 5), e, since)
+        else:
+            _answered(since)
+            return result
+
+
+def probe_comfyui():
+    """One look for a ComfyUI that answers: its full base URL
+    ("http://host:port"), or raises ConnectionError.
+
+    Not just a bare port -- hardcoding "http://127.0.0.1:{port}" would
+    silently ignore the configured comfyui_url from config.json (which
+    every OTHER part of this pipeline -- web_ui.py, vram_guard.py --
+    already honors) and make a remote ComfyUI (comfyui_url pointing at a
     different host) unreachable outright, regardless of what Settings
     said. Derives the host from the configured comfyui_url, then probes
     CANDIDATE_PORTS against THAT host (configured port tried first), so
     it stays robust to the exact port drifting without needing
-    comfyui_url to be byte-perfect."""
+    comfyui_url to be byte-perfect.
+
+    All at once: a machine that is switched off lets each port run into
+    its time-out, and someone is waiting for the answer."""
     cfg = dream_step.load_config()
     parsed = urllib.parse.urlparse(cfg["comfyui_url"])
     scheme = parsed.scheme or "http"
     host = parsed.hostname or "127.0.0.1"
     ports = ([parsed.port] if parsed.port else []) + [p for p in CANDIDATE_PORTS if p != parsed.port]
-    for port in ports:
+
+    def look(port):
         base = f"{scheme}://{host}:{port}"
         try:
             with urllib.request.urlopen(f"{base}/system_stats", timeout=3) as r:
-                if r.status == 200:
-                    return base
-        except Exception:
-            continue
-    raise RuntimeError(f"ComfyUI not reachable on {host} at any of {ports}")
+                return (base, None) if r.status == 200 else (None, f"HTTP {r.status}")
+        except Exception as e:
+            return None, _reason(e)
+    pool = ThreadPoolExecutor(len(ports))
+    looks = [pool.submit(look, port) for port in ports]
+    pool.shutdown(wait=False)
+    for found in looks:  # in order, so the configured port wins
+        base, why = found.result()
+        if base:
+            return base
+    raise ConnectionError(f"{looks[0].result()[1]} ({host}, ports {', '.join(map(str, ports))})")
+
+
+def find_comfyui_base_url():
+    """probe_comfyui, waiting out an outage."""
+    try:
+        return probe_comfyui()
+    except ConnectionError as e:
+        found = []
+        since = _wait_for_answer(lambda: found.append(probe_comfyui()), e, None)
+        _answered(since)
+        return found[0]
 
 
 def get_episode_label(data_dir):
@@ -574,6 +723,9 @@ def build_prompt(template, workflow_cfg, positive_prompt, negative_prompt,
 
 
 def queue_prompt(comfyui_base, prompt):
+    """Send one job; returns its id. If the answer gets lost, ComfyUI may
+    or may not have the job, so it is looked up by a mark of our own
+    before it is sent again -- never twice on the GPU."""
     # Fixed, not a fresh uuid per call -- ComfyUI only pushes "progress_state"
     # websocket events to the connection whose clientId matches whichever
     # prompt is currently executing (comfy_execution/progress.py,
@@ -584,38 +736,109 @@ def queue_prompt(comfyui_base, prompt):
     # only ever runs one render at a time (vram_guard's whole point), so
     # there's never a second concurrent submitter to collide with.
     client_id = dream_step.COMFYUI_CLIENT_ID
-    payload = json.dumps({"prompt": prompt, "client_id": client_id}).encode("utf-8")
+    mark = uuid.uuid4().hex
+    payload = json.dumps({"prompt": prompt, "client_id": client_id,
+                          "extra_data": {"dream_pipeline_job": mark}}).encode("utf-8")
     req = urllib.request.Request(
         f"{comfyui_base}/prompt",
         data=payload,
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    try:
-        with urllib.request.urlopen(req, timeout=30) as r:
-            resp = json.loads(r.read().decode("utf-8"))
-    except urllib.error.HTTPError as e:
-        body = e.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"ComfyUI rejected prompt: {e.code} {body}")
+    since = None
+    while True:
+        if _stop_requested():
+            raise JobStopped("cancelled")
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                resp = json.loads(r.read().decode("utf-8"))
+            break
+        except Exception as e:
+            if not _is_no_answer(e):
+                if isinstance(e, urllib.error.HTTPError):
+                    body = e.read().decode("utf-8", errors="replace")
+                    raise RuntimeError(f"ComfyUI rejected prompt: {e.code} {body}")
+                raise
+            since = _wait_for_answer(lambda: _get_json(f"{comfyui_base}/queue", 5), e, since)
+            arrived = _find_job_by_mark(comfyui_base, mark)
+            if arrived:
+                _answered(since)
+                return arrived
+    _answered(since)
     if "prompt_id" not in resp:
         raise RuntimeError(f"ComfyUI did not return a prompt_id: {resp}")
     return resp["prompt_id"]
 
 
+def _queued_jobs(comfyui_base):
+    """ComfyUI's waiting and running jobs, each [number, id, graph, extra_data, ...]."""
+    queue = _ask_comfyui(comfyui_base, lambda: _get_json(f"{comfyui_base}/queue"))
+    return (queue.get("queue_running") or []) + (queue.get("queue_pending") or [])
+
+
+def _find_job_by_mark(comfyui_base, mark):
+    finished = _ask_comfyui(comfyui_base, lambda: _get_json(f"{comfyui_base}/history?max_items=10"))
+    for job in _queued_jobs(comfyui_base) + [entry.get("prompt") or [] for entry in finished.values()]:
+        if len(job) > 3 and isinstance(job[3], dict) and job[3].get("dream_pipeline_job") == mark:
+            return job[1]
+    return None
+
+
+def _comfyui_error_text(status):
+    """What went wrong, from a failed job's status: ComfyUI puts the actual
+    error deep inside a list of events."""
+    for message in status.get("messages") or []:
+        if isinstance(message, (list, tuple)) and len(message) > 1 and message[0] == "execution_error":
+            info = message[1]
+            return (f"ComfyUI failed in its {info.get('node_type', '?')} step: "
+                    f"{str(info.get('exception_message', '')).strip() or info.get('exception_type', 'no reason given')}")
+    return f"ComfyUI reported an error: {json.dumps(status)[:500]}"
+
+
 def wait_for_history(comfyui_base, prompt_id, timeout_s=3600, poll_s=5):
-    deadline = time.time() + timeout_s
-    while time.time() < deadline:
-        with urllib.request.urlopen(f"{comfyui_base}/history/{prompt_id}", timeout=10) as r:
-            hist = json.loads(r.read().decode("utf-8"))
+    """Wait for one job to finish; returns its history entry. An outage in
+    between is waited out, because the job normally carries on meanwhile.
+    Raises _JobLost when ComfyUI no longer knows the job at all."""
+    deadline = time.monotonic() + timeout_s
+    unknown = 0
+    while time.monotonic() < deadline:
+        if _stop_requested():
+            raise JobStopped("cancelled")
+        hist = _ask_comfyui(comfyui_base, lambda: _get_json(f"{comfyui_base}/history/{prompt_id}"))
         if prompt_id in hist:
             entry = hist[prompt_id]
             status = entry.get("status", {})
             if status.get("completed") is True:
                 return entry
             if status.get("status_str") == "error":
-                raise RuntimeError(f"ComfyUI reported an error: {json.dumps(status)}")
+                if any(isinstance(m, (list, tuple)) and m and m[0] == "execution_interrupted"
+                       for m in status.get("messages") or []):
+                    raise JobStopped("cancelled (ComfyUI was told to stop this job)")
+                raise RuntimeError(_comfyui_error_text(status))
+        else:
+            # Asked after the history, so a job that finishes in between
+            # can be missing from both once, but not three times running.
+            known = any(len(job) > 1 and job[1] == prompt_id for job in _queued_jobs(comfyui_base))
+            unknown = 0 if known else unknown + 1
+            if unknown >= 3:
+                raise _JobLost(prompt_id)
         time.sleep(poll_s)
     raise TimeoutError(f"Timed out waiting for prompt {prompt_id} after {timeout_s}s")
+
+
+def run_job(comfyui_base, prompt):
+    """Send one job and wait for its result. A job that ComfyUI lost in a
+    restart is sent again unchanged: the seeds are part of it, so what
+    comes out is still the picture or video that was asked for."""
+    for sends_left in range(MAX_RESENDS, -1, -1):
+        try:
+            return wait_for_history(comfyui_base, queue_prompt(comfyui_base, prompt))
+        except _JobLost:
+            if not sends_left:
+                raise RuntimeError(f"ComfyUI lost this job {MAX_RESENDS + 1} times in a row. It seems to "
+                                   f"restart every time; its own log on the GPU machine says why.")
+            print("[generate_dream] ComfyUI was restarted and lost this job. Sending it again with the "
+                  "same seeds.", flush=True)
 
 
 def _find_output_item(history_entry, extensions):
@@ -662,7 +885,11 @@ def download_or_locate(comfyui_base, item, comfyui_output_dir=None):
     q = urllib.parse.urlencode({"filename": filename, "subfolder": subfolder, "type": itype})
     url = f"{comfyui_base}/view?{q}"
     tmp_path = PIPELINE_DIR / f"_tmp_{filename}"
-    urllib.request.urlretrieve(url, tmp_path)
+
+    def download():
+        with urllib.request.urlopen(url, timeout=60) as r, open(tmp_path, "wb") as f:
+            shutil.copyfileobj(r, f)
+    _ask_comfyui(comfyui_base, download)
     return tmp_path
 
 
@@ -699,9 +926,12 @@ def upload_image_to_comfyui(comfyui_base, src_path, dest_filename):
         f"{comfyui_base}/upload/image", data=body,
         headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
         method="POST")
-    try:
+
+    def send():
         with urllib.request.urlopen(req, timeout=30) as r:
-            resp = json.loads(r.read().decode("utf-8"))
+            return json.loads(r.read().decode("utf-8"))
+    try:
+        resp = _ask_comfyui(comfyui_base, send)
     except urllib.error.HTTPError as e:
         body_text = e.read().decode("utf-8", errors="replace")
         raise RuntimeError(f"ComfyUI rejected image upload: {e.code} {body_text}")
@@ -710,120 +940,117 @@ def upload_image_to_comfyui(comfyui_base, src_path, dest_filename):
     return dest_filename
 
 
-def try_online_first_frame(spec, dest_dir, scene_prompt, dest_path, force=False):
-    """Generate the first frame directly via Gemini and use it AS the
-    first keyframe -- when spec["first_frame_source"] == "online"
-    (opt-in per Tale) or force=True (kf_backend's global "first frame
-    via Gemini" options, all_gemini/first_gemini_rest_local, which apply
-    to EVERY Tale regardless of its own toggle), AND Gemini is actually
-    enabled (an API key is saved -- see gemini_image.is_enabled()).
-    Either gate failing is a silent, ordinary skip straight to local
-    generation, not an error.
+class PictureFailed(RuntimeError):
+    """The service chosen for a picture could not draw it. Always reaches
+    the human: switching to the other service without a word (as a failed
+    Gemini first frame used to) left them looking at a local picture they
+    took for Gemini's."""
 
-    Does not run a local T2I/I2I redraw pass on top of the Gemini image
-    before accepting it as the first frame -- Gemini already honors the
-    requested 512x896 size from the prompt text, and every downstream
-    stage resizes/composes on top of the first frame anyway, so a redraw
-    would be pure extra generation cost with a real risk of undoing
-    exactly the species/subject accuracy online sourcing exists to get
-    right.
 
-    Does not write the Gemini image to an intermediate cached
-    "_online_reference_seed.png" file with its own independent
-    existence-based reuse check -- the caller (generate_keyframes's
-    role_changed()) already decides whether a fresh first frame is
-    needed by comparing prompt text; a second, independent cache with no
-    awareness of that decision could go stale (an old cached image
-    surviving a genuinely new prompt) or look "stuck" (deleting the
-    real 1.png wouldn't clear such a file, so the next render would
-    silently reuse the old image anyway). Generates fresh every time this
-    function is actually called, writing directly to dest_path -- no
-    intermediate file, nothing to fall out of sync.
+GEMINI_TRIES = 3
+ROLE_NAMES = {"first": "the first frame (F)", "middle": "the middle frame (M)", "last": "the last frame (L)"}
 
-    scene_prompt: the SAME still-image description already written for
-    this beat (fml2v's keyframe_prompts["first"], or i2v's own
-    prompt_text) -- used verbatim as the Gemini prompt (prefixed with
-    an explicit size instruction), not a generic "a photo of the
-    animal" description. A generic species-only prompt gives Gemini no
-    framing/pose guidance, risking the subject coming back cut off --
-    Gemini has no separate width/height parameter, sizing is inferred from the
-    prompt text itself, so "512x896 portrait image: <the real scene
-    description>" both grounds the composition in the actual story beat
-    AND tells the model the target aspect ratio up front.
 
-    Still goes through the same vision review as a locally-generated
-    frame would, so a bad Gemini result doesn't silently ship -- on
-    failure this returns None and the caller falls back to the ordinary
-    local T2I generation loop, exactly as if online sourcing had never
-    been attempted."""
-    if not force and spec.get("first_frame_source") != "online":
-        return None
-    if not gemini_image.is_enabled():
-        return None
+def _gemini_reason(error):
+    """Gemini's own sentence out of an error that carries the whole reply."""
+    text = str(error)
+    said = re.search(r'"message"\s*:\s*"((?:[^"\\]|\\.)*)"', text)
+    if said:
+        return f"{text.split(':')[0]}: {said.group(1)}"
+    return text.split(" -- full response")[0]
+
+
+def _ask_gemini(role, call):
+    """Have Gemini draw one picture. Tries again when it declined this one
+    request or didn't answer, which the same request often survives; a
+    wrong key or a spending limit it doesn't."""
     model = dream_step.load_config().get("gemini_model") or gemini_image.MODEL
-    prompt = f"512x896 portrait image: {scene_prompt}"
-    max_block_retries = 2
-    attempt = 0
-    while True:
-        attempt += 1
-        print(f"[generate_dream] -> first-frame image via gemini ({model}), attempt {attempt}...", flush=True)
-        start = time.time()
+    started = time.monotonic()
+    for attempt in range(1, GEMINI_TRIES + 1):
+        if _stop_requested():
+            raise JobStopped("cancelled")
+        print(f"[generate_dream] -> {ROLE_NAMES[role]} via Gemini ({model}), try {attempt}...", flush=True)
+        start = time.monotonic()
         try:
-            gemini_image.generate_reference_image(prompt, dest_path)
-            break
-        except gemini_image.GeminiContentBlocked as e:
-            print(f"[generate_dream] <- first-frame image via gemini BLOCKED after "
-                  f"{time.time() - start:.1f}s: {e}", flush=True)
-            dest_path.unlink(missing_ok=True)
-            if attempt > max_block_retries:
-                print(f"[generate_dream] gemini content-blocked {attempt} times in a row -- "
-                      f"falling back to local T2I generation", flush=True)
-                return None
-            continue
+            call()
+            print(f"[generate_dream] <- {ROLE_NAMES[role]} via Gemini done in "
+                  f"{_took(time.monotonic() - start)}", flush=True)
+            return model
         except Exception as e:
-            print(f"[generate_dream] <- first-frame image via gemini FAILED after "
-                  f"{time.time() - start:.1f}s: {e} -- falling back to local T2I generation", flush=True)
-            dest_path.unlink(missing_ok=True)
-            return None
-    print(f"[generate_dream] <- first-frame image via gemini done in {time.time() - start:.1f}s", flush=True)
-    passed, review_text = review_image_against_description(dest_path, scene_prompt)
-    print(f"[generate_dream] online first-frame vision review:\n"
-          f"{dream_step.sanitize_review_text_for_log(review_text)}", flush=True)
-    if passed is False:
-        print("[generate_dream] online first frame failed review -- "
-              "falling back to local T2I generation", flush=True)
-        dest_path.unlink(missing_ok=True)
-        return None
-    return dest_path
+            print(f"[generate_dream] <- Gemini did not draw {ROLE_NAMES[role]} "
+                  f"(after {_took(time.monotonic() - start)}): {e}", flush=True)
+            declined = isinstance(e, gemini_image.GeminiContentBlocked)
+            passing = declined or _is_no_answer(e) or re.match(r"Gemini API error (429|5\d\d)", str(e))
+            # Someone may be waiting in the browser for this one picture.
+            out_of_time = time.monotonic() - started > max(PATIENCE_S, 45)
+            if attempt == GEMINI_TRIES or not passing or out_of_time:
+                raise PictureFailed(
+                    f"Gemini did not draw {ROLE_NAMES[role]}: {_gemini_reason(e).rstrip('.')}. Nothing was drawn "
+                    f"in its place. Try again, choose a picture yourself, or switch Keyframe images to "
+                    f"local in Settings.") from e
+            if not declined:
+                time.sleep(5 * attempt)
+
+
+def _by_gemini(spec, role):
+    """Whether Gemini draws this frame. Says so when it was asked for in
+    Settings but is switched off or has no key, so ComfyUI draws instead."""
+    if dream_step.picture_service(spec, role) == "gemini":
+        return True
+    if dream_step.gemini_wanted(spec, role):
+        print(f"[generate_dream] {ROLE_NAMES[role]}: Gemini is chosen for it, but is switched off or has no "
+              f"key in Settings, so ComfyUI draws it.", flush=True)
+    return False
+
+
+def draw_first_from_prompt(spec, role, prompt_text, dest_path, comfyui_base=None, comfyui_output_dir=None):
+    """Draw a first frame from its words alone, by whichever service is
+    chosen for it (dream_step.picture_service).
+
+    Gemini: the SAME still-image description already written for this beat
+    is used verbatim, prefixed with the size -- Gemini has no separate
+    width/height parameter, it infers sizing from the text, and a generic
+    "a photo of the animal" gave it no framing or pose guidance, so parts
+    of the subject came back cut off. No local redraw pass on top: that
+    would risk undoing exactly the accuracy Gemini is used for.
+
+    Local: T2I conditioned on a blank placeholder image, since this
+    graph's reference-conditioning mechanism always expects SOME source
+    image."""
+    if _by_gemini(spec, "first"):
+        model = _ask_gemini(role, lambda: gemini_image.generate_reference_image(
+            f"512x896 portrait image: {prompt_text}", dest_path))
+        dream_step.record_picture(dest_path, by="gemini", model=model, prompt=prompt_text)
+        return dest_path
+    comfyui_base = comfyui_base or find_comfyui_base_url()
+    blank_filename = f"t2i_blank_{spec['number']}.png"
+    upload_image_to_comfyui(comfyui_base, PIPELINE_DIR / "blank_placeholder_512x896.png", blank_filename)
+    return generate_one_keyframe_attempt(role, prompt_text, dest_path, comfyui_base, comfyui_output_dir,
+                                          reference_filename=blank_filename)
 
 
 def generate_one_keyframe_attempt(role, prompt_text, dest_path, comfyui_base=None, comfyui_output_dir=None,
                                    reference_filename=None, gemini_reference_image_path=None):
-    """Single, no-retry image generation for one keyframe role -- either
-    local ComfyUI T2I/I2I (reference_filename = a filename already
+    """Single image generation for one keyframe role, not reviewed --
+    either local ComfyUI T2I/I2I (reference_filename = a filename already
     uploaded to ComfyUI's own input folder) or Gemini image-edit
     (gemini_reference_image_path = a local path to condition on),
     whichever gemini_reference_image_path being set selects. Writes to
-    dest_path directly, no review/retry -- callers that want that
-    already have their own loop (generate_keyframes' own generate_one).
-    Shared so the full-render path and an on-demand single candidate
+    dest_path directly and records who drew it from which words. Shared so
+    the full-render path and an on-demand single candidate
     (generate_one_keyframe_candidate) can't drift apart."""
     if gemini_reference_image_path is not None:
-        model = dream_step.load_config().get("gemini_model") or gemini_image.MODEL
-        print(f"[generate_dream] -> keyframe '{role}' via gemini image-edit ({model})...", flush=True)
-        start = time.time()
-        gemini_image.edit_image(prompt_text, [gemini_reference_image_path], dest_path)
-        print(f"[generate_dream] <- keyframe '{role}' via gemini image-edit done in "
-              f"{time.time() - start:.1f}s", flush=True)
+        model = _ask_gemini(role, lambda: gemini_image.edit_image(
+            prompt_text, [gemini_reference_image_path], dest_path))
+        dream_step.record_picture(dest_path, by="gemini", model=model, prompt=prompt_text)
         return dest_path
     workflow_cfg, template = load_workflow_template("t2i_i2i")
     prompt, _ = build_prompt(template, workflow_cfg, prompt_text, None,
                               randomize_seeds=True, image_filename=reference_filename)
-    print(f"[generate_dream] -> keyframe '{role}' via local ComfyUI T2I/I2I...", flush=True)
-    start = time.time()
+    set_stage(f"t2i ({ROLE_NAMES[role]})")
+    start = time.monotonic()
     comfyui_base = comfyui_base or find_comfyui_base_url()
-    prompt_id = queue_prompt(comfyui_base, prompt)
-    history_entry = wait_for_history(comfyui_base, prompt_id)
+    history_entry = run_job(comfyui_base, prompt)
     image_item = find_output_image(history_entry)
     tmp_image_path = download_or_locate(comfyui_base, image_item, comfyui_output_dir)
     try:
@@ -831,86 +1058,92 @@ def generate_one_keyframe_attempt(role, prompt_text, dest_path, comfyui_base=Non
     finally:
         if tmp_image_path.parent == PIPELINE_DIR:
             tmp_image_path.unlink(missing_ok=True)
-    print(f"[generate_dream] <- keyframe '{role}' via local ComfyUI done in "
-          f"{time.time() - start:.1f}s", flush=True)
+    dream_step.record_picture(dest_path, by="local", prompt=prompt_text)
+    print(f"[generate_dream] <- {ROLE_NAMES[role]} via local ComfyUI done in "
+          f"{_took(time.monotonic() - start)}", flush=True)
     return dest_path
 
 
-def generate_one_keyframe_candidate(spec, role, prompt_text, dest_path, reference_path=None,
-                                     comfyui_base=None, comfyui_output_dir=None):
-    """Generates ONE keyframe image (no review/retry loop). Picks local
-    ComfyUI vs Gemini per config.json's kf_backend, the SAME 2x2 decision
-    generate_keyframes uses for a full render (see its own comment) --
-    never re-derives that choice independently, so an on-demand
-    regeneration can't drift from what an actual render would do for
-    this role. Writes directly to dest_path -- caller decides where that
-    is (a real Dream folder, or a staging location for a preview-before-
-    commit action).
-
-    reference_path: the picture to condition on (the caller picks it, see
-    dream_step.generate_keyframe_image_to_slot: the slot's own current
-    picture, else the first frame).
-
-    role == "first" with no reference_path: T2I from a blank placeholder
-    (local) or Gemini text-to-image (online), matching
-    try_online_first_frame's own online/local decision (per-Tale
-    first_frame_source=="online", or kf_backend's global force). Also
-    covers i2v's single frame -- same graph, same decision. With a
-    reference_path (regenerating a first frame that already exists): the
-    same local I2I or Gemini image-edit the other roles use, on that
-    picture, by the same online/local decision.
-
-    role in ("middle", "last"): reference_path is REQUIRED -- local I2I or
-    Gemini image-edit, whichever kf_backend calls for, never a blank
-    placeholder."""
-    comfyui_base = comfyui_base or find_comfyui_base_url()
-    kf_backend = dream_step.load_config().get("kf_backend", "all_local")
-
-    if role == "first" and reference_path is not None:
-        force_first_gemini = kf_backend in ("all_gemini", "first_gemini_rest_local")
-        if (force_first_gemini or spec.get("first_frame_source") == "online") and gemini_image.is_enabled():
-            return generate_one_keyframe_attempt(role, prompt_text, dest_path,
-                                                  gemini_reference_image_path=reference_path)
-        reference_filename = f"t2i_frame1_regen_{spec['number']}.png"
-        upload_image_to_comfyui(comfyui_base, reference_path, reference_filename)
-        return generate_one_keyframe_attempt(role, prompt_text, dest_path, comfyui_base, comfyui_output_dir,
-                                              reference_filename=reference_filename)
-
-    if role == "first":
-        force_first_gemini = kf_backend in ("all_gemini", "first_gemini_rest_local")
-        online_path = try_online_first_frame(spec, dest_path.parent, prompt_text, dest_path,
-                                              force=force_first_gemini)
-        if online_path is not None:
-            return online_path
-        blank_filename = f"t2i_blank_regen_{spec['number']}.png"
-        upload_image_to_comfyui(comfyui_base, PIPELINE_DIR / "blank_placeholder_512x896.png", blank_filename)
-        return generate_one_keyframe_attempt(role, prompt_text, dest_path, comfyui_base, comfyui_output_dir,
-                                              reference_filename=blank_filename)
-
-    if reference_path is None:
-        raise ValueError(f"generate_one_keyframe_candidate: role={role!r} requires reference_path")
-    use_gemini_for_rest = kf_backend in ("all_gemini", "first_local_rest_gemini")
-    if use_gemini_for_rest:
+def draw_from_reference(spec, role, prompt_text, dest_path, reference_path,
+                        comfyui_base=None, comfyui_output_dir=None):
+    """Draw a frame from its words plus an existing picture: local I2I or
+    Gemini image-edit, whichever is chosen for this role."""
+    if _by_gemini(spec, role):
         return generate_one_keyframe_attempt(role, prompt_text, dest_path,
                                               gemini_reference_image_path=reference_path)
-    reference_filename = f"t2i_frame1_regen_{spec['number']}.png"
+    comfyui_base = comfyui_base or find_comfyui_base_url()
+    reference_filename = f"t2i_frame1_{spec['number']}.png"
     upload_image_to_comfyui(comfyui_base, reference_path, reference_filename)
     return generate_one_keyframe_attempt(role, prompt_text, dest_path, comfyui_base, comfyui_output_dir,
                                           reference_filename=reference_filename)
 
 
+def generate_one_keyframe_candidate(spec, role, prompt_text, dest_path, reference_path=None,
+                                     comfyui_base=None, comfyui_output_dir=None):
+    """Generates ONE keyframe image for a human who is about to look at it
+    (no review/retry loop), with the same service an actual render would
+    use for this role. Writes directly to dest_path -- caller decides
+    where that is.
+
+    reference_path: the picture to condition on (the caller picks it, see
+    dream_step.generate_keyframe_image_to_slot: the slot's own current
+    picture, else the first frame). Only a first frame may do without.
+    i2v's single frame is a "first" too -- same graph, same decision."""
+    if reference_path is None:
+        if role != "first":
+            raise ValueError(f"generate_one_keyframe_candidate: role={role!r} requires reference_path")
+        return draw_first_from_prompt(spec, role, prompt_text, dest_path, comfyui_base, comfyui_output_dir)
+    return draw_from_reference(spec, role, prompt_text, dest_path, reference_path, comfyui_base, comfyui_output_dir)
+
+
+def _draw_checked(spec, role, dest_path, draw, check, tries=MAX_IMAGE_RETRIES + 1):
+    """Draw one picture and have the vision model check it, so a bad frame
+    gets caught and fixed here, BEFORE the expensive full video render
+    runs on top of it -- not after. A rejected one is drawn again with a
+    fresh seed, up to `tries` in all; the last is used whatever the check
+    says, since this signal isn't fully reliable and a human should make
+    the final call, not an infinite retry loop.
+
+    Nothing disappears unseen: rejected pictures go to the slot's earlier
+    pictures, and doubts about the one that is used are noted on it."""
+    for attempt in range(1, tries + 1):
+        draw()
+        passed, review_text = check()
+        # sanitize_review_text_for_log strips the model's own literal
+        # PASS/FAIL verdict word from the DISPLAYED text only (`passed`
+        # already came from the raw text) -- a bare "FAIL" sitting in a
+        # successful job's log reads as fatal when it was just this
+        # self-correcting loop doing its job.
+        shown = dream_step.sanitize_review_text_for_log(review_text)
+        print(f"[generate_dream] {ROLE_NAMES[role]}, try {attempt} of {tries}, vision review:\n{shown}", flush=True)
+        if passed is not False:  # True (passed) or None (couldn't check) -- accept
+            return dest_path
+        dream_step.note_picture(dest_path, f"The tool's own check had doubts: {shown}")
+        if attempt < tries:
+            print(f"[generate_dream] {ROLE_NAMES[role]} did not pass the check, drawing it again...", flush=True)
+            dream_step.keep_earlier_picture(spec["number"], role, dest_path)
+    print(f"[generate_dream] >>> {ROLE_NAMES[role]} is used although the check had doubts (see above). "
+          f"Look at it in Manage.", flush=True)
+    return dest_path
+
+
 def generate_keyframes(spec, keyframe_prompts, comfyui_base, comfyui_output_dir, dest_dir):
-    story_context = spec.get("positive_prompt")
-    """Auto-generate the three first/middle/last still images an fml2v
-    render needs, when the user hasn't dropped them in manually: T2I for
-    the first frame (conditioned on a blank placeholder image, since this
-    graph's reference-conditioning mechanism always expects SOME source
-    image), then I2I for the middle and last frames, BOTH conditioned on
-    that same first frame (not chained sequentially) -- keeps middle/last
+    """Draw whichever of the first/middle/last still images an fml2v
+    render needs and the Dream's folder doesn't have, as 1.png/2.png/3.png
+    (the names find_reference_images looks for). Returns all three paths.
+
+    A picture that is there is the one that is used (the human's rule,
+    2026-12-18: what is visible is what is used). Whether it still fits a
+    changed prompt is settled when that prompt is saved
+    (dream_step.write_row_keyframes), where the human can see it. This
+    function used to decide that itself, from a record of old prompts, and
+    could redraw a first frame the human had just chosen -- plus the
+    middle and last frames whenever the first changed.
+
+    The first frame comes from its words alone. The middle and last are
+    BOTH conditioned on that same first frame (not chained) -- keeps them
     anchored to one stable, good result instead of compounding drift
-    across a longer first->middle->last chain. Saves each result into the
-    Dream's own folder as 1.png/2.png/3.png (matching the manual-drop
-    convention find_reference_images looks for) and returns their paths.
+    across a longer first->middle->last chain.
 
     keyframe_prompts: {"first": "...", "middle": "...", "last": "..."} --
                        still-image descriptions of each beat's visual
@@ -930,240 +1163,64 @@ def generate_keyframes(spec, keyframe_prompts, comfyui_base, comfyui_output_dir,
                        [Y]" -- lead with the maintain/keep instruction,
                        then describe ONLY the pose/state change, never
                        re-describe the full scene from scratch.
-
-    Only regenerates a role whose prompt actually changed since the last
-    time this Dream's keyframes were generated (tracked in a small sidecar
-    file, _fml2v_keyframe_prompts.json, next to the images in dest_dir) --
-    a rework that only edits e.g. the "last" prompt reuses the existing
-    1.png/2.png untouched instead of re-running all three T2I/I2I passes.
-    If "first" itself changed, middle/last are also regenerated even if
-    their own prompt text didn't change, since they're conditioned on
-    first's actual pixel output, not just its prompt.
     """
-    sidecar_path = dest_dir / "_fml2v_keyframe_prompts.json"
-    previous_prompts = {}
-    if sidecar_path.exists():
-        try:
-            previous_prompts = json.loads(sidecar_path.read_text(encoding="utf-8"))
-        except Exception:
-            previous_prompts = {}
+    paths, missing = {}, []
+    for role, stem in (("first", "1"), ("middle", "2"), ("last", "3")):
+        # By name, not ".png": a chosen .jpg is a picture too.
+        there = sorted(p for p in dest_dir.glob(f"{stem}.*") if p.suffix.lower() in dream_step.IMAGE_EXTENSIONS)
+        paths[role] = there[0] if there else dest_dir / f"{stem}.png"
+        if not there:
+            missing.append(role)
+    if missing:
+        have = [r for r in paths if r not in missing]
+        print(f"[generate_dream] drawing {', '.join(ROLE_NAMES[r] for r in missing)}"
+              + (f"; keeping {', '.join(ROLE_NAMES[r] for r in have)} as they are" if have else ""), flush=True)
 
-    dest_paths = {"first": dest_dir / "1.png", "middle": dest_dir / "2.png", "last": dest_dir / "3.png"}
-
-    def role_changed(role):
-        # No sidecar entry for this role (e.g. bootstrapping on a Dream
-        # rendered before this sidecar existed) is NOT the same as "prompt
-        # changed" -- if the image is already on disk, trust it as-is and
-        # only regenerate when the sidecar actually recorded a DIFFERENT
-        # prompt, or the image file itself is missing.
-        if not dest_paths[role].exists():
-            return True
-        if role not in previous_prompts:
-            return False
-        return keyframe_prompts[role] != previous_prompts[role]
-
-    first_changed = role_changed("first")
-
-    def generate_one_attempt(role, reference_filename, dest_index):
-        return generate_one_keyframe_attempt(
-            role, keyframe_prompts[role], dest_dir / f"{dest_index}.png",
-            comfyui_base, comfyui_output_dir, reference_filename=reference_filename)
-
-    def generate_one_attempt_gemini(role, dest_index, reference_image_path):
-        return generate_one_keyframe_attempt(
-            role, keyframe_prompts[role], dest_dir / f"{dest_index}.png",
-            gemini_reference_image_path=reference_image_path)
-
-    def generate_one(role, reference_filename, dest_index, compare_against=None,
-                      gemini_reference_image_path=None):
-        """Generate one keyframe, reviewing it before accepting it --
-        retries (fresh random seed each time, same prompt) up to
-        MAX_IMAGE_RETRIES extra times if the review says it doesn't
-        match, so a bad frame gets caught and fixed here, BEFORE the
-        expensive full video render runs on top of it -- not after.
-
-        compare_against: (reference_path, reference_role) for a pairwise
-        comparison against that specific frame (used for middle/last,
-        checked against first) -- confirmed more reliable than either a
-        vague multi-image consistency question or a self-only check,
-        since it catches things like an artificially widened fence gap
-        that only shows up when directly compared to the reference frame.
-        Omit for 'first' itself, which has nothing to compare against yet.
-
-        gemini_reference_image_path: when given, generates via
-        generate_one_attempt_gemini (a real billed Gemini image-edit
-        call) instead of the local ComfyUI I2I pass -- see
-        kf_middle_last_backend."""
-        last_path = None
-        for attempt in range(1, MAX_IMAGE_RETRIES + 2):
-            path = (generate_one_attempt_gemini(role, dest_index, gemini_reference_image_path)
-                    if gemini_reference_image_path is not None
-                    else generate_one_attempt(role, reference_filename, dest_index))
-            if compare_against:
-                ref_path, ref_role = compare_against
-                passed, review_text = review_keyframe_pair(
-                    ref_path, ref_role, path, role, keyframe_prompts[role],
-                    story_context=story_context)
-            else:
-                passed, review_text = review_image_against_description(path, keyframe_prompts[role])
-            # sanitize_review_text_for_log strips the model's own literal
-            # PASS/FAIL verdict word from the DISPLAYED text only (the
-            # `passed` boolean above, used for the actual retry decision,
-            # already came from the raw, unsanitized text) -- an attempt
-            # that gets retried and then succeeds means the job overall is
-            # fine, and a bare "FAIL" sitting in a successful job's log
-            # reads as fatal when it was just this self-correcting loop
-            # doing its job.
-            print(f"[generate_dream] keyframe '{role}' attempt {attempt}/"
-                  f"{MAX_IMAGE_RETRIES + 1} vision review:\n"
-                  f"{dream_step.sanitize_review_text_for_log(review_text)}", flush=True)
-            last_path = path
-            if passed is not False:  # True (passed) or None (couldn't check) -- accept
-                return path
-            print(f"[generate_dream] '{role}' keyframe failed review, "
-                  f"{'retrying with a fresh seed' if attempt <= MAX_IMAGE_RETRIES else 'out of retries'}...",
-                  flush=True)
-        print(f"[generate_dream] >>> '{role}' keyframe still failed review after "
-              f"{MAX_IMAGE_RETRIES + 1} attempts -- proceeding with the last attempt "
-              f"anyway (see review text above), since this signal isn't fully "
-              f"reliable and a human/agent should make the final call, not an "
-              f"infinite retry loop.", flush=True)
-        return last_path
-
-    # kf_backend is a pipeline-wide 2x2 choice -- first frame
-    # and middle/last are each independently local or Gemini:
-    #   "all_local" (default, cheapest): unchanged -- first respects this
-    #     Tale's OWN first_frame_source=="online" toggle (may still be
-    #     Gemini-seeded per-Tale); middle/last always local I2I.
-    #   "all_gemini": first ALWAYS via Gemini (force=True, ignoring this
-    #     Tale's own first_frame_source), middle/last always Gemini edit.
-    #   "first_local_rest_gemini": first respects the per-Tale toggle
-    #     same as all_local; middle/last always Gemini edit.
-    #   "first_gemini_rest_local": first ALWAYS via Gemini (force=True);
-    #     middle/last always local I2I, conditioned on that Gemini first
-    #     frame same as any other first-frame image.
-    kf_backend = dream_step.load_config().get("kf_backend", "all_local")
-    force_first_gemini = kf_backend in ("all_gemini", "first_gemini_rest_local")
-    use_gemini_for_rest = kf_backend in ("all_gemini", "first_local_rest_gemini")
-
-    if first_changed:
-        first_path = try_online_first_frame(spec, dest_dir, keyframe_prompts["first"],
-                                             dest_paths["first"], force=force_first_gemini)
-        if first_path is None:
-            blank_filename = f"t2i_blank_{spec['number']}.png"
-            upload_image_to_comfyui(comfyui_base, PIPELINE_DIR / "blank_placeholder_512x896.png", blank_filename)
-            first_path = generate_one("first", blank_filename, 1)
-    else:
-        first_path = dest_paths["first"]
-
-    # Middle/last both reference the first frame's actual result, not the
-    # blank placeholder or each other -- upload it under a fresh filename
-    # so both LoadImage calls pick it up. Skipped entirely when both
-    # roles are Gemini-generated -- nothing local ever reads this upload
-    # in that case.
-    first_reference_filename = f"t2i_frame1_{spec['number']}.png"
-    if not use_gemini_for_rest:
-        upload_image_to_comfyui(comfyui_base, first_path, first_reference_filename)
-
-    if first_changed or role_changed("middle"):
-        middle_path = generate_one("middle", first_reference_filename, 2,
-                                    compare_against=(first_path, "first"),
-                                    gemini_reference_image_path=first_path if use_gemini_for_rest else None)
-    else:
-        middle_path = dest_paths["middle"]
-
-    if first_changed or role_changed("last"):
-        # Reviewed against MIDDLE, not first (unlike middle's own review
-        # just above, and unlike the actual I2I generation a few lines up,
-        # which still conditions both middle AND last on first -- kept
-        # that way deliberately, see this function's docstring on
-        # compounding generation drift). The review's job is different:
-        # it's protecting the video's actual transitions, which run
-        # first->middle->last IN ORDER, so what matters for a smooth
-        # middle->last cut is whether THOSE TWO agree with each other --
-        # last matching first fine while drifting from middle would still
-        # produce a jarring cut the old first-anchored review had no way
-        # to catch.
-        last_path = generate_one("last", first_reference_filename, 3,
-                                  compare_against=(middle_path, "middle"),
-                                  gemini_reference_image_path=first_path if use_gemini_for_rest else None)
-    else:
-        last_path = dest_paths["last"]
-
-    sidecar_path.write_text(json.dumps(keyframe_prompts, indent=2), encoding="utf-8")
-    return {"first": first_path, "middle": middle_path, "last": last_path}
+    if "first" in missing:
+        # One try with Gemini, which is billed per picture; its result is
+        # used with a note rather than thrown away.
+        by_gemini = dream_step.picture_service(spec, "first") == "gemini"
+        _draw_checked(
+            spec, "first", paths["first"],
+            lambda: draw_first_from_prompt(spec, "first", keyframe_prompts["first"], paths["first"],
+                                           comfyui_base, comfyui_output_dir),
+            lambda: review_image_against_description(paths["first"], keyframe_prompts["first"]),
+            **({"tries": 1} if by_gemini else {}))
+    # Middle is checked against first. Last is checked against MIDDLE,
+    # although it is drawn from first: the check protects the video's
+    # actual transitions, which run first->middle->last IN ORDER, so what
+    # matters for a smooth middle->last cut is whether THOSE TWO agree. A
+    # comparison with a specific frame is confirmed more reliable than a
+    # vague consistency question or a self-only check: it catches things
+    # like an artificially widened fence gap.
+    for role, compared_to in (("middle", "first"), ("last", "middle")):
+        if role in missing:
+            _draw_checked(
+                spec, role, paths[role],
+                lambda: draw_from_reference(spec, role, keyframe_prompts[role], paths[role], paths["first"],
+                                            comfyui_base, comfyui_output_dir),
+                lambda: review_keyframe_pair(paths[compared_to], compared_to, paths[role], role,
+                                             keyframe_prompts[role], story_context=spec.get("positive_prompt")))
+    return paths
 
 
 def generate_i2v_first_frame(spec, prompt_text, comfyui_base, comfyui_output_dir, dest_dir):
-    """Auto-generate the single still image an i2v render needs, when the
-    spec has no usable image_path yet. Same T2I-from-blank-placeholder
-    mechanism generate_keyframes uses for fml2v's first frame -- reused
-    here rather than duplicated, since it's the same graph and the same
-    "no source image exists yet" problem for a single frame instead of
-    three. Saves as 1.png in the Dream's own folder (matching the
-    manual-drop convention find_reference_images looks for) and returns
-    the path.
+    """Draw the single still image an i2v render needs, when the spec has
+    no usable image_path yet: the same thing as fml2v's first frame. Saves
+    as 1.png in the Dream's own folder and returns the path.
 
     prompt_text: a still-image description of the opening frame (what
     the animal/scene looks like before the i2v animation starts) -- NOT
     positive_prompt (that describes the ANIMATION, used separately for
     the actual video render once this image exists).
     """
-    workflow_cfg, template = load_workflow_template("t2i_i2i")
-
-    # kf_backend's "force Gemini for the first frame" options apply here
-    # too -- i2v has no middle/last, but this IS that workflow's
-    # equivalent single "first frame" decision. See generate_keyframes'
-    # own comment for the full 2x2 explanation.
-    force_first_gemini = dream_step.load_config().get("kf_backend", "all_local") in (
-        "all_gemini", "first_gemini_rest_local")
-    online_path = try_online_first_frame(spec, dest_dir, prompt_text, dest_dir / "1.png",
-                                          force=force_first_gemini)
-    if online_path is not None:
-        return online_path
-
-    blank_filename = f"t2i_blank_i2v_{spec['number']}.png"
-    upload_image_to_comfyui(comfyui_base, PIPELINE_DIR / "blank_placeholder_512x896.png", blank_filename)
-
-    def attempt():
-        prompt, _ = build_prompt(
-            template, workflow_cfg, prompt_text, None,
-            randomize_seeds=True, image_filename=blank_filename)
-        print("[generate_dream] stage: t2i (i2v first frame)", flush=True)
-        prompt_id = queue_prompt(comfyui_base, prompt)
-        history_entry = wait_for_history(comfyui_base, prompt_id)
-        image_item = find_output_image(history_entry)
-        tmp_image_path = download_or_locate(comfyui_base, image_item, comfyui_output_dir)
-        dest_path = dest_dir / "1.png"
-        try:
-            shutil.copy2(tmp_image_path, dest_path)
-        finally:
-            if tmp_image_path.parent == PIPELINE_DIR:
-                tmp_image_path.unlink(missing_ok=True)
-        return dest_path
-
-    # Review against the intended description before accepting, same as
-    # fml2v's keyframes -- catch a bad frame here, before the expensive
-    # full video render runs on top of it.
-    last_path = None
-    for n in range(1, MAX_IMAGE_RETRIES + 2):
-        last_path = attempt()
-        passed, review_text = review_image_against_description(last_path, prompt_text)
-        # See the identical comment in generate_keyframes -- display-only
-        # sanitizing, the retry decision above already used the raw text.
-        print(f"[generate_dream] i2v first-frame attempt {n}/{MAX_IMAGE_RETRIES + 1} "
-              f"vision review:\n{dream_step.sanitize_review_text_for_log(review_text)}", flush=True)
-        if passed is not False:
-            return last_path
-        print(f"[generate_dream] first frame failed review, "
-              f"{'retrying with a fresh seed' if n <= MAX_IMAGE_RETRIES else 'out of retries'}...",
-              flush=True)
-    print(f"[generate_dream] >>> first frame still failed review after "
-          f"{MAX_IMAGE_RETRIES + 1} attempts -- proceeding with the last attempt "
-          f"anyway (see review text above), since this signal isn't fully reliable "
-          f"and a human/agent should make the final call, not an infinite retry loop.",
-          flush=True)
-    return last_path
+    dest_path = dest_dir / "1.png"
+    by_gemini = dream_step.picture_service(spec, "first") == "gemini"
+    return _draw_checked(
+        spec, "first", dest_path,
+        lambda: draw_first_from_prompt(spec, "first", prompt_text, dest_path, comfyui_base, comfyui_output_dir),
+        lambda: review_image_against_description(dest_path, prompt_text),
+        **({"tries": 1} if by_gemini else {}))
 
 
 def ffprobe_check(path):
@@ -1251,11 +1308,16 @@ def run_once(spec, template, workflow_cfg, comfyui_base, comfyui_output_dir, see
         negative_prompt if negative_prompt is not None else spec["negative_prompt"],
         seeds, randomize_seeds, image_filename=image_filename, image_filenames=image_filenames,
         guide_strengths=guide_strengths)
-    prompt_id = queue_prompt(comfyui_base, prompt)
-    history_entry = wait_for_history(comfyui_base, prompt_id)
+    print(f"[generate_dream] seeds: {', '.join(map(str, used_seeds))}", flush=True)
+    history_entry = run_job(comfyui_base, prompt)
     video_item = find_output_video(history_entry)
     tmp_video_path = download_or_locate(comfyui_base, video_item, comfyui_output_dir)
-    duration = ffprobe_check(tmp_video_path)
+    try:
+        duration = ffprobe_check(tmp_video_path)
+    except RuntimeError as e:
+        if tmp_video_path.parent == PIPELINE_DIR:
+            tmp_video_path.unlink(missing_ok=True)
+        raise UnusableVideo(f"the finished video can't be used: {e}")
     return tmp_video_path, duration, used_seeds
 
 
@@ -1303,14 +1365,33 @@ def run_test_render(graph_path, wiring, comfyui_output_dir, test_image_paths=Non
     prompt, used_seeds = build_prompt(
         template, wiring, TEST_RENDER_POSITIVE_PROMPT, TEST_RENDER_NEGATIVE_PROMPT,
         randomize_seeds=True, image_filename=image_filename, image_filenames=image_filenames)
-    prompt_id = queue_prompt(comfyui_base, prompt)
-    history_entry = wait_for_history(comfyui_base, prompt_id)
+    history_entry = run_job(comfyui_base, prompt)
     video_item = find_output_video(history_entry)
     tmp_video_path = download_or_locate(comfyui_base, video_item, comfyui_output_dir)
     return tmp_video_path, used_seeds
 
 
 def main():
+    """Render one spec. Always ends with one line of JSON saying how it
+    went; whatever goes wrong, "error" holds the reason in words
+    (dream_step.run_render shows it to the human)."""
+    global PATIENCE_S
+    PATIENCE_S = RENDER_PATIENCE_S
+    result = {"ok": False, "path": None, "duration": None, "error": None}
+    try:
+        _render(_parse_args(), result)
+    except (ComfyUINotAnswering, JobStopped, PictureFailed) as e:
+        result.update(error=str(e), comfyui_down=isinstance(e, ComfyUINotAnswering))
+    except SystemExit as e:  # the spec itself needs fixing; the text says how
+        result["error"] = str(e)
+    except Exception as e:
+        traceback.print_exc(file=sys.stdout)
+        result["error"] = str(e) if isinstance(e, RuntimeError) else f"{type(e).__name__}: {e}"
+    print(json.dumps(result), flush=True)
+    sys.exit(0 if result["ok"] else 1)
+
+
+def _parse_args():
     ap = argparse.ArgumentParser()
     ap.add_argument("--spec", required=True)
     ap.add_argument("--workflow", choices=sorted(WORKFLOWS), default=None,
@@ -1329,8 +1410,10 @@ def main():
                           "when ComfyUI is on a different machine/container -- "
                           "download_or_locate() already falls back to HTTP over the "
                           "network in that case, so no default path is needed.")
-    args = ap.parse_args()
+    return ap.parse_args()
 
+
+def _render(args, result):
     global DREAMS_DIR, INDEX_PATH
     spec_path = Path(args.spec).resolve()
     DREAMS_DIR = spec_path.parent.parent  # spec lives in <project>/_data/, output goes in <project>/
@@ -1369,14 +1452,7 @@ def main():
     dest_mp4 = dest_dir / f"{folder_name_safe}.mp4"
     dest_txt = dest_dir / f"{folder_name_safe}.txt"
 
-    result = {"ok": False, "path": None, "duration": None, "error": None}
-    last_error = None
-    try:
-        comfyui_base = find_comfyui_base_url()
-    except Exception as e:
-        result["error"] = str(e)
-        print(json.dumps(result))
-        sys.exit(1)
+    comfyui_base = find_comfyui_base_url()
 
     is_i2v = bool(workflow_cfg.get("image_node"))
     is_fml2v = bool(workflow_cfg.get("image_nodes"))
@@ -1516,17 +1592,15 @@ def main():
             fml2v_image_filenames[role] = dest_filename
         fml2v_guide_strengths = spec.get("fml2v_guide_strengths")
 
+    reroll = False
+    failures = []
     for attempt in range(1, MAX_ATTEMPTS + 1):
+        started = time.monotonic()
         try:
-            # Only reuse the requested seeds on the first attempt; a retry
-            # exists because something failed, so re-roll rather than repeat it.
-            # (Without randomize on a retry, build_prompt fell back to the
-            # graph's saved seeds -- a repeat of a fixed pair, not a re-roll.)
-            attempt_seeds = seeds if attempt == 1 else None
-            print(f"[generate_dream] stage: {workflow_name} (video)", flush=True)
+            set_stage(f"{workflow_name} (video)")
             tmp_video_path, duration, used_seeds = run_once(
                 spec, template, workflow_cfg, comfyui_base, args.comfyui_output_dir,
-                attempt_seeds, args.randomize_seeds or attempt > 1,
+                None if reroll else seeds, args.randomize_seeds or reroll,
                 image_filename=i2v_image_filename, image_filenames=fml2v_image_filenames,
                 guide_strengths=fml2v_guide_strengths)
             try:
@@ -1542,18 +1616,24 @@ def main():
             update_index(spec, folder_name_safe, workflow_name, used_seeds)
             result.update({"ok": True, "path": str(dest_mp4), "duration": duration,
                            "attempt": attempt, "workflow": workflow_name, "seeds": used_seeds})
-            break
+            return
+        except (ComfyUINotAnswering, JobStopped):
+            raise  # waited long enough already / the human's own choice
         except Exception as e:
-            last_error = f"attempt {attempt}: {e}"
-            continue
-    else:
-        result["error"] = last_error
-
-    if not result["ok"] and result["error"] is None:
-        result["error"] = last_error
-
-    print(json.dumps(result))
-    sys.exit(0 if result["ok"] else 1)
+            # Every try's reason goes in the log the moment it fails: the
+            # next try may work, and then nobody would ever learn why the
+            # first one didn't (#143, December 2026).
+            failures.append(str(e) or type(e).__name__)
+            print(f"[generate_dream] >>> try {attempt} of {MAX_ATTEMPTS} failed after "
+                  f"{_took(time.monotonic() - started)}: {failures[-1]}", flush=True)
+            # New seeds only help when a video came out wrong. An error in
+            # ComfyUI (out of memory, say) is not the seeds' doing, and the
+            # human asked for these seeds.
+            reroll = isinstance(e, UnusableVideo)
+            if attempt < MAX_ATTEMPTS:
+                print(f"[generate_dream] trying again with {'new' if reroll else 'the same'} seeds...", flush=True)
+    result["error"] = (f"both tries failed: {failures[0]}" if len(set(failures)) == 1 else
+                       "; ".join(f"try {i} failed: {why}" for i, why in enumerate(failures, 1)))
 
 
 if __name__ == "__main__":

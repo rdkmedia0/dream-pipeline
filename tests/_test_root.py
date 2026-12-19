@@ -16,6 +16,21 @@ ROOT = Path(os.environ.setdefault("DREAM_PIPELINE_TEST_ROOT", tempfile.mkdtemp(p
 os.environ["DREAM_PIPELINE_CONFIG_DIR"] = str(ROOT / "config")
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "_pipeline"))
 
+# Every test's config points its services at port 9, where nothing listens.
+# Windows takes two seconds to find that out, for each call; here it is
+# refused at once, with the same error.
+import socket
+_connect = socket.create_connection
+
+
+def _refuse_at_once(address, *args, **kwargs):
+    if address[1] == 9:
+        raise ConnectionRefusedError("nothing listens on port 9")
+    return _connect(address, *args, **kwargs)
+
+
+socket.create_connection = _refuse_at_once
+
 # generate_dream imports PyAV at the top, only to read rendered videos,
 # which no test does. A stand-in lets the tests run where PyAV isn't
 # installed.
