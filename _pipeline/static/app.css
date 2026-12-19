@@ -227,6 +227,20 @@ button.pl-btn.pl-on, button.pl-btn[aria-pressed="true"] { color: #8ab4f8; }
 button.pl-btn:disabled { opacity: 0.3; }
 button.pl-btn:focus-visible { outline: 2px solid #8ab4f8; outline-offset: 1px; }
 @media (hover: hover) and (pointer: fine) { button.pl-btn:hover { background: rgba(255,255,255,0.12); } button.pl-btn.pl-play:hover { background: #e6e8ec; } }
+/* Mute sits in the time row: an eighth 44 px button does not fit the bar on
+   a phone. 36 px keeps that row low. A phone has its own volume buttons, so
+   the volume slider is for a mouse only, and opens upright above the speaker
+   on hover or focus: in the 290 px side panel a slider in the row left the
+   scrubber 34 px wide. */
+.pl-sound { position: relative; display: inline-flex; margin-right: -0.3rem; }
+.pl-scrub-row button.pl-btn.pl-mute { width: 36px; height: 36px; min-width: 36px; min-height: 36px; }
+.pl-volume {
+  display: none; position: absolute; bottom: 100%; left: 50%; transform: translateX(-50%); z-index: 7;
+  width: 32px; height: 104px; min-height: 0; margin: 0; padding: 10px 0; box-sizing: border-box;
+  background: rgba(16,18,22,0.95); border: 0; border-radius: 8px;
+  writing-mode: vertical-lr; direction: rtl; accent-color: #8ab4f8; cursor: pointer;
+}
+@media (hover: hover) and (pointer: fine) { .pl-sound:hover .pl-volume, .pl-sound:focus-within .pl-volume { display: block; } }
 /* With a mouse 36 px is enough, and the side panel is about 290 px wide:
    seven 44 px buttons pushed full screen off its edge. */
 @media (pointer: fine) {

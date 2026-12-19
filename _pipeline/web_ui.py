@@ -2994,7 +2994,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.5.0</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.5.1</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row">
     <button onclick="openHelp()">Help</button>
@@ -3040,11 +3040,11 @@ function setTheme(name) {
 
 const app = document.getElementById('app');
 const sidebar = document.getElementById('sidebar');
-// player: speed and loop carry over from one video to the next, so a
-// review pass at half speed stays at half speed. noteOpen: the note box
+// player: speed, loop and sound carry over from one video to the next, so a
+// review pass at half speed (or muted) stays that way. noteOpen: the note box
 // under the video (the player's Note button), closed again on every new video.
 let state = { project: null, status: null, videos: [], fsFeedbackReview: null,
-              player: { rate: 1, loop: true }, noteOpen: false };
+              player: { rate: 1, loop: true, muted: false, volume: 1 }, noteOpen: false };
 
 async function api(method, path, body) {
   const opts = { method };
@@ -5288,6 +5288,8 @@ const PL_ICON = {
   up: PL_SVG('<path d="m18 15-6-6-6 6"/>'),
   down: PL_SVG('<path d="m6 9 6 6 6-6"/>'),
   close: PL_SVG('<path d="M18 6 6 18"/><path d="m6 6 12 12"/>'),
+  sound: PL_SVG('<path d="M11 5 6 9H2v6h4l5 4z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M19 5a10 10 0 0 1 0 14"/>'),
+  muted: PL_SVG('<path d="M11 5 6 9H2v6h4l5 4z"/><path d="m22 9-6 6"/><path d="m16 9 6 6"/>'),
 };
 
 // "0:14.2" -- tenths, since two frames 1/24 s apart must not read the same.
@@ -5306,7 +5308,9 @@ function bindPlayer() {
     video.dataset.bound = '1';
     video.defaultPlaybackRate = video.playbackRate = state.player.rate;
     video.loop = state.player.loop;
-    for (const e of ['timeupdate', 'seeked', 'loadedmetadata', 'durationchange']) video.addEventListener(e, syncPlayerBar);
+    video.muted = state.player.muted;
+    video.volume = state.player.volume;
+    for (const e of ['timeupdate', 'seeked', 'loadedmetadata', 'durationchange', 'volumechange']) video.addEventListener(e, syncPlayerBar);
     video.addEventListener('play', () => { syncPlayerBar(); pokePlayer(); });
     video.addEventListener('pause', () => { syncPlayerBar(); pokePlayer(); });
   }
@@ -5338,6 +5342,15 @@ function syncPlayerBar() {
   if (rate) { rate.innerHTML = PLAYER_RATE_LABEL[state.player.rate]; rate.classList.toggle('pl-on', state.player.rate !== 1); }
   const loop = document.getElementById('pl-loop');
   if (loop) loop.setAttribute('aria-pressed', String(state.player.loop));
+  const silent = video.muted || video.volume === 0;
+  const mute = document.getElementById('pl-mute');
+  if (mute) {
+    mute.innerHTML = silent ? PL_ICON.muted : PL_ICON.sound;
+    mute.setAttribute('aria-label', silent ? 'Sound on' : 'Mute');
+    mute.title = `${silent ? 'Sound on' : 'Mute'} (M)`;
+  }
+  const volume = document.getElementById('pl-volume');
+  if (volume && document.activeElement !== volume) volume.value = String(silent ? 0 : video.volume);
   const full = document.getElementById('pl-full');
   if (full) {
     const isFull = isPlayerFull(wrap);
@@ -5383,6 +5396,21 @@ function cyclePlayerRate() {
   if (video) video.defaultPlaybackRate = video.playbackRate = state.player.rate;
   syncPlayerBar();
 }
+// Unmuting at volume 0 would still be silent, so it comes back at full.
+function togglePlayerMute() {
+  state.player.muted = !state.player.muted;
+  if (!state.player.muted && state.player.volume === 0) state.player.volume = 1;
+  const video = playerVideo();
+  if (video) { video.muted = state.player.muted; video.volume = state.player.volume; }
+  syncPlayerBar();
+}
+function setPlayerVolume(value) {
+  state.player.volume = value;
+  state.player.muted = value === 0;
+  const video = playerVideo();
+  if (video) { video.volume = value; video.muted = state.player.muted; }
+  syncPlayerBar();
+}
 function togglePlayerLoop() {
   state.player.loop = !state.player.loop;
   const video = playerVideo();
@@ -5422,7 +5450,7 @@ const PLAYER_KEYS = {
   j: () => stepPlayer(-1), l: () => stepPlayer(1),
   arrowup: () => playAdjacentVideo(-1), arrowdown: () => playAdjacentVideo(1),
   f: () => (isPlayerFull(document.getElementById('player-fs-wrap')) ? exitPlayerFull() : enterPlayerFull()),
-  n: openPlayerNote,
+  n: openPlayerNote, m: togglePlayerMute,
 };
 function onPlayerKeydown(ev) {
   if (!ev.target.closest || !ev.target.closest('#player-fs-wrap')) return;
@@ -5514,6 +5542,10 @@ function buildFsOverlayHtml() {
           <input type="range" id="pl-range" min="0" max="0" step="${(1 / PLAYER_FPS).toFixed(4)}" value="0" aria-label="Position in the video">
         </div>
         <span class="pl-dur" id="pl-dur"></span>
+        <span class="pl-sound">
+          <button type="button" class="pl-btn pl-mute" id="pl-mute" data-action="pl-mute" aria-label="Mute">${PL_ICON.sound}</button>
+          <input type="range" class="pl-volume" id="pl-volume" min="0" max="1" step="0.05" value="1" aria-label="Volume">
+        </span>
       </div>
       <div class="pl-buttons">
         <div class="pl-group">
@@ -5963,6 +5995,7 @@ sidebar.addEventListener('click', (ev) => {
     else if (action === 'pl-fwd') { stepPlayer(1 / PLAYER_FPS); pokePlayer(); }
     else if (action === 'pl-rate') { cyclePlayerRate(); pokePlayer(); }
     else if (action === 'pl-loop') { togglePlayerLoop(); pokePlayer(); }
+    else if (action === 'pl-mute') { togglePlayerMute(); pokePlayer(); }
     else if (action === 'pl-note') openPlayerNote();
     else if (action === 'pl-note-cancel') closePlayerNote();
     else if (action === 'pl-full') { if (isPlayerFull(document.getElementById('player-fs-wrap'))) exitPlayerFull(); else enterPlayerFull(); }
@@ -5993,6 +6026,7 @@ sidebar.addEventListener('pointerup', onPlayerPointerUp);
 sidebar.addEventListener('pointermove', (ev) => { if (ev.pointerType === 'mouse' && ev.target.closest('#player-fs-wrap.is-full, #player-fs-wrap:fullscreen')) pokePlayer(); });
 
 sidebar.addEventListener('input', (ev) => {
+  if (ev.target.id === 'pl-volume') { setPlayerVolume(Number(ev.target.value)); pokePlayer(); return; }
   if (ev.target.id === 'pl-range') {
     const video = playerVideo();
     if (video) video.currentTime = Number(ev.target.value);

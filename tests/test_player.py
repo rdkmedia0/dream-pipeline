@@ -73,6 +73,20 @@ class PlayerTest(unittest.TestCase):
         poke = function_body("pokePlayer")
         self.assertIn("isPlayerFull(w) && !v.paused && !state.noteOpen", poke)
 
+    def test_sound_can_be_muted_and_stays_as_chosen(self):
+        """Missing in 1.5.0: the browser's bar had the only volume control."""
+        bar = PAGE[PAGE.index('<div class="pl-bar">'):PAGE.index("// The note box: opened by the bar's Note button")]
+        self.assertIn('data-action="pl-mute"', bar)
+        self.assertIn('id="pl-volume"', bar)
+        bind = function_body("bindPlayer")
+        self.assertIn("video.muted = state.player.muted", bind)
+        self.assertIn("'volumechange'", bind)
+        self.assertIn("m: togglePlayerMute", PAGE)
+
+    def test_unmuting_at_zero_volume_is_not_silent(self):
+        self.assertIn("if (!state.player.muted && state.player.volume === 0) state.player.volume = 1;",
+                      function_body("togglePlayerMute"))
+
     def test_a_note_starts_with_its_moment(self):
         self.assertIn("`At ${fmtPlayerTime(t)} (frame ${playerFrame(t)}): `", function_body("openPlayerNote"))
 
