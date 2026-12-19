@@ -101,4 +101,6 @@ footer { color: var(--muted-fg); font-size: 0.82rem; padding: 2rem 0 4rem; borde
   .shell { flex-direction: column; }
   nav.toc { position: relative; width: 100%; flex: none; height: auto; border-right: none; border-bottom: 1px solid var(--border-soft); }
   main { padding: 1.5rem 1.2rem; }
+  table { display: block; overflow-x: auto; }  /* or the widest one makes the whole page that wide */
+  code { overflow-wrap: anywhere; }
 }

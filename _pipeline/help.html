@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Dream Pipeline — Help</title>
 <link rel="stylesheet" href="/static/theme.css">
 <link rel="stylesheet" href="/static/help.css">
@@ -56,6 +56,12 @@
            key in Settings, creative writing, vision QC, and/or keyframe generation can use
            Google's real API instead, at whatever per-role granularity you choose.</p>
       </div>
+      <h3>On a phone</h3>
+      <p>The same tool, laid out for one hand. The bar at the bottom switches between
+         <b>Project</b> (Creative, Manage, Upload, Analytics), <b>Videos</b> and <b>Chat</b>. In Manage
+         every Tale is a card: tap it to open its fields and pictures. Render and Save text stay in
+         reach above the bar. Tap any <b>?</b> or status pill to read its note. Setting the graph type
+         for many rows at once, and filtering by anything but the title, need a wider window.</p>
     </section>
 
     <section id="first-run">
@@ -63,7 +69,7 @@
       <ol>
         <li>Start the web UI (the desktop shortcut, or <code>python dream_step.py --web</code>
             from <code>_pipeline/</code>).</li>
-        <li>Open <strong>⚙ Settings</strong> (top right) and confirm the Ollama and ComfyUI URLs
+        <li>Open <strong>Settings</strong> (top right) and confirm the Ollama and ComfyUI URLs
             point at your actual instances — defaults assume both are running on this machine.</li>
         <li>Click <strong>Refresh models from Ollama URL</strong> and pick a Creative model and
             Vision model from what's actually installed.</li>
@@ -168,6 +174,8 @@
       <ul>
         <li><strong>Auto-generate missing content</strong> — shown while any selected row still has a blank field. Writes spec/keyframe content for those rows (fields already filled in stay exactly as-is). Never renders anything, and the table refreshes afterward so you can review the result.</li>
         <li><strong>Render video</strong> — shown once every selected row is fully filled in. The separate, explicit render step: renders for the first time, or re-renders (overwriting the current file) if one already exists. Always asks for confirmation.
+            When it replaces a video, the question has a tick, <strong>Keep the current video in
+            reserve</strong> (see <em>Reserve</em> under Video review).
             A re-render reuses the current video's random seeds, so what you changed (a word, a weight, a
             picture) is the only difference between two takes. Tick <strong>New seed</strong> next to
             Verbose for new seeds when the motion itself needs to change; the tick applies to that one
@@ -236,6 +244,22 @@
          tool's list of rendered videos with what is really in Active and Reviewed, and on your OK
          fixes lines with no video and videos with no line. It never changes a line that records an
          upload.</p>
+      <h3>Reserve: going back to an earlier video</h3>
+      <p>When a re-render replaces a video, the old one can be kept in reserve. The question before
+         the render has the tick, on by default. The old video goes into the reserve only when the
+         new one has succeeded, so a failed render changes nothing.</p>
+      <p>The kept videos are listed under the player. <strong>Play</strong> shows one without changing
+         anything. <strong>Restore</strong> makes it the current video again and puts its script,
+         pictures, weights and seeds back into Manage, so the next render carries on from it. The
+         video it replaces takes its place in the reserve, so you can switch back. Title, description
+         and tags stay as they are now. <strong>Remove</strong> deletes one for good.</p>
+      <p>Each Tale keeps 3 earlier videos. Change that under <strong>Settings → Reserve</strong>; 0 turns
+         it off. When the reserve is full, the one that has been there longest makes room, and the
+         question before the render says which one that is. Renders started from feedback or the chat
+         don't ask: they keep the current video while there is room and never push one out.</p>
+      <p>A video rendered before version 1.3.0 comes back with its script and seeds, but not with its
+         pictures and weights, because the tool did not store those with the video then. A Tale that
+         is already on YouTube can't be restored.</p>
       <h3>Review mode &amp; feedback</h3>
       <p>Toggling <strong>Review mode</strong> on shows a feedback box under the video — off by
          default so it doesn't take up space during ordinary viewing, and it stays on as you step

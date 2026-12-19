@@ -338,6 +338,10 @@ DEFAULT_CONFIG = {
     # would add a decision with no real payoff.
     "gemini_text_model": None,
     "gemini_vision_model": None,
+    # How many earlier videos of one Tale are kept when a re-render
+    # replaces it (see the reserve functions, stage_reserve onwards).
+    # 0 turns the reserve off.
+    "reserve_limit": 3,
     # Render output size/duration lives in per-project CREATIVE.md
     # (Duration:/Resolution: lines, see project_render_settings())
     # since it's genuinely a per-channel decision, not pipeline-wide.
@@ -4547,8 +4551,10 @@ def list_media_folders(project_name):
                 "number": number,
                 "title": title,
                 "video_file": video_file,
+                "rendered_at": _rendered_at(folder / video_file) if video_file else None,
                 "number_owner": number_owner(number, folder.name) if number is not None else None,
                 "seeds": seeds_by_folder.get(folder.name),
+                "reserve": list_reserve(folder),
             })
     entries.sort(key=lambda e: (e["number"] is None, e["number"] or 0, e["title"]))
     return entries
@@ -5032,6 +5038,253 @@ def delete_media_folder(folder_name, location):
         _write_index(kept)
 
 
+# --- Reserve: earlier videos of a Tale, kept for a Restore ---------------
+#
+# A re-render replaces the video for good, and an earlier take is often
+# the better one (#144, December 2026: 37 takes, several wanted back with
+# no way to load them). Each kept take lives INSIDE the video's own
+# folder, in reserve/<id>/, so Move, Rename, Renumber and Delete carry it
+# along with no code of their own. It holds the video, its .txt, and what
+# it was made from.
+#
+# "What it was made from" needs its own record, made_with/, written at
+# every successful render: by the time a human re-renders, the script and
+# pictures in Manage have already been edited for the NEXT take, so
+# copying those would pair the old video with the new take's script.
+
+RESERVE_DIR = "reserve"
+MADE_WITH_DIR = "made_with"
+_RESERVE_ID = re.compile(r"^\d{8}T\d{6}Z(-\d+)?$")
+
+
+def _is_render_input(field):
+    """Spec fields that decide what a video looks and sounds like. The
+    others (title, premise, description, tags) describe the Tale, may have
+    been corrected since, and are left alone by a restore."""
+    return field in ("positive_prompt", "negative_prompt", "workflow", "image_path",
+                     "first_frame_source", "seeds") or field.startswith(("fml2v_", "i2v_"))
+
+
+def reserve_limit():
+    """How many earlier videos each Tale keeps. Anything unusable in
+    config.json means the default, never "keep nothing"."""
+    try:
+        return max(0, min(20, int(load_config().get("reserve_limit"))))
+    except (TypeError, ValueError):
+        return DEFAULT_CONFIG["reserve_limit"]
+
+
+def _reserve_takes(folder):
+    """The kept takes in a render folder, newest first."""
+    base = folder / RESERVE_DIR
+    if not base.is_dir():
+        return []
+    return sorted((p for p in base.iterdir() if p.is_dir() and _RESERVE_ID.match(p.name)
+                   and (p / "video.mp4").is_file()), key=lambda p: p.name, reverse=True)
+
+
+def _rendered_at(video):
+    """When a video file was made, in UTC: its modified time, which every
+    copy and move here preserves. The video list's created_at is the
+    server's local time without saying which."""
+    return datetime.fromtimestamp(video.stat().st_mtime, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def list_reserve(folder):
+    """What the player shows for each kept take of a render folder."""
+    out = []
+    for take in _reserve_takes(folder):
+        info = load_json(take / "take.json", {})
+        out.append({"id": take.name, "rendered_at": _rendered_at(take / "video.mp4"),
+                    "seeds": (info.get("line") or {}).get("seeds"),
+                    "has_pictures": (take / MADE_WITH_DIR / "spec.json").is_file()})
+    return out
+
+
+def _record_made_with(folder, spec, pictures):
+    """Write made_with/: the spec a video was rendered from and the
+    pictures it used ({file name: bytes})."""
+    tmp = folder / f".{MADE_WITH_DIR}.new"
+    shutil.rmtree(tmp, ignore_errors=True)
+    (tmp / "pictures").mkdir(parents=True)
+    (tmp / "spec.json").write_text(json.dumps(spec, indent=2), encoding="utf-8")
+    for name, data in pictures.items():
+        (tmp / "pictures" / name).write_bytes(data)
+    dest = folder / MADE_WITH_DIR
+    shutil.rmtree(dest, ignore_errors=True)
+    tmp.rename(dest)
+
+
+def stage_reserve(folder, number):
+    """Copy the folder's current video, with everything needed to bring it
+    back, to reserve/.new. It only counts as kept once finish_reserve
+    names it: a render that fails leaves the current video where it is, so
+    it must not leave a copy behind either. None when there is no video."""
+    video = folder / f"{folder.name}.mp4"
+    if not video.is_file():
+        return None
+    staged = folder / RESERVE_DIR / ".new"
+    shutil.rmtree(staged, ignore_errors=True)
+    staged.mkdir(parents=True)
+    shutil.copy2(video, staged / "video.mp4")
+    sidecar = folder / f"{folder.name}.txt"
+    if sidecar.is_file():
+        shutil.copy2(sidecar, staged / "script.txt")
+    if (folder / MADE_WITH_DIR).is_dir():
+        shutil.copytree(folder / MADE_WITH_DIR, staged / MADE_WITH_DIR)
+    line = next((e for e in _index_lines()
+                 if e.get("number") == number and e.get("folder") == folder.name), {})
+    (staged / "take.json").write_text(json.dumps({"line": line}, indent=2), encoding="utf-8")
+    return staged
+
+
+def finish_reserve(staged, limit=None):
+    """Keep a staged take, then drop the oldest ones over the limit (None
+    = drop nothing). Returns its id."""
+    now = datetime.now(timezone.utc)
+    info = load_json(staged / "take.json", {})
+    info["kept_at"] = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    (staged / "take.json").write_text(json.dumps(info, indent=2), encoding="utf-8")
+    stamp = take_id = now.strftime("%Y%m%dT%H%M%SZ")
+    n = 2
+    while (staged.parent / take_id).exists():
+        take_id, n = f"{stamp}-{n}", n + 1
+    staged.rename(staged.parent / take_id)
+    if limit is not None:
+        for old in _reserve_takes(staged.parent.parent)[limit:]:
+            shutil.rmtree(old)
+            print(f"[dream_step] reserve is full ({limit}): removed its oldest video, kept {old.name}", flush=True)
+    return take_id
+
+
+def wants_reserve(folder, keep):
+    """Whether a re-render should keep the current video. keep: True/False
+    is the human's answer in the overwrite prompt. None means nobody was
+    asked (feedback queue, chat): keep it while there is room, but never
+    push out a video a human chose to keep."""
+    limit = reserve_limit()
+    if not limit or keep is False:
+        return False
+    if keep is None and len(_reserve_takes(folder)) >= limit:
+        print(f"[dream_step] the reserve is full ({limit}), so the current video is not kept", flush=True)
+        return False
+    return True
+
+
+def _same_video(current, copy):
+    """Whether the folder's video is still the one that was copied (copies
+    keep the modified time)."""
+    if not current.is_file():
+        return False
+    a, b = current.stat(), copy.stat()
+    return a.st_size == b.st_size and abs(a.st_mtime - b.st_mtime) < 2
+
+
+def _resolve_reserve_take(folder_name, location, take_id):
+    folder = _resolve_media_folder(folder_name, location)
+    take = folder / RESERVE_DIR / str(take_id)
+    if not _RESERVE_ID.match(str(take_id)) or not (take / "video.mp4").is_file():
+        raise SystemExit(f"[dream_step] no video {take_id!r} in the reserve of {folder_name!r}")
+    return folder, take
+
+
+def resolve_reserve_file(folder_name, location, take_id):
+    return _resolve_reserve_take(folder_name, location, take_id)[1] / "video.mp4"
+
+
+def delete_reserve(folder_name, location, take_id):
+    """Remove one kept video. No undo; the web UI confirms first."""
+    shutil.rmtree(_resolve_reserve_take(folder_name, location, take_id)[1])
+
+
+def restore_reserve(folder_name, location, take_id):
+    """Swap a kept video with the current one: the current video takes its
+    place in the reserve, so a restore can itself be undone and never
+    changes how many are kept.
+
+    The script, pictures, weights and seeds the kept video was made from
+    come back too, so the next re-render carries on from the video on
+    screen. Title, premise, description and tags stay as they are now. A
+    video rendered before made_with/ existed has only its .txt: its script
+    comes back, the pictures stay as they are, and the result says so."""
+    folder, take = _resolve_reserve_take(folder_name, location, take_id)
+    m = re.match(rf"^{re.escape(get_episode_label())} #(\d+) ", folder_name)
+    number = int(m.group(1)) if m else None
+    spec_path = DATA_DIR / f"spec_{number:03d}.json" if number is not None else None
+    spec = load_json(spec_path, {}) if spec_path else {}
+    if not spec or render_folder_name(get_episode_label(), number, spec.get("title", "")) != folder_name:
+        raise SystemExit(f"[dream_step] {folder_name!r} isn't the video of its row's current title. "
+                          f"Rename or Renumber it first.")
+    line = next((e for e in _index_lines() if e.get("number") == number), {})
+    if line.get("published"):
+        raise SystemExit(f"[dream_step] #{number} is already on YouTube. Restoring another video here "
+                          f"would leave the tool showing one video and YouTube another.")
+    if any(staged_upload_path(number, slot) for slot in IMAGE_SLOT_STEMS):
+        raise SystemExit(f"[dream_step] #{number} has new pictures waiting in Manage, which the next "
+                          f"render would use instead of the restored ones. Clear them first.")
+
+    info = load_json(take / "take.json", {})
+    made_with = take / MADE_WITH_DIR
+    exact = (made_with / "spec.json").is_file()
+    if exact:
+        source = load_json(made_with / "spec.json", {})
+    elif (take / "script.txt").is_file():
+        script = parse_render_sidecar((take / "script.txt").read_text(encoding="utf-8"))
+        source = {k: v for k, v in script.items() if v and _is_render_input(k)}
+    else:
+        source = {}
+
+    # The current video is safely in the reserve before anything changes.
+    staged = stage_reserve(folder, number)
+    swapped = finish_reserve(staged) if staged else None
+
+    for name, dest in (("video.mp4", folder / f"{folder_name}.mp4"), ("script.txt", folder / f"{folder_name}.txt")):
+        if (take / name).is_file():
+            tmp = dest.with_name(f".{dest.name}.new")
+            shutil.copy2(take / name, tmp)
+            tmp.replace(dest)
+    pictures = sorted((made_with / "pictures").iterdir()) if (made_with / "pictures").is_dir() else []
+    if pictures:
+        for p in folder.iterdir():
+            if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS and not p.name.startswith("_"):
+                p.unlink()
+        for p in pictures:
+            shutil.copy2(p, folder / p.name)
+    shutil.rmtree(folder / MADE_WITH_DIR, ignore_errors=True)
+    if exact:
+        shutil.copytree(made_with, folder / MADE_WITH_DIR)
+
+    if source:
+        kept = {k: v for k, v in spec.items() if not _is_render_input(k)} if exact else dict(spec)
+        restored = {**kept, **{k: v for k, v in source.items() if _is_render_input(k)}}
+        if pictures and restored.get("workflow") == "fml2v":
+            # Where the pictures are now: the recorded paths name the folder
+            # as it was then, and a Rename or Renumber may have changed it.
+            for p in pictures:
+                field = {"1": "fml2v_first_image", "2": "fml2v_middle_image", "3": "fml2v_last_image"}.get(p.stem)
+                if field:
+                    restored[field] = rel_path_str(folder / p.name, DREAMS_ROOT)
+        elif len(pictures) == 1 and restored.get("workflow") == "i2v":
+            restored["image_path"] = rel_path_str(folder / pictures[0].name, DREAMS_ROOT)
+        if restored != spec:
+            _keep_copy(spec_path, f"spec_{number:03d}")
+            spec_path.write_text(json.dumps(restored, indent=2), encoding="utf-8")
+
+    index = _index_lines()
+    old_line = info.get("line") or {}
+    # The Tale's own facts stay; what belongs to the video comes from its line.
+    new_line = {"premise": spec.get("premise", ""), **line, "number": number,
+                "title": spec.get("title", ""), "folder": folder_name, "published": False,
+                **{k: old_line.get(k) for k in ("workflow", "seeds", "created_at")}}
+    index = [e for e in index if e.get("number") != number] + [new_line]
+    _write_index(sorted(index, key=lambda e: e.get("number") or 0))
+    shutil.rmtree(take)
+    print(f"[dream_step] #{number}: restored the video kept as {take_id}; the one it replaces is now "
+          f"in the reserve as {swapped}", flush=True)
+    return {"number": number, "folder": folder_name, "location": location, "swapped": swapped,
+            "seeds": old_line.get("seeds"), "script_restored": bool(source), "pictures_restored": bool(pictures)}
+
+
 def record_history(number, event_type):
     """Append one entry to rework_history.json -- called ONLY after a real
     successful render, automatically, by this script. Never written to by
@@ -5120,11 +5373,15 @@ def current_video_seeds(number, spec):
     its line in the video list (generate_dream records them there), or
     None when there is no such video or no seeds were recorded. Only the
     line for the video named after the spec's title counts, so an older
-    video of another idea under the same number never lends its seeds."""
-    folder = render_folder_name(get_episode_label(), number, spec.get("title", ""))
+    video of another idea under the same number never lends its seeds. The
+    line's own title is checked too: do_rework renames an old title's
+    folder to the new one just before the render."""
+    label = get_episode_label()
+    folder = render_folder_name(label, number, spec.get("title", ""))
     for e in _index_lines():
         seeds = e.get("seeds")
-        if (e.get("number") == number and e.get("folder") == folder and isinstance(seeds, list)
+        if (e.get("number") == number and e.get("folder") == folder
+                and render_folder_name(label, number, e.get("title") or "") == folder and isinstance(seeds, list)
                 and seeds and all(isinstance(x, int) for x in seeds)):
             return seeds
     return None
@@ -5147,10 +5404,14 @@ def render_seed_args(number, spec, randomize_seeds):
     return [], f"[dream_step] #{number}: no seeds recorded for a current video; the workflow's saved seeds are used"
 
 
-def run_render(number, event_type, randomize_seeds=False, verbose=False, cancel_check=None):
+def run_render(number, event_type, randomize_seeds=False, verbose=False, cancel_check=None,
+               keep_reserve=None):
     """Call render_dream.py for one number. Returns True on success.
     On success, automatically records a history entry -- this is the only
     place rework_history.json ever gets written.
+
+    keep_reserve: whether the video this replaces goes to the reserve, see
+    wants_reserve.
 
     cancel_check: an optional zero-arg callable the web UI's Cancel
     button flips to True (see h_cancel_job) -- checked here after the
@@ -5215,13 +5476,40 @@ def run_render(number, event_type, randomize_seeds=False, verbose=False, cancel_
     # with-block (not a bare Popen()) so an exception mid-stream (e.g. the
     # print() below failing) still closes stdout and waits on the process
     # instead of leaking the pipe/subprocess handle.
-    with subprocess.Popen(cmd, cwd=str(PIPELINE_DIR), stdout=subprocess.PIPE,
-                           stderr=subprocess.STDOUT, text=True, bufsize=1,
-                           encoding="utf-8", errors="replace") as proc:
-        for line in proc.stdout:
-            print(line, end="", flush=True)
-    ok = proc.returncode == 0
+    # Read before the render starts: a render takes minutes, and a picture
+    # changed in Manage meanwhile belongs to the next one.
+    folder = DREAMS_ROOT / render_folder_name(get_episode_label(), number, spec.get("title", ""))
+    pictures = {p.name: p.read_bytes() for p in find_reference_images(number)}
+    staged = stage_reserve(folder, number) if wants_reserve(folder, keep_reserve) else None
+    ok = False
+    try:
+        with subprocess.Popen(cmd, cwd=str(PIPELINE_DIR), stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT, text=True, bufsize=1,
+                               encoding="utf-8", errors="replace") as proc:
+            for line in proc.stdout:
+                print(line, end="", flush=True)
+        ok = proc.returncode == 0
+    finally:
+        if staged and not ok:
+            # A failed render normally leaves the current video alone, so
+            # the copy is not needed. But the new file is written over it
+            # before the .txt and the video list are: if it died in
+            # between, the copy is the only good one left.
+            if _same_video(folder / f"{folder.name}.mp4", staged / "video.mp4"):
+                shutil.rmtree(staged, ignore_errors=True)
+            else:
+                finish_reserve(staged)
+                print(f"[dream_step] >>> #{number}: the render failed after it had started replacing the "
+                      f"video. The previous one is in the reserve: restore it from the player.", flush=True)
     if ok:
+        if staged:
+            finish_reserve(staged, reserve_limit())
+            print(f"[dream_step] #{number}: the previous video is kept in the reserve", flush=True)
+        if folder.is_dir():
+            # Pictures the workflow drew itself only exist now.
+            for p in find_reference_images(number):
+                pictures.setdefault(p.name, p.read_bytes())
+            _record_made_with(folder, spec, pictures)
         record_history(number, event_type)
         if spec.get("workflow") in ("i2v", "fml2v"):
             migrate_uploaded_images(number, spec)
@@ -5278,7 +5566,7 @@ def backfill_generated_image_path(number, spec):
             spec_path.write_text(json.dumps(spec, indent=2), encoding="utf-8")
 
 
-def do_rework(numbers, randomize_seeds=False, type_arg=None, verbose=False, cancel_check=None):
+def do_rework(numbers, randomize_seeds=False, type_arg=None, verbose=False, cancel_check=None, keep_reserve=None):
     """type_arg: None/"keep" = use whatever the spec's own "workflow" field
     already says (the default -- decided back when the spec was written).
     Any other value ("t2v"/"i2v"/"fml") is an explicit override for just
@@ -5287,7 +5575,9 @@ def do_rework(numbers, randomize_seeds=False, type_arg=None, verbose=False, canc
     rather than rendering with stale/wrong-type content.
 
     cancel_check: see do_generate's own docstring -- same "stop before
-    the next number" check, for the same reason."""
+    the next number" check, for the same reason.
+
+    keep_reserve: see wants_reserve."""
     any_rendered = False
     for number in numbers:
         if cancel_check is not None and cancel_check():
@@ -5525,25 +5815,20 @@ def do_rework(numbers, randomize_seeds=False, type_arg=None, verbose=False, canc
             old_name = prior_folders[0]
             if new_name != old_name:
                 old_path = DREAMS_ROOT / old_name
-                new_path = DREAMS_ROOT / new_name
-                if not new_path.exists():
-                    old_path.rename(new_path)
-                    # The rename above moves the FOLDER, not the output
-                    # files inside it -- the previous render's .mp4/.txt are
-                    # still named after the OLD title (run_render/
-                    # generate_dream.py names them from the folder's own
-                    # name at render time), so they just ride along under
-                    # their old filenames instead of being replaced. The
-                    # render that's about to happen writes fresh
-                    # {new_name}.mp4/.txt alongside them, leaving both the
-                    # old-titled output AND the new one sitting in the same
-                    # folder if left alone. Delete the
-                    # old-named leftovers now so the folder only ever holds
-                    # the current title's output once the render finishes.
-                    for suffix in (".mp4", ".txt"):
-                        stale = new_path / f"{old_name}{suffix}"
-                        if stale.exists():
-                            stale.unlink()
+                if not any((base / new_name).exists() for base in (DREAMS_ROOT, DREAMS_ROOT / "Reviewed")):
+                    # The .mp4 and .txt are named after the folder, so they
+                    # are renamed with it. The render about to happen then
+                    # overwrites them, instead of leaving the old-titled
+                    # output next to the new one -- and until it succeeds
+                    # they are still this Tale's video: the reserve can
+                    # keep it, and a failed render loses nothing.
+                    _rename_render_folder(old_path, new_name)
+                    index = _index_lines()
+                    if any(e.get("folder") == old_name for e in index):
+                        for e in index:
+                            if e.get("folder") == old_name:
+                                e["folder"] = new_name
+                        _write_index(index)
                     # Any code-owned image path field pointing INSIDE the
                     # renamed folder (image_path for i2v; fml2v_first_image/
                     # middle/last for fml2v) still has the OLD folder name
@@ -5585,7 +5870,7 @@ def do_rework(numbers, randomize_seeds=False, type_arg=None, verbose=False, canc
                   f"satisfies the request before assuming another change is needed.",
                   flush=True)
         ok = run_render(number, event_type="rework", randomize_seeds=randomize_seeds, verbose=verbose,
-                         cancel_check=cancel_check)
+                         cancel_check=cancel_check, keep_reserve=keep_reserve)
         if ok:
             any_rendered = True
         else:

@@ -85,7 +85,7 @@ textarea { min-height: 8rem; }
   position: absolute; top: 0; bottom: 0; left: -1px; width: 6px;
   cursor: ew-resize; z-index: 1;
 }
-.sidebar-resize-handle:hover { background: var(--accent-soft); }
+@media (hover: hover) and (pointer: fine) { .sidebar-resize-handle:hover { background: var(--accent-soft); } }
 @media (max-width: 900px) {
   .layout { flex-direction: column; }
   /* .layout's align-items:flex-start only matters on the CROSS axis,
@@ -156,10 +156,10 @@ textarea { min-height: 8rem; }
    prev/next/move overlay below (native <video> fullscreen has no concept
    of "next video in this project"). */
 .player-fs-wrap { position: relative; }
-.player-fs-wrap:fullscreen {
+.player-fs-wrap:is(:fullscreen, .is-full) {
   background: #000; display: flex; align-items: center; justify-content: center;
 }
-.player-fs-wrap:fullscreen video {
+.player-fs-wrap:is(:fullscreen, .is-full) video {
   max-height: 100vh; max-width: 100vw; width: auto; height: auto; object-fit: contain;
 }
 .player-fs-controls {
@@ -167,11 +167,11 @@ textarea { min-height: 8rem; }
   padding: 0.6rem; gap: 0.4rem; z-index: 5;
   background: linear-gradient(rgba(0,0,0,0.65), transparent);
 }
-.player-fs-wrap:fullscreen .player-fs-controls { display: flex; }
+.player-fs-wrap:is(:fullscreen, .is-full) .player-fs-controls { display: flex; }
 .player-fs-controls button {
   background: rgba(0,0,0,0.55); color: #fff; border: 1px solid rgba(255,255,255,0.45);
 }
-.player-fs-controls button:hover { background: rgba(0,0,0,0.85); }
+@media (hover: hover) and (pointer: fine) { .player-fs-controls button:hover { background: rgba(0,0,0,0.85); } }
 .player-fs-controls button:disabled { opacity: 0.4; cursor: default; }
 .player-fs-controls .fs-spacer { flex: 1 1 auto; }
 /* Same top-bar pattern as .player-fs-controls, pinned to the BOTTOM
@@ -245,7 +245,7 @@ textarea { min-height: 8rem; }
    was just fixed for. */
 .player-fs-feedback .chat-msg .muted { color: rgba(0,0,0,0.55); }
 .player-fs-feedback .chat-msg .row { margin-top: 0.4rem; }
-.player-fs-wrap:fullscreen .player-fs-feedback { display: flex; }
+.player-fs-wrap:is(:fullscreen, .is-full) .player-fs-feedback { display: flex; }
 .player-fs-feedback textarea {
   background: rgba(0,0,0,0.55); color: #fff; border: 1px solid rgba(255,255,255,0.45);
   border-radius: var(--radius-sm); padding: 0.4rem 0.5rem; resize: none;
@@ -254,7 +254,7 @@ textarea { min-height: 8rem; }
 .player-fs-feedback button {
   background: rgba(0,0,0,0.55); color: #fff; border: 1px solid rgba(255,255,255,0.45);
 }
-.player-fs-feedback button:hover { background: rgba(0,0,0,0.85); }
+@media (hover: hover) and (pointer: fine) { .player-fs-feedback button:hover { background: rgba(0,0,0,0.85); } }
 /* Feedback-rework status, as a small corner overlay ON the video --
    NOT gated by :fullscreen (unlike the two rules above) since this
    needs to show in the small player card too, not just true
@@ -284,7 +284,7 @@ textarea { min-height: 8rem; }
 @media (max-width: 900px) { .sidebar-list-card { flex: 1 1 auto; overflow: visible; min-height: 0; } .video-list { max-height: 55vh; } }
 .video-item { border-bottom: 1px solid var(--border-soft); padding: 0.5rem 0.5rem; cursor: pointer; border-radius: var(--radius-sm); transition: background 0.1s ease; }
 .video-item:last-child { border-bottom: none; }
-.video-item:hover { background: var(--border-soft); }
+@media (hover: hover) and (pointer: fine) { .video-item:hover { background: var(--border-soft); } }
 .video-item.selected { background: var(--accent-soft); }
 .video-title { font-size: 0.88em; }
 #media-tabs button.active { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); }
@@ -368,23 +368,24 @@ h4.pill-h4 { display: flex; align-items: center; justify-content: space-between;
    purple = generate) while still giving every button a real, visible
    surface rather than a flat/neutral outline. */
 button {
+  font-family: inherit;  /* buttons don't take it from the page on their own */
   cursor: pointer; padding: 0.45rem 0.9rem; border-radius: var(--radius-sm);
   border: 1px solid var(--border); background: var(--border-soft); color: var(--fg);
-  font-size: 0.9em; font-weight: 500; transition: background 0.12s ease, border-color 0.12s ease, transform 0.06s ease;
+  font-size: 0.9em; font-weight: 500; transition: background 0.12s ease, border-color 0.12s ease, transform 0.12s cubic-bezier(0.23, 1, 0.32, 1);
 }
-button:hover { background: var(--border); }
-button:active { transform: translateY(1px); }
+@media (hover: hover) and (pointer: fine) { button:hover { background: var(--border); } }
+button:active { transform: scale(0.97); }
 button:disabled { opacity: 0.5; cursor: default; }
 button.btn-primary {
   background: var(--accent); border-color: var(--accent); color: var(--accent-fg);
   font-weight: 600; box-shadow: var(--shadow);
 }
-button.btn-primary:hover { filter: brightness(1.08); }
+@media (hover: hover) and (pointer: fine) { button.btn-primary:hover { filter: brightness(1.08); } }
 button.btn-danger {
   background: var(--danger); border-color: var(--danger); color: #fff;
   font-weight: 600; box-shadow: var(--shadow);
 }
-button.btn-danger:hover { filter: brightness(1.08); }
+@media (hover: hover) and (pointer: fine) { button.btn-danger:hover { filter: brightness(1.08); } }
 /* Confirms a completed, non-reversible-in-place action (e.g. an
    accepted golden-rules proposal) -- the button itself becomes the
    state signal instead of a separate banner elsewhere on the page. */
@@ -392,7 +393,7 @@ button.btn-success {
   background: var(--success); border-color: var(--success); color: #fff;
   font-weight: 600; box-shadow: var(--shadow); cursor: default;
 }
-button.btn-success:hover { filter: none; }
+@media (hover: hover) and (pointer: fine) { button.btn-success:hover { filter: none; } }
 /* Current-render progress (see pollManageJobs) -- percent-filled once a
    real step/max is known, otherwise .mf-indeterminate-bar's sliding
    animation while still in the model-loading phase. */
@@ -408,8 +409,9 @@ button.btn-success:hover { filter: none; }
 .mf-confirm-overlay {
   position: fixed; inset: 0; background: rgba(0,0,0,0.4); z-index: 100;
   display: flex; align-items: center; justify-content: center;
+  padding: 0.75rem;
 }
-.mf-confirm-card { max-width: 28rem; box-shadow: var(--shadow-md); }
+.mf-confirm-card { max-width: 28rem; max-height: 100%; overflow-y: auto; margin: 0; box-shadow: var(--shadow-md); }
 .mf-confirm-message { white-space: pre-wrap; margin: 0 0 1rem 0; }
 .breadcrumb {
   display: flex; align-items: center; flex-wrap: wrap; gap: 0.4rem;
@@ -419,7 +421,7 @@ button.btn-success:hover { filter: none; }
   color: var(--muted-fg); cursor: pointer; text-decoration: none;
   padding: 0.2rem 0.4rem; border-radius: var(--radius-sm); transition: background 0.12s ease, color 0.12s ease;
 }
-.breadcrumb a:hover { background: var(--border-soft); color: var(--fg); }
+@media (hover: hover) and (pointer: fine) { .breadcrumb a:hover { background: var(--border-soft); color: var(--fg); } }
 .breadcrumb a.active { color: var(--accent); font-weight: 700; }
 .breadcrumb .crumb-current { font-weight: 700; color: var(--fg); padding: 0.2rem 0.1rem; }
 .breadcrumb .crumb-sep { color: var(--border); }
@@ -488,6 +490,19 @@ pre {
   background: color-mix(in srgb, var(--warning) 12%, var(--card-bg));
   border-color: color-mix(in srgb, var(--warning) 40%, transparent);
 }
+.mf-confirm-option { width: auto; justify-content: flex-start; margin-top: 0.75rem; cursor: pointer; }
+/* Earlier videos of the selected Tale, under the player (reserveHtml). */
+.reserve { margin-top: 0.9rem; border-top: 1px solid var(--border-soft); padding-top: 0.75rem; }
+.reserve h4 { margin: 0 0 0.35rem; font-size: 0.92em; }
+.reserve h4 .muted { font-weight: 400; margin-left: 0.35rem; }
+.reserve ul { list-style: none; margin: 0; padding: 0; max-height: 22rem; overflow-y: auto; }
+.reserve-item {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 0.35rem 0.75rem;
+  padding: 0.45rem 0.5rem; border-radius: var(--radius-sm);
+}
+.reserve-item + .reserve-item { border-top: 1px solid var(--border-soft); }
+.reserve-item.selected { background: var(--accent-soft); }
+.reserve-what { flex: 1 1 11rem; min-width: 0; font-size: 0.88em; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 /* Briefly highlights a row jumpToManageRow scrolled to, so "jump to
    #N" actually draws the eye instead of leaving a human to guess which
    of many rows just got scrolled into view. */
@@ -557,7 +572,7 @@ pre {
   position: sticky; top: 0; z-index: 2; background: var(--border-soft);
   vertical-align: top; font-weight: 650; border-bottom: 1px solid var(--border);
 }
-.manage-table tbody tr:hover { background: var(--accent-soft); }
+@media (hover: hover) and (pointer: fine) { .manage-table tbody tr:hover { background: var(--accent-soft); } }
 /* Freezes the checkbox + row-number columns while scrolling
    horizontally -- on a narrow screen this table is ~2000px wide (12
    columns, mostly 13rem text fields), and without a fixed reference
@@ -589,8 +604,8 @@ pre {
    background above. color-mix here bakes the same tint onto the
    card's own opaque background instead of layering a see-through one
    on top. */
-.manage-table tbody tr:hover td:nth-child(1),
-.manage-table tbody tr:hover td:nth-child(2) { background: color-mix(in srgb, var(--accent) 12%, var(--card-bg)); }
+@media (hover: hover) and (pointer: fine) { .manage-table tbody tr:hover td:nth-child(1),
+.manage-table tbody tr:hover td:nth-child(2) { background: color-mix(in srgb, var(--accent) 12%, var(--card-bg)); } }
 /* Filters live inside the header cell itself, under the label -- Excel-
    style, instead of a separate filter row (which left the header row's
    own empty space unused and needed its own sticky-offset math). */
@@ -647,12 +662,12 @@ pre {
   flex: 1 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: text;
   padding: 0.2rem 0.3rem; min-height: 1.3em; border-radius: var(--radius-sm); transition: background 0.1s ease;
 }
-.mf-cell-preview:hover { background: var(--accent-soft); }
+@media (hover: hover) and (pointer: fine) { .mf-cell-preview:hover { background: var(--accent-soft); } }
 .mf-cell-clear {
   flex: 0 0 auto; width: auto; padding: 0 0.35rem; margin: 0; border: none; background: none;
   color: var(--muted-fg); font-size: 1em; line-height: 1; cursor: pointer;
 }
-.mf-cell-clear:hover { color: var(--fg); }
+@media (hover: hover) and (pointer: fine) { .mf-cell-clear:hover { color: var(--fg); } }
 .mf-cell textarea { width: 100%; box-sizing: border-box; resize: both; min-height: 4.5rem; margin: 0; }
 .mf-tags-pills {
   display: flex; flex-wrap: wrap; gap: 0.3rem; align-items: center; min-height: 1.9rem;
@@ -678,7 +693,7 @@ pre {
   background: none; border: none; padding: 0; margin: 0; width: auto; height: auto;
   cursor: pointer; font-size: 1em; line-height: 1; color: var(--muted-fg);
 }
-.mf-tag-remove:hover { color: var(--fg); }
+@media (hover: hover) and (pointer: fine) { .mf-tag-remove:hover { color: var(--fg); } }
 .mf-tags-input { border: none; outline: none; flex: 1 1 4rem; min-width: 4rem; padding: 0.1rem; margin: 0; background: transparent; font-size: 0.85em; }
 
 .chat-log {
@@ -763,4 +778,163 @@ pre {
 .img-zoom-overlay img {
   max-width: 90vw; max-height: 90vh; object-fit: contain; border-radius: 6px;
   box-shadow: 0 4px 24px rgba(0,0,0,0.5);
+}
+
+/* A "?" or status pill's explanation, opened by a tap (see helpBubble). */
+.help-bubble a { overflow-wrap: anywhere; }
+.help-bubble {
+  position: fixed; z-index: 200; max-width: min(22rem, calc(100vw - 1rem)); max-height: 60vh; overflow-y: auto;
+  padding: 0.6rem 0.75rem; border-radius: var(--radius-sm); border: 1px solid var(--border);
+  background: var(--card-bg); color: var(--fg); box-shadow: var(--shadow-md); font-size: 0.875rem; line-height: 1.45;
+}
+#sidebar-tab-project { display: none; }  /* phone bar only */
+.mf-row-toggle { display: none; }        /* phone cards only */
+
+/* The player covering the page where the browser has no full screen for
+   page elements (iPhone), see enterPlayerFull. Below the dialogs (100). */
+.player-fs-wrap.is-full { position: fixed; inset: 0; z-index: 60; }
+body.player-is-full { overflow: hidden; }
+
+::file-selector-button { font: inherit; }
+
+/* ---- Touch, at any size ---- */
+html { -webkit-tap-highlight-color: transparent; -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
+button, a, summary, label, .video-item, .mf-help { touch-action: manipulation; }
+button, .video-item, .mf-help { -webkit-user-select: none; user-select: none; }
+.video-item:active, .breadcrumb a:active { background: var(--border-soft); }
+/* iPhones zoom into any field under 16px and stay zoomed in. */
+@media (pointer: coarse), (max-width: 900px) {
+  input, select, textarea, input[class], select[class], textarea[class], .manage-table thead input, .manage-table thead select { font-size: 16px !important; }
+}
+@media (prefers-reduced-motion: reduce) {
+  button:active { transform: none; }
+  .mf-progress-bar-fill { transition: none; }
+}
+
+/* ---- Phone layout ---- One thing at a time, the main action always in
+   reach. Last in the file so it wins over the desktop rules above.
+   phoneLayout in web_ui.py uses the same width. */
+@media (max-width: 900px) {
+  body {
+    --bar: calc(3.25rem + env(safe-area-inset-bottom, 0px));
+    padding: 0 max(0.75rem, env(safe-area-inset-right, 0px)) calc(var(--bar) + 1rem) max(0.75rem, env(safe-area-inset-left, 0px));
+  }
+  .card { padding: 0.85rem; margin: 0.6rem 0; }
+  button { min-width: 44px; }
+  button[style*="font-size"] { font-size: 0.875rem !important; }
+  .badge { font-size: 0.75rem; }
+  select { min-width: 0; max-width: 100%; }
+  .settings-section h4 { font-size: 0.8rem; }
+  /* Number tables scroll inside their card instead of sticking out of it. */
+  table:not(.manage-table) { display: block; max-width: 100%; overflow-x: auto; font-size: 0.9rem; font-variant-numeric: tabular-nums; }
+  summary { padding: 0.7rem 0; }
+  .text-xs, .text-xxs, .text-sm, .muted { font-size: 0.875rem !important; }
+  /* Small to look at, but a full-size target. */
+  .mf-help { font-size: 0.8rem; position: relative; }
+  .mf-help::after { content: ""; position: absolute; inset: -0.9rem; }
+
+  .app-header { padding: calc(0.4rem + env(safe-area-inset-top, 0px)) 0 0.4rem; margin-bottom: 0.5rem; gap: 0.5rem; }
+  .app-header h1 { font-size: 1.05rem; white-space: nowrap; }
+  .app-header h1 .muted { font-size: 0.75rem !important; }
+  .app-header .row { flex-wrap: nowrap; gap: 0.35rem; }
+  .app-header button { padding: 0 0.75rem; }
+
+  /* Project on the first line, its screens as equal tabs on the second. */
+  .breadcrumb { gap: 0 0.25rem; margin-bottom: 0.5rem; font-size: 0.95rem; }
+  .breadcrumb a { min-height: 44px; display: flex; align-items: center; justify-content: center; padding: 0 0.35rem; }
+  .breadcrumb .crumb-current { flex: 1 1 60%; padding: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .breadcrumb .crumb-current ~ .crumb-sep { display: none; }
+  .breadcrumb .crumb-current ~ a { flex: 1 1 20%; border-bottom: 2px solid var(--border-soft); border-radius: 0; }
+  .breadcrumb .crumb-current ~ a.active { border-bottom-color: var(--accent); }
+
+  /* Project / Videos / Chat, see setPhonePane. */
+  .layout { gap: 0; }
+  .sidebar { max-width: none; }
+  body:not([data-pane="panel"]) .sidebar, body[data-pane="panel"] #app { display: none; }
+  #sidebar-tabs {
+    left: 0; right: 0; bottom: 0; flex-direction: row; background: var(--card-bg);
+    border-top: 1px solid var(--border); padding: 0 env(safe-area-inset-right, 0px) env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px);
+  }
+  .sidebar-toggle, .sidebar-toggle.active {
+    display: block !important; flex: 1 1 0; writing-mode: horizontal-tb; min-height: 3.25rem; margin: 0; padding: 0;
+    border: none; border-top: 2px solid transparent; border-radius: 0; box-shadow: none; background: none;
+    color: var(--muted-fg); font-size: 0.95rem;
+  }
+  .sidebar-toggle.active { color: var(--fg); font-weight: 650; border-top-color: var(--accent); }
+  .sidebar-player video, .sidebar-player img { max-height: 58vh; max-height: 58dvh; }
+  .video-list { max-height: 60vh; max-height: 60dvh; }
+  .video-item { padding: 0.7rem 0.5rem; }
+  .video-title { font-size: 0.95rem; }
+
+  /* Manage: every Tale a card, opened to see its fields. */
+  .manage-table-scroll { overflow: visible; max-height: none; }
+  .manage-table { display: block; background: none; box-shadow: none; font-size: 0.95rem; }
+  .manage-table colgroup { display: none; }
+  .manage-table thead, .manage-table tbody { display: block; }
+  .manage-table thead tr { display: flex; align-items: center; gap: 0.6rem; margin: 0.5rem 0; padding: 0 0.6rem; }
+  .manage-table thead th { display: none; position: static; background: none; border: none; padding: 0; }
+  .manage-table thead th:nth-child(1) { display: block; }
+  .manage-table thead th:nth-child(3) { display: block; flex: 1 1 auto; }
+  .manage-table thead .mf-th-label { display: none; }
+  .manage-table tbody tr {
+    display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; column-gap: 0.6rem;
+    margin: 0 0 0.5rem; padding: 0.35rem 0.6rem; scroll-margin-top: 4rem;
+    border: 1px solid var(--border); border-radius: var(--radius); background: var(--card-bg);
+  }
+  .manage-table tbody td { display: none; border: none; padding: 0; box-shadow: none; position: static; background: none; overflow: visible; }
+  .manage-table tbody td:nth-child(1), .manage-table tbody td:nth-child(2) { position: static; box-shadow: none; }
+  .manage-table tbody td:nth-child(1) { display: flex; align-items: center; min-height: 44px; }
+  .manage-table .mf-select, #manage-select-all { width: 1.5rem; height: 1.5rem; margin: 0; }
+  .manage-table tbody td:nth-child(2) { display: flex; flex-wrap: wrap; align-items: center; gap: 0.35rem; min-height: 44px; font-weight: 650; }
+  .manage-table tbody td:nth-child(2) br { display: none; }
+  .manage-table tbody td:nth-child(2) button { font-size: 0.875rem !important; padding: 0 0.75rem !important; margin: 0 !important; }
+  .manage-table tbody td:nth-child(2) .mf-save-text-btn { display: none !important; }  /* the bar's Save text covers every edited row */
+  .manage-table tbody td:nth-child(2) .mf-row-toggle { display: inline-block; margin-left: auto !important; }
+  .manage-table tbody td:nth-child(3) { display: block; grid-column: 1 / -1; padding: 0 0 0.35rem; }
+  .mf-cell-preview { white-space: normal; overflow-wrap: anywhere; padding: 0.2rem 0; }
+  tr:not(.mf-open) .mf-cell-clear { display: none; }
+  .manage-table tr.mf-open td { grid-column: 1 / -1; display: block; padding: 0.5rem 0; }
+  .manage-table tr.mf-open td:nth-child(1) { grid-column: 1; display: flex; padding: 0; }
+  .manage-table tr.mf-open td:nth-child(2) { grid-column: 2; display: flex; padding: 0; }
+  .manage-table tr.mf-open td:nth-child(n+3)::before { display: block; font-size: 0.875rem; font-weight: 650; color: var(--muted-fg); }
+  .manage-table tr.mf-open .mf-cell-preview { padding: 0.5rem 0.6rem; min-height: 44px; border: 1px solid var(--border); background: var(--field-bg); }
+  .mf-open td[data-field="title"]::before { content: "Title"; }
+  .mf-open td[data-field="premise"]::before { content: "Premise"; }
+  .mf-open td[data-field="positive_prompt"]::before { content: "Positive prompt"; }
+  .mf-open td[data-field="negative_prompt"]::before { content: "Negative prompt"; }
+  .mf-open td[data-field="description"]::before { content: "Description"; }
+  .mf-open td[data-field="tags"]::before { content: "Tags"; }
+  .mf-open td[data-field="note"]::before { content: "AI direction"; }
+  .mf-open td:has(> .mf-type)::before { content: "Graph type"; }
+  .mf-open td.mf-images::before { content: "Pictures"; }
+  .manage-table tbody .mf-cell textarea { min-height: 45vh; }
+  .manage-table tbody td[data-field="title"] textarea { min-height: 5rem; }
+  .mf-tags-pills { max-height: 12rem; overflow-y: auto; }  /* twenty negative words were a screen of their own */
+  .mf-tag-pill { font-size: 0.875rem; padding: 0 0 0 0.7rem; }
+  button.mf-cell-clear, button.mf-tag-remove { min-height: 36px; min-width: 36px; font-size: 1.1rem; }
+  /* Picture on the left, big enough to judge, its controls beside it. */
+  .mf-slot:has(> img) { display: grid; grid-template-columns: 8rem minmax(0, 1fr); gap: 0.35rem 0.75rem; align-items: center; align-content: start; }
+  .mf-slot:has(> img) > * { grid-column: 2; }
+  .mf-slot:has(> img) > img { grid-column: 1; grid-row: 1 / span 9; align-self: start; width: 100% !important; height: auto !important; }
+  .mf-slot textarea { min-height: 9rem; }
+
+  /* Render / Save stay in view above the bottom bar. */
+  .mf-actions { display: contents !important; }
+  .mf-actions-main {
+    position: sticky; bottom: var(--bar); z-index: 20; flex-wrap: nowrap; margin: 0 -0.85rem; padding: 0.5rem 0.85rem;
+    background: var(--card-bg); border-top: 1px solid var(--border);
+  }
+  .mf-actions-main > button { flex: 1 1 0; }
+  .mf-actions > label, .mf-actions > .btn-danger { margin: 0.5rem 0 0 !important; min-height: 44px; }
+
+  .modal-overlay { padding: calc(0.75rem + env(safe-area-inset-top, 0px)) 0.75rem calc(0.75rem + env(safe-area-inset-bottom, 0px)); }
+  .modal-card { padding: 1rem; }
+  .mf-confirm-card .row-end button { flex: 1 1 0; }
+
+  /* Full-screen review: both bars clear of the notch, buttons wrap. */
+  .player-fs-controls { flex-wrap: wrap; padding: calc(0.5rem + env(safe-area-inset-top, 0px)) 0.5rem 0.5rem; }
+  .player-fs-controls button { padding: 0 0.75rem; }
+  .player-fs-controls .fs-spacer { display: none; }
+  .player-fs-feedback { bottom: calc(0.6rem + env(safe-area-inset-bottom, 0px)); max-height: 45vh; max-height: 45dvh; }
+  .player-fs-wrap:is(:fullscreen, .is-full) .player-status-overlay { top: 7rem; }
 }

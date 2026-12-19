@@ -1184,7 +1184,9 @@ def h_generate_or_rework(qs, body, is_rework):
     if is_rework:
         job_id = _start_job(project, kind, numbers, ds.with_vram_guard,
                              ds.do_rework, numbers, randomize_seeds=bool(body.get("new_seed")), type_arg=type_arg,
-                             verbose=verbose, cancel_check=cancel_check, job_id=job_id)
+                             verbose=verbose, cancel_check=cancel_check, job_id=job_id,
+                             # Absent = nobody was asked, see ds.wants_reserve.
+                             keep_reserve=bool(body["keep_reserve"]) if "keep_reserve" in body else None)
     else:
         job_id = _start_job(project, kind, numbers, ds.with_vram_guard,
                              ds.do_generate, numbers, type_arg, verbose=verbose,
@@ -1279,12 +1281,31 @@ def h_upload_rename_video(qs, body):
 
 def h_videos(qs, body):
     project = _project_from_qs(qs)
-    return {"videos": ds.list_media_folders(project)}
+    return {"videos": ds.list_media_folders(project), "reserve_limit": ds.reserve_limit()}
 
 
 def h_move_video(qs, body):
     _project_from_body(body)
     ds.move_media_folder(body["folder"], body["from"], body["to"])
+    return {"ok": True}
+
+
+def h_restore_reserve(qs, body):
+    """Refuses while a job works on this number: a render replaces the
+    same files a restore swaps."""
+    project = _project_from_body(body)
+    m = re.search(r"#(\d+) ", body["folder"])
+    with JOBS_LOCK:
+        busy = m and any(j.get("status") in ("queued", "running") and j.get("project") == project
+                         and int(m.group(1)) in (j.get("numbers") or []) for j in JOBS.values())
+    if busy:
+        raise ValueError(f"#{m.group(1)} is being rendered. Restore when that is done.")
+    return ds.restore_reserve(body["folder"], body["location"], body["id"])
+
+
+def h_delete_reserve(qs, body):
+    _project_from_body(body)
+    ds.delete_reserve(body["folder"], body["location"], body["id"])
     return {"ok": True}
 
 
@@ -2485,6 +2506,8 @@ ROUTES = {
     ("GET", "/api/videos"): h_videos,
     ("POST", "/api/videos/move"): h_move_video,
     ("POST", "/api/videos/delete"): h_delete_video,
+    ("POST", "/api/videos/reserve/restore"): h_restore_reserve,
+    ("POST", "/api/videos/reserve/delete"): h_delete_reserve,
     ("POST", "/api/videos/renumber"): h_renumber_video,
     ("GET", "/api/videos/renumber-positions"): h_renumber_positions,
     ("POST", "/api/videos/retitle"): h_retitle_video,
@@ -2566,15 +2589,17 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _serve_media(self, project, location, folder, filename):
+    def _serve_media(self, project, location, folder, filename, reserve=False):
         """Stream a render's video file with HTTP Range support -- a plain
         200 response works for playback but not seeking; browsers issue
         Range requests once the <video> element's scrubber is dragged, and
-        without a 206 response seeking silently fails/reloads from zero."""
+        without a 206 response seeking silently fails/reloads from zero.
+        reserve: filename is the id of a video kept in the folder's
+        reserve instead of a file in the folder itself."""
         try:
             ds.resolve_project_globals(urllib.parse.unquote(project))
-            path = ds.resolve_media_file(urllib.parse.unquote(folder), location,
-                                          urllib.parse.unquote(filename))
+            resolve = ds.resolve_reserve_file if reserve else ds.resolve_media_file
+            path = resolve(urllib.parse.unquote(folder), location, urllib.parse.unquote(filename))
         except Exception:
             self.send_response(404)
             self.end_headers()
@@ -2775,6 +2800,11 @@ class Handler(BaseHTTPRequestHandler):
             self._serve_media(*m.groups())
             return
 
+        m = re.match(r"^/reserve-media/([^/]+)/(active|reviewed)/([^/]+)/([^/]+)$", parsed.path)
+        if method == "GET" and m:
+            self._serve_media(*m.groups(), reserve=True)
+            return
+
         m = re.match(r"^/slot-image/([^/]+)/(\d+)/([^/]+)/([^/]+)$", parsed.path)
         if method == "GET" and m:
             self._serve_slot_image(*m.groups())
@@ -2865,14 +2895,20 @@ def serve(port=8420, host="127.0.0.1", initial_project=None):
 
 
 INDEX_HTML = r"""<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Dream Pipeline</title>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"><title>Dream Pipeline</title>
+<meta name="theme-color" media="(prefers-color-scheme: light)" content="#f6f7f9"><meta name="theme-color" media="(prefers-color-scheme: dark)" content="#14161a">
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.2.2</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.3.0</span></h1>
   <div class="w-auto row">
-    <button onclick="openHelp()">&#128214; Help</button>
-    <button onclick="openSettings()">&#9881; Settings</button>
+    <button onclick="openHelp()">Help</button>
+    <button onclick="openSettings()">Settings</button>
+  </div>
+</div>
+<div id="settings-modal" class="modal-overlay" style="display:none" onclick="closeSettingsOnOverlay(event)">
+  <div class="modal-card" onclick="event.stopPropagation()">
+    <h2>Settings</h2>
     <label>Theme
       <select id="theme-select" onchange="setTheme(this.value)">
         <option value="ocean">Ocean</option>
@@ -2883,11 +2919,6 @@ INDEX_HTML = r"""<!doctype html>
         <option value="slate">Slate</option>
       </select>
     </label>
-  </div>
-</div>
-<div id="settings-modal" class="modal-overlay" style="display:none" onclick="closeSettingsOnOverlay(event)">
-  <div class="modal-card" onclick="event.stopPropagation()">
-    <h2>Settings</h2>
     <div id="settings-card-body"></div>
   </div>
 </div>
@@ -2896,6 +2927,7 @@ INDEX_HTML = r"""<!doctype html>
   <div id="sidebar" class="sidebar"></div>
 </div>
 <div id="sidebar-tabs">
+  <button id="sidebar-tab-project" class="sidebar-toggle" onclick="setPhonePane('app')">Project</button>
   <button id="sidebar-tab-videos" class="sidebar-toggle" onclick="selectSidebarTab('videos')">Videos</button>
   <button id="sidebar-tab-chat" class="sidebar-toggle" onclick="selectSidebarTab('chat')">Chat</button>
 </div>
@@ -3950,7 +3982,7 @@ function settingsFormHtml(config) {
     `<select id="${id}"${style ? ` style="${style}"` : ''}${cfgKey ? ` onchange="autoSaveField(this,'${cfgKey}')"` : ''}>${current ? `<option value="${esc(current)}" selected>${esc(current)}</option>` : '<option value="">(none set)</option>'}</select>`;
   return `
     <div class="mb-6 muted">
-      Hover any OK/NOK pill for the full status message -- the color alone tells you pass/fail,
+      Tap or hover any OK/NOK pill for the full status message -- the color alone tells you pass/fail,
       the reason (and what to do about it) is in the tooltip.
     </div>
     <div class="mb-6 muted">
@@ -4110,6 +4142,11 @@ function settingsFormHtml(config) {
     <div class="settings-section">
       <h4><span>VRAM guard <span class="mf-help" title="Frees GPU VRAM before each render, via Ollama/ComfyUI's own APIs -- works whether they're local or remote.">?</span></span></h4>
       <label>Graceful stop timeout (s) <input id="cfg-stop-timeout" type="number" value="${esc(config.graceful_stop_timeout_s)}" class="w-6r" onchange="autoSaveField(this,'graceful_stop_timeout_s','int')"></label>
+    </div>
+
+    <div class="settings-section">
+      <h4><span>Reserve <span class="mf-help" title="When a re-render replaces a video, the old one can be kept and restored later (Videos, under the player). This is how many each Tale keeps before the oldest is removed. 0 turns it off.">?</span></span></h4>
+      <label>Earlier videos kept per Tale <input id="cfg-reserve-limit" type="number" min="0" max="20" value="${esc(config.reserve_limit)}" class="w-6r" onchange="autoSaveField(this,'reserve_limit','int')"></label>
     </div>
 
     <div class="settings-section">
@@ -4607,6 +4644,56 @@ function confirmModal(message, okLabel = 'Continue') {
   });
 }
 
+// The overwrite prompt: confirmModal plus the choice to keep the current
+// video. Says what each answer costs before anything renders -- above all
+// when the reserve is full and keeping this one drops the oldest.
+// videos: the selected rows' current videos. Resolves to null (cancelled)
+// or { keep }.
+function renderConfirmModal(message, videos, limit) {
+  return new Promise((resolve) => {
+    const overlay = document.createElement('div');
+    overlay.className = 'mf-confirm-overlay';
+    const one = videos.length === 1;
+    overlay.innerHTML = `
+      <div class="card mf-confirm-card">
+        <p class="mf-confirm-message">${esc(message)}</p>
+        <label class="row mf-confirm-option">
+          <input type="checkbox" id="render-keep" class="w-auto" checked>
+          Keep the current video${one ? '' : 's'} in reserve
+        </label>
+        <p id="render-keep-note" class="mf-choice-note"></p>
+        <div class="mt-5 row row-end">
+          <button type="button" id="render-cancel">Cancel</button>
+          <button type="button" id="render-ok" class="btn-primary">Render</button>
+        </div>
+      </div>`;
+    document.body.appendChild(overlay);
+    const box = overlay.querySelector('#render-keep');
+    const note = overlay.querySelector('#render-keep-note');
+    const full = videos.filter(v => v.reserve.length >= limit);
+    const describe = () => {
+      if (!box.checked) {
+        note.textContent = `The current video${one ? ' is' : 's are'} gone for good once the new render succeeds.`;
+      } else if (full.length) {
+        // More than one when the number in Settings was lowered since.
+        note.textContent = full.map(v => `#${v.number}'s reserve is full (${limit}). When the new render succeeds, the one there longest is ` +
+          `removed for good: rendered ${v.reserve.slice(limit - 1).map(r => fmtWhen(r.rendered_at)).join('; ')}.`).join('\n') +
+          '\n\nTo keep it, remove another one first (Videos, under the player) or raise the number in Settings.';
+      } else {
+        note.textContent = `You can play and restore ${one ? 'it' : 'them'} under the player in Videos. ` +
+          (one ? `#${videos[0].number} then has ${videos[0].reserve.length + 1} of ${limit} in reserve.` : `Each Tale keeps up to ${limit}.`);
+      }
+      note.classList.toggle('is-warn', !box.checked || full.length > 0);
+    };
+    describe();
+    box.addEventListener('change', describe);
+    const finish = (result) => { overlay.remove(); resolve(result); };
+    overlay.querySelector('#render-ok').onclick = () => finish({ keep: box.checked });
+    overlay.querySelector('#render-cancel').onclick = () => finish(null);
+    overlay.onclick = (ev) => { if (ev.target === overlay) finish(null); };
+  });
+}
+
 // Same overlay/card structure as confirmModal, with one button: for a
 // message that stops an action rather than asking to go ahead.
 function noticeModal(message, closeLabel = 'Close') {
@@ -4755,6 +4842,7 @@ async function renderProjectList() {
   </div>`;
   sidebar.innerHTML = '';
   sidebar.classList.remove('collapsed');
+  setPhonePane('app');
   positionSidebarToggle();
   if (pre && projects.includes(pre)) selectProject(pre);
 }
@@ -4875,10 +4963,9 @@ async function selectProject(name) {
 // panel; clicking the other tab switches content without needing a
 // separate expand step.
 async function renderSidebar() {
-  if (!state.project) { sidebar.innerHTML = ''; sidebar.classList.remove('collapsed'); updateSidebarTabButtons(); return; }
+  if (!state.project) { sidebar.innerHTML = ''; sidebar.classList.remove('collapsed'); setPhonePane('app'); return; }
   if (state.sidebarCollapsed === undefined) state.sidebarCollapsed = localStorage.getItem('sidebarCollapsed') === '1';
   if (!state.sidebarActiveTab) state.sidebarActiveTab = localStorage.getItem('sidebarActiveTab') || 'videos';
-  sidebar.classList.toggle('collapsed', state.sidebarCollapsed);
   updateSidebarTabButtons();
 
   if (state.sidebarActiveTab === 'chat') {
@@ -4896,14 +4983,44 @@ async function renderSidebar() {
     if (!state.mediaTab) state.mediaTab = 'active';
     if (state.mediaFilter === undefined) state.mediaFilter = '';
     renderPlayerCard();
-    const { videos } = await api('GET', `/api/videos?project=${encodeURIComponent(state.project)}`);
-    state.videos = videos;
-    renderListCard();
+    state.reservePlaying = null;
+    await reloadVideos();
   }
   positionSidebarToggle();
 }
 
+// A phone has no room for the app and the side panel next to each other,
+// and stacked, the videos started two screens down. So it shows one at a
+// time: the tab stack becomes a bar at the bottom (Project / Videos /
+// Chat) and this picks which is on screen. Must match app.css's phone
+// block. On a wide window data-pane is set but nothing reads it.
+const phoneLayout = window.matchMedia('(max-width: 900px)');
+const phonePaneScroll = { app: 0, panel: 0 };
+function setPhonePane(pane) {
+  const current = document.body.dataset.pane || 'app';
+  if (pane !== current) {
+    if (phoneLayout.matches) {
+      phonePaneScroll[current] = window.scrollY;
+      const video = document.querySelector('#player video');
+      if (video) video.pause();   // hidden, it would keep talking
+    }
+    document.body.dataset.pane = pane;
+    if (phoneLayout.matches) window.scrollTo(0, phonePaneScroll[pane]);
+  }
+  updateSidebarTabButtons();
+}
+
 function selectSidebarTab(tab) {
+  if (phoneLayout.matches) {
+    // Switching back must not reload the panel: that would stop the video
+    // and throw away a half-written note.
+    const same = state.sidebarActiveTab === tab && sidebar.innerHTML;
+    state.sidebarActiveTab = tab;
+    localStorage.setItem('sidebarActiveTab', tab);
+    setPhonePane('panel');
+    if (!same) renderSidebar();
+    return;
+  }
   if (!state.sidebarCollapsed && state.sidebarActiveTab === tab) {
     state.sidebarCollapsed = true;
   } else {
@@ -4919,7 +5036,10 @@ function updateSidebarTabButtons() {
   const videosBtn = document.getElementById('sidebar-tab-videos');
   const chatBtn = document.getElementById('sidebar-tab-chat');
   if (!videosBtn || !chatBtn) return;
-  const showActive = state.project && !state.sidebarCollapsed;
+  const onPhone = phoneLayout.matches;
+  const showActive = state.project && (onPhone ? document.body.dataset.pane === 'panel' : !state.sidebarCollapsed);
+  document.getElementById('sidebar-tab-project').classList.toggle('active', onPhone && !showActive);
+  sidebar.classList.toggle('collapsed', !!state.project && !onPhone && !!state.sidebarCollapsed);
   videosBtn.classList.toggle('active', showActive && state.sidebarActiveTab === 'videos');
   chatBtn.classList.toggle('active', showActive && state.sidebarActiveTab === 'chat');
 }
@@ -4933,6 +5053,8 @@ function positionSidebarToggle() {
   const stack = document.getElementById('sidebar-tabs');
   if (!stack || !state.project) { if (stack) stack.style.display = 'none'; return; }
   stack.style.display = '';
+  // A phone's bar sits where app.css puts it.
+  if (phoneLayout.matches) { stack.style.top = stack.style.left = ''; return; }
   const rect = sidebar.getBoundingClientRect();
   stack.style.top = `${Math.max(rect.top, 80)}px`;
   stack.style.left = `${Math.max(rect.left - stack.offsetWidth, 0)}px`;
@@ -4941,6 +5063,7 @@ function positionSidebarToggle() {
 new ResizeObserver(() => positionSidebarToggle()).observe(sidebar);
 window.addEventListener('scroll', () => positionSidebarToggle(), { passive: true });
 window.addEventListener('resize', () => positionSidebarToggle());
+phoneLayout.addEventListener('change', () => { updateSidebarTabButtons(); positionSidebarToggle(); });
 // Belt-and-suspenders for the drag-resize handle specifically: a native
 // CSS resize drag ends with mouseup, so this catches the final size even
 // in a context where ResizeObserver doesn't fire promptly (confirmed).
@@ -5004,6 +5127,26 @@ function playAdjacentVideo(dir) {
   renderListCard();
   if (next.video_file) playVideo(next.folder, next.location, next.video_file);
   else { state.playerHtml = null; renderPlayerCard(); }
+}
+
+// Safari on an iPhone can't put a page element in full screen, only a
+// bare <video>, which loses Prev/Next/Move and the feedback box. There
+// the player covers the page instead (.is-full, same look as :fullscreen).
+function isPlayerFull(wrap) {
+  return !!wrap && (document.fullscreenElement === wrap || wrap.classList.contains('is-full'));
+}
+function enterPlayerFull() {
+  const wrap = document.getElementById('player-fs-wrap');
+  if (!wrap) return;
+  if (wrap.requestFullscreen) { wrap.requestFullscreen().catch(() => {}); return; }
+  wrap.classList.add('is-full');
+  document.body.classList.add('player-is-full');
+}
+function exitPlayerFull() {
+  const wrap = document.getElementById('player-fs-wrap');
+  if (wrap) wrap.classList.remove('is-full');
+  document.body.classList.remove('player-is-full');
+  if (document.fullscreenElement && document.exitFullscreen) document.exitFullscreen().catch(() => {});
 }
 
 // Catches the <video> element's own native fullscreen when
@@ -5130,6 +5273,38 @@ function updateFsOverlay() {
   if (!wrap.querySelector('#feedback-queue-banner')) wrap.insertAdjacentHTML('beforeend', feedbackBanner);
 }
 
+// "18 Dec, 22:40" in the viewer's own time zone.
+function fmtWhen(iso) {
+  return iso ? new Date(iso).toLocaleString(undefined, { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : 'unknown date';
+}
+
+// The reserve (dream_step.stage_reserve onwards): earlier videos of this
+// Tale that a re-render replaced. The current one heads the list, so
+// "which am I watching" and "what would come back" are answered in one place.
+function reserveHtml(v) {
+  if (!v || !(v.reserve || []).length) return '';
+  const playing = state.reservePlaying;
+  const row = (id, when, seeds, buttons) => `
+    <li class="reserve-item${(playing || '') === id ? ' selected' : ''}">
+      <div class="reserve-what">
+        <div>${id ? 'Rendered' : 'Current, rendered'} ${esc(when)}</div>
+        ${seeds ? `<div class="muted text-sm">Seeds: ${seeds.map(n => esc(String(n))).join(', ')}</div>` : ''}
+      </div>
+      <div class="row">${buttons}</div>
+    </li>`;
+  return `
+    <section class="reserve" aria-label="Reserve">
+      <h4>Reserve <span class="muted">${v.reserve.length} kept</span></h4>
+      <ul>
+        ${row('', fmtWhen(v.rendered_at), null, playing ? '<button data-action="reserve-current">Play</button>' : '')}
+        ${v.reserve.map(r => row(r.id, fmtWhen(r.rendered_at), r.seeds, `
+          <button data-action="reserve-play" data-id="${esc(r.id)}">Play</button>
+          <button data-action="reserve-restore" data-id="${esc(r.id)}">Restore</button>
+          <button data-action="reserve-delete" data-id="${esc(r.id)}" aria-label="Remove the video rendered ${esc(fmtWhen(r.rendered_at))}">Remove</button>`)).join('')}
+      </ul>
+    </section>`;
+}
+
 function renderPlayerCard() {
   const sel = state.selected;
   const manage = sel ? `
@@ -5142,7 +5317,8 @@ function renderPlayerCard() {
       <button data-action="delete">Delete</button>
     </div>
     ${selectedVideo() && selectedVideo().number_owner ? `<p class="muted text-sm">#${selectedVideo().number}'s row is now titled ${esc(selectedVideo().number_owner)}, so this video can't be uploaded or rendered again under it. Rename it if it is the same Tale with a corrected title; Renumber it if the row now holds another idea.</p>` : ''}
-    ${selectedVideo() && selectedVideo().seeds ? `<p class="muted text-sm" title="The random seeds this video was rendered with. A re-render reuses them unless New seed is ticked in Manage, so only what you changed differs.">Seeds: ${selectedVideo().seeds.map(n => esc(String(n))).join(', ')}</p>` : ''}` : '';
+    ${selectedVideo() && selectedVideo().seeds ? `<p class="muted text-sm" title="The random seeds this video was rendered with. A re-render reuses them unless New seed is ticked in Manage, so only what you changed differs.">Seeds: ${selectedVideo().seeds.map(n => esc(String(n))).join(', ')}</p>` : ''}
+    ${reserveHtml(selectedVideo())}` : '';
   const { fsControls, feedbackInline, feedbackBanner } = buildFsOverlayHtml();
 
   // Replacing player-fs-wrap's own innerHTML (or its parent's, which
@@ -5157,7 +5333,7 @@ function renderPlayerCard() {
   // Fullscreen API only renders the fullscreened element's own
   // subtree), so nothing is lost by leaving them untouched here.
   const wrap = document.getElementById('player-fs-wrap');
-  if (wrap && document.fullscreenElement === wrap) {
+  if (isPlayerFull(wrap)) {
     document.getElementById('player').innerHTML =
       state.playerHtml || '<div class="muted">select a video below to play</div>';
     updateFsOverlay();
@@ -5434,6 +5610,10 @@ sidebar.addEventListener('click', (ev) => {
     else if (action === 'renumber') renumberVideo(state.selected.folder, state.selected.location);
     else if (action === 'retitle') retitleVideo(state.selected.folder, state.selected.location);
     else if (action === 'check-list') checkVideoList();
+    else if (action === 'reserve-current') playVideo(state.selected.folder, state.selected.location, state.selected.video_file);
+    else if (action === 'reserve-play') playVideo(state.selected.folder, state.selected.location, state.selected.video_file, actionBtn.dataset.id);
+    else if (action === 'reserve-restore') restoreReserve(actionBtn.dataset.id);
+    else if (action === 'reserve-delete') removeReserve(actionBtn.dataset.id);
     else if (action === 'feedback') submitVideoFeedback();
     // updateFsOverlay (not renderPlayerCard) -- the video itself isn't
     // changing, so don't touch #player and force a reload/rebuffer of it.
@@ -5442,11 +5622,8 @@ sidebar.addEventListener('click', (ev) => {
     else if (action === 'fs-review-retry') runInlineFeedbackPreview(state.fsFeedbackReview.note, null);
     else if (action === 'fs-review-refine') submitInlineRefine();
     else if (action === 'fs-review-accept') acceptInlineFeedback();
-    else if (action === 'fullscreen') {
-      const wrap = document.getElementById('player-fs-wrap');
-      if (wrap && wrap.requestFullscreen) wrap.requestFullscreen().catch(() => {});
-    }
-    else if (action === 'fs-exit') { if (document.exitFullscreen) document.exitFullscreen().catch(() => {}); }
+    else if (action === 'fullscreen') enterPlayerFull();
+    else if (action === 'fs-exit') exitPlayerFull();
     else if (action === 'fs-prev') playAdjacentVideo(-1);
     else if (action === 'fs-next') playAdjacentVideo(1);
     return;
@@ -5457,7 +5634,9 @@ sidebar.addEventListener('click', (ev) => {
   state.selected = { folder, location, video_file: video };
   renderListCard(); // just to move the "selected" highlight -- player card handled below
   if (video) playVideo(folder, location, video);
-  else { state.playerHtml = null; renderPlayerCard(); }
+  else { state.playerHtml = null; state.reservePlaying = null; renderPlayerCard(); }
+  // The player is above the list on a phone, so it can be off screen.
+  if (phoneLayout.matches) window.scrollTo(0, 0);
 });
 
 sidebar.addEventListener('input', (ev) => {
@@ -5470,13 +5649,19 @@ sidebar.addEventListener('input', (ev) => {
   filterInput.selectionStart = filterInput.selectionEnd = pos;
 });
 
-function playVideo(folder, location, filename) {
+// reserveId: play a video kept in this one's reserve instead.
+function playVideo(folder, location, filename, reserveId = null) {
   // A stale review (or an in-progress "generating...") from whatever
   // video was showing before must not carry over onto this new one --
   // same reasoning the old plain textarea had for clearing itself on
   // navigation, just now covering the whole propose/accept state.
   state.fsFeedbackReview = null;
-  const src = `/media/${encodeURIComponent(state.project)}/${location}/${encodeURIComponent(folder)}/${encodeURIComponent(filename)}`;
+  state.reservePlaying = reserveId;
+  // The same address holds another video after a re-render or a Restore;
+  // without the render time in it the browser can replay the old one.
+  const v = (state.videos || []).find(x => x.folder === folder && x.location === location);
+  const src = `/${reserveId ? 'reserve-media' : 'media'}/${encodeURIComponent(state.project)}/${location}/${encodeURIComponent(folder)}/` +
+    (reserveId ? encodeURIComponent(reserveId) : `${encodeURIComponent(filename)}?t=${encodeURIComponent((v && v.rendered_at) || '')}`);
   // controlsList="nofullscreen" hides the <video> element's OWN native
   // fullscreen button (Chrome/Edge honor this; Firefox has no such
   // attribute and shows it anyway, caught instead by the
@@ -5485,7 +5670,7 @@ function playVideo(folder, location, filename) {
   // bypassing player-fs-wrap entirely and losing Prev/Next/Move/Review
   // mode. The app's own "Fullscreen" button (and the redirect below) are
   // the only paths meant to reach real fullscreen.
-  state.playerHtml = `<video controls autoplay controlsList="nofullscreen" style="width:100%;border-radius:6px" src="${src}"></video>`;
+  state.playerHtml = `<video controls autoplay playsinline controlsList="nofullscreen" style="width:100%;border-radius:6px" src="${src}"></video>`;
   renderPlayerCard();
 }
 
@@ -5599,6 +5784,53 @@ function renumberPositionModal(v, pos) {
   });
 }
 
+// After the selected video's reserve changed: new list, same selection.
+async function reloadVideos() {
+  const data = await api('GET', `/api/videos?project=${encodeURIComponent(state.project)}`);
+  state.videos = data.videos;
+  state.reserveLimit = data.reserve_limit;
+  if (document.getElementById('sidebar-list-card')) renderListCard();
+}
+
+async function restoreReserve(id) {
+  const v = selectedVideo();
+  const take = v && v.reserve.find(r => r.id === id);
+  if (!take) return;
+  const back = take.has_pictures
+    ? 'Its script, pictures, weights and seeds go back into Manage with it, so the next render carries on from this one.'
+    : 'It was rendered before the tool kept pictures and weights with a video, so only its script and seeds go back into Manage with it. The pictures there stay as they are now.';
+  if (!await confirmModal(`Restore the video of #${v.number} rendered ${fmtWhen(take.rendered_at)}?\n\n` +
+      `It becomes the current video. ${back}\n\nThe current video takes its place in the reserve, so you can ` +
+      `switch back. Title, description and tags stay as they are.`, 'Restore')) return;
+  try {
+    await api('POST', '/api/videos/reserve/restore', { project: state.project, folder: v.folder, location: v.location, id });
+    await reloadVideos();
+    const now = selectedVideo();
+    if (now) { state.selected.video_file = now.video_file; playVideo(now.folder, now.location, now.video_file); }
+    // Manage still shows the script and pictures of the video just replaced.
+    if ((state.manageRows || []).some(r => r.number === v.number) && document.getElementById('manage-table-wrap')) {
+      if (manageEditedNumbers().length) {
+        await noticeModal(`Restored. Manage still shows #${v.number}'s previous script, because you have unsaved ` +
+          `edits there. Save or drop them, then load the rows again before you render.`);
+      } else await loadManageTable();
+    }
+  } catch (e) { alert(e.message); }
+}
+
+async function removeReserve(id) {
+  const v = selectedVideo();
+  const take = v && v.reserve.find(r => r.id === id);
+  if (!take) return;
+  if (!await confirmModal(`Remove the video of #${v.number} rendered ${fmtWhen(take.rendered_at)} from the reserve?\n\n` +
+      `The current video is not touched. This cannot be undone.`, 'Remove')) return;
+  try {
+    await api('POST', '/api/videos/reserve/delete', { project: state.project, folder: v.folder, location: v.location, id });
+    await reloadVideos();
+    if (state.reservePlaying === id) playVideo(v.folder, v.location, v.video_file);
+    else renderPlayerCard();
+  } catch (e) { alert(e.message); }
+}
+
 async function retitleVideo(folder, location) {
   const v = selectedVideo();
   if (!v) return;
@@ -5649,7 +5881,7 @@ async function deleteVideo(folder, location) {
   const label = v && v.number != null ? `#${v.number} "${folder}"` : `"${folder}"`;
   const where = location === 'active' ? 'Active' : 'Reviewed';
   const hasVideo = v && v.video_file ? `its video file (${v.video_file})` : 'no video file';
-  if (!await confirmModal(`Permanently delete ${label} from ${where}?\n\nThis removes the whole folder -- ${hasVideo}, its .txt sidecar, and any reference images inside it. This cannot be undone.`)) return;
+  if (!await confirmModal(`Permanently delete ${label} from ${where}?\n\nThis removes the whole folder -- ${hasVideo}, its .txt sidecar, and any reference images inside it${v && (v.reserve || []).length ? `, and the ${v.reserve.length} earlier video${v.reserve.length === 1 ? '' : 's'} in its reserve` : ''}. This cannot be undone.`)) return;
   try {
     await api('POST', '/api/videos/delete', { project: state.project, folder, location });
     state.selected = null;
@@ -6250,7 +6482,7 @@ function uploadTemplateSection(template, error) {
         <span class="badge ${error ? 'badge-danger' : 'badge-ok'}">${error ? 'needs setup' : 'ok'}</span>
       </div>
       ${error ? `<div class="text-danger muted">${esc(error)}</div>` : ''}
-      <p class="m-0 mb-5 muted">Hover any <span class="mf-help">?</span> for what a field does and a link to YouTube's own page for its current rules -- YouTube changes these, the links stay current.</p>
+      <p class="m-0 mb-5 muted">Tap or hover any <span class="mf-help">?</span> for what a field does and a link to YouTube's own page for its current rules -- YouTube changes these, the links stay current.</p>
       <label>YouTube channel handle <span class="mf-help" title="The @handle of the YouTube channel this project uploads to. Find it in YouTube Studio > Customisation > Basic info, or at the top of the channel page. Used as a safety check: uploads are refused if the Google account you connect belongs to a different channel, so a video can never land on the wrong one.">?</span> <input id="ut-channel_handle" value="${esc(t.channel_handle)}"></label>
       <label>Episode label (e.g. Tale, Dream) <span class="mf-help" title="The word used in output folder and file names and in every video title, as '<label> #N <title>' (e.g. 'Tale #12 The Otter'). Changing it later renames nothing already rendered or uploaded, so pick it once.">?</span> <input id="ut-episode_label" value="${esc(t.episode_label)}"></label>
       <label>YouTube category ID <span class="mf-help" title="YouTube's numeric video category, set through the API only (Studio shows the name, not the number). Common IDs: 1 Film & Animation, 15 Pets & Animals, 22 People & Blogs, 23 Comedy, 24 Entertainment, 27 Education, 28 Science & Technology. Current full list per region: https://developers.google.com/youtube/v3/docs/videoCategories/list">?</span> <input id="ut-category_id" value="${esc(t.category_id || '24')}"></label>
@@ -6749,7 +6981,7 @@ function renderManageTable() {
                    onchange="toggleManageSelectAll(this.checked)">
           </th>
           ${th('#', 'Row number, plus status badges: new (no spec yet), from list (title/premise pre-filled from the master concept list), rendered, uploaded.', textFilter('number', 'filter #'))}
-          ${th('Title', 'The video’s title. Type it directly and it’s saved verbatim; leave blank with "AI: spec" ticked to have it composed.', textFilter('title'))}
+          ${th('Title', 'The video’s title. Type it directly and it’s saved verbatim; leave blank with "AI: spec" ticked to have it composed.', textFilter('title', 'filter title'))}
           ${th('Premise', 'A 1-2 sentence internal story summary -- context for the AI, not shown to viewers.', textFilter('premise'))}
           ${th('Positive prompt', 'The actual animation prompt. Needs [Scene Setup]: and [Timeline & Audio Sync]: sections, at least 2 timestamped beats each with Video: and Audio: lines.', textFilter('positive_prompt'))}
           ${th('Negative prompt', 'What to avoid in the render. A sensible default is applied if left blank.', textFilter('negative_prompt'))}
@@ -6774,11 +7006,13 @@ function renderManageTable() {
       </thead>
       <tbody>${state.manageRows.map(manageRowHtml).join('')}</tbody>
     </table></div>
-    <div class="my-5 row">
+    <div class="my-5 row mf-actions">
+      <div class="row mf-actions-main">
       <button id="manage-run-video-btn" class="btn-primary" onclick="handleManagePrimaryClick()">Render video</button>
       <span class="mf-help" title="One button, two modes depending on the SELECTED+visible rows: if any of them still has a blank field, this reads 'Auto-generate missing content' -- fields you've already filled in are used exactly as-is, only blanks get AI-composed, then the table refreshes so you can review before rendering. Once every selected row is fully filled in, it reads 'Render video' -- renders for the first time if a row has no video yet, or RE-RENDERS and overwrites the existing one if it does. Always confirms what it's about to do first.">?</span>
       <button id="manage-save-text-btn" style="display:none" onclick="saveManageText(manageEditedNumbers())"
               title="Saves every row with unsaved edits, ticked or not, exactly as typed. Never calls the AI and never renders. If a video is already on YouTube, use Update metadata in the Upload tab afterwards to change it there.">Save text</button>
+      </div>
       <button id="manage-clear-btn" class="btn-danger" onclick="runManageClearContent()">Clear content</button>
       <span class="mf-help" title="Wipes spec content (and any staged reference images) for every selected+visible row back to a blank 'new' state, ready for a completely fresh generation. Never touches an already-rendered video -- use Delete video for that.">?</span>
       <label class="w-auto gap-3 ml-auto row" title="Re-renders normally reuse the current video's seeds, so only what you changed differs between two takes. Tick this for new random seeds, which give different motion. Applies to the next Render video only.">
@@ -6885,19 +7119,44 @@ function applyManageFilters() {
   });
 }
 
+// On a phone each row is a card that shows number and title until it is
+// opened (app.css's phone block). Kept outside the rows so a reload after
+// a save or a new picture doesn't close the one being worked on.
+const manageOpenRows = new Set();
+function setManageRowOpen(number, open) {
+  if (open) manageOpenRows.add(number); else manageOpenRows.delete(number);
+  const tr = document.querySelector(`#manage-table-wrap tr[data-number="${number}"]`);
+  if (!tr) return;
+  tr.classList.toggle('mf-open', open);
+  const btn = tr.querySelector('.mf-row-toggle');
+  btn.textContent = open ? 'Close' : 'Open';
+  btn.setAttribute('aria-expanded', open);
+}
+// A tap anywhere on a closed card opens it; without this a tap on the
+// title would start editing it. Capture phase, to run before the cell's
+// own onclick.
+document.addEventListener('click', (ev) => {
+  if (!phoneLayout.matches) return;
+  const tr = ev.target.closest('#manage-table-wrap tbody tr:not(.mf-open)');
+  if (!tr || ev.target.closest('input, button, label')) return;
+  ev.stopPropagation();
+  setManageRowOpen(Number(tr.dataset.number), true);
+}, true);
+
 function manageRowHtml(row) {
   const n = row.number;
   const type = workflowToType(row.workflow);
   const badges = `${!row.exists ? '<span class="badge">new</span>' : ''}${row.from_concept_list ? '<span class="badge" title="title/premise pre-filled from the master concept list">from list</span>' : ''}${row.rendered ? '<span class="badge">rendered</span>' : ''}${row.uploaded ? '<span class="badge">uploaded</span>' : ''}`;
   return `
-    <tr data-number="${n}">
-      <td><input type="checkbox" class="mf-select" ${manageIsDeselected(n) ? '' : 'checked'}
+    <tr data-number="${n}" class="${manageOpenRows.has(n) ? 'mf-open' : ''}">
+      <td><input type="checkbox" class="mf-select" aria-label="Select #${n}" ${manageIsDeselected(n) ? '' : 'checked'}
                   onchange="setManageRowSelected(${n}, this.checked)"></td>
       <td>#${n}<br>${badges}<br>
         <button type="button" class="mf-save-text-btn" data-number="${n}" style="font-size:0.7em;padding:0 0.35em;margin-top:0.2rem;display:none" onclick="saveManageText([${n}])"
                 title="Save what you typed in THIS row, exactly as it is. Never calls the AI and never renders.">Save text</button>
         <button type="button" class="mf-revert-btn" data-number="${n}" style="font-size:0.7em;padding:0 0.35em;margin-top:0.2rem;display:${state.manageRowSnapshots && state.manageRowSnapshots[n] ? '' : 'none'}" onclick="reloadManageRow(${n})"
                 title="Reload just THIS row from what's actually saved on disk, discarding any unsaved edits to it -- other rows are untouched. Use this to back out of a generate/edit you didn't want, without losing work on other rows.">Revert row</button>
+        <button type="button" class="mf-row-toggle" aria-expanded="${manageOpenRows.has(n)}" onclick="setManageRowOpen(${n}, !manageOpenRows.has(${n}))">${manageOpenRows.has(n) ? 'Close' : 'Open'}</button>
       </td>
       ${manageCellHtml('title', row.title)}
       ${manageCellHtml('premise', row.premise)}
@@ -8039,14 +8298,29 @@ async function runManageVideoGen(selected) {
     : '';
   const newSeed = !!document.getElementById('manage-new-seed')?.checked;
   const seedNote = newSeed
-    ? ' with NEW seeds, so the motion will differ'
-    : ' with the same seeds as the current video, so only your changes differ (tick New seed for different motion)';
+    ? 'New seeds, so the motion will differ.'
+    : 'Same seeds, so only your changes differ (tick New seed for different motion).';
+  const firstTime = numbers.filter(n => !alreadyRendered.includes(n));
   const message = alreadyRendered.length
-    ? `Render video for #${fmtRanges(numbers)}${saveNote}? #${fmtRanges(alreadyRendered)} already ` +
-      `${alreadyRendered.length === 1 ? 'has' : 'have'} a video and will be RE-RENDERED${seedNote}, ` +
-      `overwriting the current one; any others render for the first time. Continue?`
+    ? `Render #${fmtRanges(alreadyRendered)} again${saveNote}? The new video replaces the current one. ${seedNote}` +
+      (firstTime.length ? `\n\n#${fmtRanges(firstTime)} ${firstTime.length === 1 ? 'renders' : 'render'} for the first time.` : '')
     : `Render video for #${fmtRanges(numbers)}${saveNote}? This starts real GPU rendering. Continue?`;
-  if (!await confirmModal(message)) return;
+  // Asked fresh: the reserve may have changed since the page loaded. Only
+  // videos a render will really replace (Active, with a file) can be kept.
+  let replaced = [], limit = 0;
+  if (alreadyRendered.length) {
+    try {
+      const data = await api('GET', `/api/videos?project=${encodeURIComponent(state.project)}`);
+      limit = data.reserve_limit;
+      replaced = data.videos.filter(v => v.location === 'active' && v.video_file && alreadyRendered.includes(v.number));
+    } catch (e) { alert(e.message); return; }
+  }
+  let keepReserve = false;
+  if (replaced.length && limit) {
+    const answer = await renderConfirmModal(message, replaced, limit);
+    if (!answer) return;
+    keepReserve = answer.keep;
+  } else if (!await confirmModal(message)) return;
   const btn = document.getElementById('manage-run-video-btn');
   btn.disabled = true;
   const originalLabel = btn.textContent;
@@ -8070,7 +8344,7 @@ async function runManageVideoGen(selected) {
   const verbose = document.getElementById('manage-verbose').checked;
   const jobIds = [];
   try { jobIds.push((await api('POST', '/api/generate', { project: state.project, numbers: numbersStr, type: '', verbose })).job_id); } catch (e) {}
-  try { jobIds.push((await api('POST', '/api/rework', { project: state.project, numbers: numbersStr, type: '', verbose, new_seed: newSeed })).job_id); } catch (e) {}
+  try { jobIds.push((await api('POST', '/api/rework', { project: state.project, numbers: numbersStr, type: '', verbose, new_seed: newSeed, keep_reserve: keepReserve })).job_id); } catch (e) {}
   // One render at a time: a forgotten tick would quietly re-roll the next take too.
   const seedBox = document.getElementById('manage-new-seed');
   if (seedBox) seedBox.checked = false;
@@ -8168,7 +8442,8 @@ function renderFailureCallout(combinedLog, combinedError) {
 function jumpToManageRow(number) {
   const tr = document.querySelector(`tr[data-number="${number}"]`);
   if (!tr) { alert(`#${number} isn't currently loaded in the table above -- load it first.`); return; }
-  tr.scrollIntoView({behavior: 'smooth', block: 'center'});
+  if (phoneLayout.matches) setManageRowOpen(number, true);
+  tr.scrollIntoView({behavior: 'smooth', block: phoneLayout.matches ? 'start' : 'center'});
   tr.classList.add('mf-row-flash');
   setTimeout(() => tr.classList.remove('mf-row-flash'), 2000);
 }
@@ -9325,7 +9600,9 @@ function analyticsTrendChartSvg(dailyTrend) {
   const valuesA = pointsA.map(p => p[metric] || 0);
   const valuesB = (rawB && rawB.length >= 2) ? rawB.slice(0, n).map(p => p[metric] || 0) : null;
 
-  const w = 720, h = 180;
+  // Drawn at the phone's own width: scaled down from 720 its labels were
+  // 5px high.
+  const w = phoneLayout.matches ? Math.min(720, Math.max(280, document.documentElement.clientWidth - 82)) : 720, h = 180;
   const maxV = Math.max(...valuesA, ...(valuesB || []), 1);
   const axisLabels = [0, 0.5, 1].map(f => Math.round(maxV * f));
   const padL = Math.max(28, 7 * String(maxV).length + 6);
@@ -9395,7 +9672,7 @@ function analyticsTrendChartSvg(dailyTrend) {
     ${seriesShape}
     ${hoverCols}
   </svg>
-  <div class="muted">${totalA.toLocaleString()} ${esc(metric.replace('_', ' '))} in this period per YouTube's reporting feed, peak day ${Math.max(...valuesA).toLocaleString()}${compareNote} -- hover anywhere over a day's column for its exact value</div>`;
+  <div class="muted">${totalA.toLocaleString()} ${esc(metric.replace('_', ' '))} in this period per YouTube's reporting feed, peak day ${Math.max(...valuesA).toLocaleString()}${compareNote} -- tap or hover a day's column for its exact value</div>`;
 }
 
 function analyticsCorrelationTableHtml(rows, keyName, keyLabel) {
@@ -10052,6 +10329,39 @@ new MutationObserver((mutations) => {
     }
   }
 }).observe(document.body, { childList: true, subtree: true });
+
+// The same explanation on a tap or click: a title= only shows on hover,
+// which a phone doesn't have. Also for status pills, whose detail lives in
+// their title= too, and for the trend chart's day columns.
+let helpBubble = null;
+function closeHelpBubble() { if (helpBubble) { helpBubble.remove(); helpBubble = null; } }
+document.addEventListener('click', (ev) => {
+  if (helpBubble && helpBubble.contains(ev.target)) return;   // its links
+  const el = ev.target.closest('.mf-help[title], .badge[title], svg rect');
+  const chartTitle = el && el.querySelector('title');
+  const text = el && (chartTitle ? chartTitle.textContent : el.title);
+  const reopen = el && !(helpBubble && helpBubble.anchor === el);
+  closeHelpBubble();
+  if (!reopen || !text || typeof text !== 'string') return;
+  ev.preventDefault();   // inside a <label> it would also toggle the field
+  ev.stopPropagation();
+  helpBubble = document.createElement('div');
+  helpBubble.className = 'help-bubble';
+  helpBubble.setAttribute('role', 'status');
+  // Upload's notes end with the address of YouTube's own page.
+  helpBubble.innerHTML = esc(text).replace(/https?:\/\/[^\s<]+[^\s<.,)]/g, u => `<a href="${u}" target="_blank" rel="noopener">${u}</a>`);
+  helpBubble.anchor = el;
+  document.body.appendChild(helpBubble);
+  const at = chartTitle ? new DOMRect(ev.clientX, ev.clientY, 0, 0) : el.getBoundingClientRect(), box = helpBubble.getBoundingClientRect();
+  const below = at.bottom + 8 + box.height < window.innerHeight;
+  helpBubble.style.top = `${Math.max(8, below ? at.bottom + 8 : at.top - 8 - box.height)}px`;
+  helpBubble.style.left = `${Math.max(8, Math.min(at.left, document.documentElement.clientWidth - box.width - 8))}px`;
+}, true);
+document.addEventListener('keydown', (ev) => {
+  if (ev.key === 'Escape') closeHelpBubble();
+  else if ((ev.key === 'Enter' || ev.key === ' ') && ev.target.matches && ev.target.matches('.mf-help')) { ev.preventDefault(); ev.target.click(); }
+});
+window.addEventListener('scroll', (ev) => { if (ev.target !== helpBubble) closeHelpBubble(); }, { passive: true, capture: true });
 
 renderProjectList();
 checkDependenciesOnBoot();
