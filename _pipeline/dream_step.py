@@ -5445,6 +5445,33 @@ def record_history(number, event_type):
     HISTORY_PATH.write_text(json.dumps(history, indent=2), encoding="utf-8")
 
 
+def drop_dead_picture_paths(number, spec):
+    """Forget fml2v picture paths that point at nothing, so the render
+    draws those pictures instead of stopping with "does not exist". A
+    path still counts when a file of the same name with another extension
+    is there: generate_dream uses that one.
+
+    Delete video keeps a Tale's pictures under Earlier, but the script
+    still named the files in the deleted folder. Until v1.4.0 saving all
+    three picture descriptions happened to clear such paths; now nothing
+    did, so the next render failed."""
+    changed = False
+    for field in ("fml2v_first_image", "fml2v_middle_image", "fml2v_last_image"):
+        stored = spec.get(field)
+        if not stored:
+            continue
+        path = resolve_stored_rel_path(DREAMS_ROOT, stored)
+        if path.exists() or (path.parent.is_dir() and any(
+                p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS for p in path.parent.glob(f"{path.stem}.*"))):
+            continue
+        spec[field] = ""
+        changed = True
+        print(f"[dream_step] #{number}: {field} named a picture that is no longer there "
+              f"({stored}), so the render draws that one again.", flush=True)
+    if changed:
+        (DATA_DIR / f"spec_{number:03d}.json").write_text(json.dumps(spec, indent=2), encoding="utf-8")
+
+
 def check_image_prerequisites(number, spec):
     """For i2v/fml2v, verify a usable reference image exists (or a
     generate-prompt is provided) BEFORE launching the render subprocess,
@@ -5629,6 +5656,8 @@ def run_render(number, event_type, randomize_seeds=False, verbose=False, cancel_
         # find them: it drew its own in their place.
         folder.mkdir(exist_ok=True)
         migrate_uploaded_images(number, spec)
+    if spec.get("workflow") == "fml2v":
+        drop_dead_picture_paths(number, spec)
     check_image_prerequisites(number, spec)
     # True when the spec already points at real, already-existing image
     # file(s) BEFORE this render even starts (image_path / fml2v_first_

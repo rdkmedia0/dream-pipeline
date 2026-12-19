@@ -261,5 +261,54 @@ class RenderDrawsTest(_Case):
         self.assertIn("three tails", self.row()["pictures"]["last"]["info"]["note"])
 
 
+
+class DeadPathsTest(_Case):
+    """A script that still names pictures in a deleted video's folder
+    (Delete video, 19 December 2026) draws them again, instead of stopping
+    the render with "does not exist"."""
+
+    def setUp(self):
+        super().setUp()
+        spec_path = self.data / "spec_143.json"
+        spec = json.loads(spec_path.read_text(encoding="utf-8"))
+        for slot, stem in (("first", 1), ("middle", 2), ("last", 3)):
+            spec[f"fml2v_{slot}_image"] = f"{FOLDER}/{stem}.png"  # as a render leaves it
+        spec_path.write_text(json.dumps(spec), encoding="utf-8")
+
+    def fields(self):
+        spec = json.loads((self.data / "spec_143.json").read_text(encoding="utf-8"))
+        return [spec.get(f"fml2v_{slot}_image") for slot in ("first", "middle", "last")]
+
+    def test_a_render_after_delete_video_draws_the_pictures_again(self):
+        (self.folder / f"{FOLDER}.mp4").write_bytes(b"video")
+        with redirect_stdout(self.log):
+            ds.delete_media_folder(FOLDER, "active")
+        seen = []
+
+        def render(cmd, cancel_check):
+            seen.append(self.fields())
+            return {"ok": False, "error": "stand-in render"}
+        self.addCleanup(setattr, ds, "_run_render_command", ds._run_render_command)
+        ds._run_render_command = render
+        with redirect_stdout(self.log), self.assertRaises(ds.RenderFailed):
+            ds.run_render(NUMBER, "rework")
+        self.assertEqual(seen, [["", "", ""]])
+        self.assertEqual(len(self.earlier("first")), 1)  # and the old one can still come back
+
+    def test_only_the_missing_one_is_forgotten(self):
+        (self.folder / "2.png").unlink()
+        spec = json.loads((self.data / "spec_143.json").read_text(encoding="utf-8"))
+        with redirect_stdout(self.log):
+            ds.drop_dead_picture_paths(NUMBER, spec)
+        self.assertEqual(self.fields(), [f"{FOLDER}/1.png", "", f"{FOLDER}/3.png"])
+
+    def test_the_same_picture_as_a_jpg_still_counts(self):
+        (self.folder / "1.png").rename(self.folder / "1.jpg")
+        spec = json.loads((self.data / "spec_143.json").read_text(encoding="utf-8"))
+        with redirect_stdout(self.log):
+            ds.drop_dead_picture_paths(NUMBER, spec)
+        self.assertEqual(self.fields()[0], f"{FOLDER}/1.png")
+
+
 if __name__ == "__main__":
     unittest.main()
