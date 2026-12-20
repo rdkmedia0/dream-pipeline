@@ -1110,6 +1110,10 @@ button, .video-item, .mf-help { -webkit-user-select: none; user-select: none; }
   .player-fs-wrap:is(:fullscreen, .is-full) .player-status-overlay { top: 5rem; }
 }
 
+/* New motion sits by the Render button and only shows for a re-render. */
+.mf-new-seed[hidden] { display: none !important; }
+.mf-new-seed { margin-left: 4px; }
+
 /* ---- The Tales layout (v1.6.0) -----------------------------------------
    Four places in a rail on the left (a bar at the bottom on a phone),
    Tales as a list beside one Tale's page. Manage and the side panel are
@@ -1173,8 +1177,7 @@ body.new-shell:not(.chat-open) .sidebar { display: none; }
 }
 .tl-search:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
 .tl-search input, .tl-search input:focus { border: 0; box-shadow: none; margin: 0; padding: 0.55rem 0; background: transparent; }
-.tl-filters { display: flex; gap: 6px; padding: 10px 12px; overflow-x: auto; scrollbar-width: none; flex: none; }
-.tl-filters::-webkit-scrollbar { display: none; }
+.tl-filters { display: flex; flex-wrap: wrap; gap: 6px; padding: 10px 12px; flex: none; }   /* wraps: a hidden-scrollbar row cut off All and Uploaded */
 .chip {
   flex: none; min-height: 32px; padding: 0 12px; border-radius: 999px; box-shadow: none;
   border: 1px solid var(--border); background: var(--card-bg); color: var(--fg); font-size: 13px; font-weight: 600;
@@ -1276,29 +1279,26 @@ body.new-shell:not(.chat-open) .sidebar { display: none; }
 }
 #tale-page .manage-table tbody tr td:nth-child(2) > :not(.mf-revert-btn) { display: none; }
 #tale-page .manage-table tbody tr td:nth-child(2) button { font-size: 13px !important; padding: 0.35rem 0.75rem !important; }
-#tale-page td[data-field="title"] { order: 1; }
+#tale-page td[data-field="title"] { order: 7; }
 #tale-page td[data-field="title"]::before { content: "Title"; }
-#tale-page td[data-field="premise"] { order: 2; }
+#tale-page td[data-field="premise"] { order: 1; }
 #tale-page td[data-field="premise"]::before { content: "Idea"; }
-#tale-page td.mf-images { order: 3; }
-#tale-page td.mf-images::before { content: "Pictures"; }
-#tale-page td.mf-images:not(:has(.mf-slot)) { display: none; }   /* text to video: no pictures */
+#tale-page td.mf-images { order: 2; }
+#tale-page td.mf-images::before { content: "Workflow"; }
 #tale-page td[data-field="positive_prompt"] { order: 4; }
-#tale-page td[data-field="positive_prompt"]::before { content: "Script: scene, action, narration"; }
-#tale-page td[data-field="description"] { order: 5; }
-#tale-page td[data-field="description"]::before { content: "YouTube description"; }
-#tale-page td[data-field="tags"] { order: 6; }
+#tale-page td[data-field="positive_prompt"]::before { content: "Script = positive prompt: what to see and hear, no negatives"; }
+#tale-page td[data-field="description"] { order: 8; }
+#tale-page td[data-field="description"]::before { content: "Description"; }
+#tale-page td[data-field="tags"] { order: 9; }
 #tale-page td[data-field="tags"]::before { content: "Tags"; }
-#tale-page td:has(> .mf-type) { order: 10; }
-#tale-page td:has(> .mf-type)::before { content: "Workflow"; }
-#tale-page td[data-field="note"] { order: 11; }
-#tale-page td[data-field="note"]::before { content: "AI direction (used when a blank field is written for you)"; }
-#tale-page td[data-field="negative_prompt"] { order: 12; }
-#tale-page td[data-field="negative_prompt"]::before { content: "Negative words"; }
+#tale-page td:has(> .mf-type) { display: none !important; }   /* the Workflow tabs set it (see manageSlotsHtml) */
+#tale-page td[data-field="note"] { order: 3; }
+#tale-page td[data-field="note"]::before { content: "AI direction (optional): steer what gets written"; }
+#tale-page td[data-field="negative_prompt"] { order: 5; }   /* right under the script: the two prompts are read together */
+#tale-page td[data-field="negative_prompt"]::before { content: "Negative prompt: what to keep out, few words"; }
 /* Every text field is written by the model; it is there for a tweak, so it
    stays folded until asked for. The pictures are judged by eye: always shown. */
-#tale-page:not(.tp-show-details) .manage-table tbody tr td.mf-cell,
-#tale-page:not(.tp-show-details) .manage-table tbody tr td:has(> .mf-type) { display: none; }
+#tale-page:not(.tp-show-details) .manage-table tbody tr td.mf-cell { display: none; }
 #tale-page .mf-cell-preview { white-space: pre-wrap; overflow: visible; overflow-wrap: anywhere; text-overflow: clip; line-height: 1.5; padding: 0.35rem 0.45rem; min-height: 44px; border: 0; background: none; }
 #tale-page td[data-field="title"] .mf-cell-preview { font-weight: 650; }
 #tale-page .mf-cell textarea { min-height: 7rem; }
@@ -1355,3 +1355,180 @@ body.new-shell:not(.chat-open) .sidebar { display: none; }
 @media (prefers-reduced-motion: reduce) { .more-menu { animation: none; } }
 .tp-fold-note { margin: 0 0 12px; font-size: 13px; }
 .tp-fold-note:empty { display: none; }
+
+/* Uploaded Tales (v1.7.0): the YouTube link, and playing from YouTube once
+   the local file is removed. A Short is 9:16, like the local player. */
+.tp-link { margin: -6px 0 18px; }
+.tp-link label { display: block; margin-bottom: 6px; font-size: 12px; font-weight: 650; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted-fg); }
+.tp-link-row { display: flex; gap: 8px; }
+.tp-link-row input { flex: 1; min-width: 0; min-height: 40px; }
+.tp-link-row button { min-height: 40px; padding: 0 16px; }
+.tp-link-hint { margin: 6px 0 0; font-size: 13px; }
+.tp-main-action .tp-link-btn {
+  display: inline-flex; align-items: center; min-height: 40px; padding: 0 18px; border-radius: 10px;
+  border: 1px solid var(--border); background: var(--card-bg); color: var(--fg); font-size: 14px; font-weight: 600; text-decoration: none;
+}
+.tp-yt-frame { aspect-ratio: 9 / 16; max-height: min(62vh, 600px); border-radius: var(--radius); overflow: hidden; background: #000; }
+.tp-yt-frame iframe { display: block; width: 100%; height: 100%; border: 0; }
+.tp-yt-note { margin: 8px 0 0; font-size: 13px; }
+.tl-fill { min-height: 32px; padding: 0 12px; border-radius: 999px; font-size: 12px; font-weight: 600; }
+.tl-fill-note { margin: 0 8px 10px 4px; font-size: 13px; }
+@media (max-width: 900px) {
+  .tp-link-row input, .tp-link-row button { min-height: 48px; font-size: 16px; }   /* 16px: no zoom on focus */
+  .tp-main-action .tp-link-btn { display: flex; justify-content: center; width: 100%; min-height: 48px; font-size: 15px; }
+  .tp-yt-frame { max-height: 56vh; max-height: 56dvh; margin: 0 auto; }
+  .tl-fill { min-height: 44px; }
+}
+
+/* Render several (v1.7.0): tick Tales in To render, then read them all on
+   one page with one Render button. */
+.tl-pickable[aria-pressed="true"] { background: var(--accent-soft); }
+.tl-check { width: 20px; height: 20px; flex: none; border: 2px solid var(--border); border-radius: 6px; background: var(--card-bg); }
+.tl-pickable[aria-pressed="true"] .tl-check {
+  border-color: var(--accent); background: var(--accent) no-repeat center / 14px
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='white' stroke-width='3.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m5 12 5 5 9-10'/%3E%3C/svg%3E");
+}
+.tl-pickbar {
+  position: sticky; bottom: 0; display: flex; gap: 8px; justify-content: flex-end; margin-top: 10px; padding: 10px 0;
+  background: linear-gradient(transparent, var(--card-bg) 30%);
+}
+.tl-pickbar button { min-height: 40px; padding: 0 16px; border-radius: 10px; }
+.tl-pickbar .btn-primary { flex: 1; }
+/* The review page: one block per Tale, its tick shown so one can be left out. */
+#tale-page.tp-review .manage-table tbody tr { align-items: stretch; text-align: left; padding: 18px 0 26px; border-top: 2px solid var(--border); }
+#tale-page.tp-review .manage-table tbody tr > td { width: auto; max-width: none; }
+#tale-page.tp-review .manage-table tbody tr::before { content: "Tale #" attr(data-number); order: 0; font-size: 1.1rem; font-weight: 700; }
+#tale-page.tp-review .manage-table tbody tr td:nth-child(1) { display: flex; order: 0; align-items: center; gap: 10px; padding: 10px 14px; }
+#tale-page.tp-review .manage-table tbody tr td:nth-child(1)::before { content: "Include this one"; order: 2; margin: 0; font-size: 14px; font-weight: 600; text-transform: none; letter-spacing: 0; color: var(--fg); }
+#tale-page.tp-review .manage-table tbody tr td:nth-child(1) input { width: 22px; height: 22px; margin: 0; }
+#tale-page.tp-review td[data-field="positive_prompt"] textarea { min-height: 18rem; }
+@media (max-width: 900px) {
+  .tl-pickbar { position: fixed; left: 0; right: 0; bottom: calc(64px + env(safe-area-inset-bottom)); margin: 0; padding: 10px 0.75rem; background: var(--bg); border-top: 1px solid var(--border); z-index: 5; }
+  .tl-pickbar button { min-height: 48px; }
+  .tl-body:has(.tl-pickbar) { padding-bottom: 80px; }
+}
+
+/* The Workflow frame's tabs (v1.7.0): a choice, so the chosen one is filled
+   like a pressed chip, not underlined like a view tab. */
+#tale-page .mf-wf-tabs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; padding: 4px; margin-bottom: 12px; border-radius: 12px; background: var(--border-soft); }
+#tale-page .mf-wf-tabs button { min-height: 40px; padding: 0 8px; border: 0; border-radius: 9px; background: none; box-shadow: none; color: var(--muted-fg); font-size: 14px; font-weight: 600; transition: background-color 160ms ease, color 160ms ease; }
+#tale-page .mf-wf-tabs button[aria-checked="true"] { background: var(--card-bg); color: var(--fg); box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12); }
+#tale-page .mf-wf-tabs button:disabled:not([aria-checked="true"]) { opacity: 0.45; }
+#tale-page .mf-wf-tabs button:active:not(:disabled) { transform: scale(0.97); }
+@media (hover: hover) and (pointer: fine) { #tale-page .mf-wf-tabs button:not([aria-checked="true"]):not(:disabled):hover { color: var(--fg); } }
+#tale-page .mf-wf-none { margin: 2px 0 0; font-size: 14px; }
+@media (max-width: 900px) { #tale-page .mf-wf-tabs button { min-height: 44px; } }
+
+/* Less noise on a Tale's page (v1.7.0). The Idea is the summary, under the
+   title (the field itself is in the text, so the line goes when that opens).
+   Title, description and tags are what YouTube gets: one group, last. */
+.tp-idea { margin: 6px 0 0; max-width: 62ch; color: var(--muted-fg); font-size: 15px; line-height: 1.45;
+  display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+#tale-page.tp-show-details .tp-idea { display: none; }
+#tale-page .manage-table tbody tr td.tp-group-head { order: 6; margin-top: 10px; padding: 0; border: 0; background: none;
+  font-size: 13px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: var(--fg); }
+#tale-page .manage-table tbody tr td.tp-group-head::before { content: none; }
+#tale-page:not(.tp-show-details) .manage-table tbody tr td.tp-group-head { display: none; }
+/* AI direction is read only when the model writes something (a blank field,
+   or a revision), so it shows only while the main button is about to write --
+   even with the text folded, since that is the moment to steer it. */
+#tale-page .manage-table tbody tr td[data-field="note"] { display: none; }
+#tale-page:has(#manage-run-video-btn[data-mode="generate"]) .manage-table tbody tr td[data-field="note"] { display: block; }
+
+/* The script, formatted (v1.7.0): the scene, then one row per timed beat --
+   time on the left, what happens, then who speaks and the line, which is
+   the joke, so it stands out. Reading only: a tap edits the plain text. */
+#tale-page .mf-sc-toggle { display: block; margin: -4px 0 6px auto; min-height: 32px; padding: 0 10px; border: 0; border-radius: 8px; background: var(--border-soft); box-shadow: none; color: var(--accent); font-size: 13px; font-weight: 600; }
+#tale-page .mf-cell-preview.sc-preview { white-space: normal; padding: 0.15rem 0; cursor: text; }
+#tale-page .sc p { margin: 0; white-space: pre-wrap; }
+#tale-page .sc-extra { color: var(--muted-fg); margin-bottom: 10px !important; }
+#tale-page .sc-scene { padding: 10px 12px; margin-bottom: 12px; border-radius: 10px; background: var(--border-soft); }
+#tale-page .sc-k { display: block; margin-bottom: 4px; font-size: 12px; font-weight: 650; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted-fg); }
+#tale-page .sc-beats { list-style: none; margin: 0; padding: 0; }
+#tale-page .sc-beat { display: grid; grid-template-columns: 4.5rem minmax(0, 1fr); gap: 12px; padding: 12px 0; border-top: 1px solid var(--border-soft); }
+#tale-page .sc-beat:first-child { border-top: 0; padding-top: 4px; }
+#tale-page .sc-time { font-size: 13px; font-weight: 650; font-variant-numeric: tabular-nums; color: var(--accent); padding-top: 2px; }
+#tale-page .sc-body { display: flex; flex-direction: column; gap: 8px; }
+#tale-page .sc-say { padding: 8px 12px; border-left: 3px solid var(--accent); border-radius: 0 10px 10px 0; background: var(--accent-soft); }
+#tale-page .sc-voice { display: block; margin-bottom: 2px; font-size: 12px; font-weight: 600; color: var(--muted-fg); }
+#tale-page .sc-line { font-weight: 600; }
+#tale-page .sc-sound { color: var(--muted-fg); font-style: italic; }
+@media (max-width: 900px) {
+  #tale-page .sc-beat { grid-template-columns: minmax(0, 1fr); gap: 6px; }
+  #tale-page .mf-sc-toggle { min-height: 40px; }
+}
+
+/* The Workflow box's pictures (v1.7.0), sized like the boxes around it.
+   Manage's slot form stacked three tall prompt boxes, file pickers and
+   weights, so this box ran past 1000px. Here a frame is its picture as a
+   120px-high thumbnail (or one dashed line saying none is drawn yet), a
+   short prompt, then the small controls. Wide: first, middle and last side
+   by side. Narrow: one frame under the other, picture beside its prompt. */
+#tale-page .mf-wf-body .mf-slot,
+#tale-page .mf-wf-body .mf-slot:has(> img) { display: flex; flex-direction: column; gap: 6px; min-width: 0; margin: 0; padding: 0; border: 0; }
+#tale-page .mf-wf-body .mf-slot > .muted:first-child { font-size: 12px; font-weight: 650; text-transform: capitalize; letter-spacing: 0.02em; }
+#tale-page .mf-wf-body .mf-slot > img { width: auto !important; height: 120px !important; max-width: 100%; align-self: flex-start; border-radius: 8px !important; object-fit: cover; }
+#tale-page .mf-wf-body .mf-slot > div.text-xs.muted:not(.mf-picture-head) {
+  display: flex; align-items: center; min-height: 36px; padding: 4px 10px; box-sizing: border-box;
+  border: 1px dashed var(--border); border-radius: 8px; background: var(--border-soft); font-size: 12px;
+}
+#tale-page .mf-wf-body .mf-slot textarea.mf-slot-prompt { min-height: 4.5rem; font-size: 13px; line-height: 1.4; resize: vertical; }
+#tale-page .mf-wf-body .mf-slot input[type="file"] { width: 100%; max-width: 100%; font-size: 12px; }
+#tale-page .mf-wf-body .mf-slot .text-xs { font-size: 12px; }
+#tale-page .mf-wf-body .mf-slot .text-xs input[type="number"] { min-height: 32px; }
+#tale-page .mf-wf-body > button { margin: 0; min-height: 40px; }
+#tale-page .mf-wf-fml { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+#tale-page .mf-wf-fml > button { grid-column: 1 / -1; }
+#tale-page .mf-wf-fml > button:not(.mf-generate-ticked-btn) { order: 2; }   /* Remove all pictures: last, not first */
+#tale-page .mf-wf-i2v { display: flex; flex-direction: column; gap: 10px; }
+/* A frame with a picture: the picture left, everything else beside it. */
+#tale-page .mf-wf-i2v .mf-slot:has(> img) { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 6px 12px; align-items: start; align-content: start; }
+#tale-page .mf-wf-i2v .mf-slot:has(> img) > * { grid-column: 2; }
+#tale-page .mf-wf-i2v .mf-slot:has(> img) > img { grid-column: 1; grid-row: 1 / span 12; }
+@container (width <= 720px) {
+  /* One frame under the other, each packed into four lines: name and its
+     Generate tick, the picture or status, the prompt, weight and file. */
+  #tale-page .mf-wf-fml { grid-template-columns: minmax(0, 1fr); gap: 14px; }
+  #tale-page .mf-wf-fml .mf-slot,
+  #tale-page .mf-wf-fml .mf-slot:has(> img) { flex-flow: row wrap; align-items: center; gap: 8px 12px; padding-top: 12px; border-top: 1px solid var(--border-soft); }
+  #tale-page .mf-wf-fml .mf-slot:first-of-type { padding-top: 0; border-top: 0; }
+  #tale-page .mf-wf-fml .mf-slot > * { flex: 1 1 100%; min-width: 0; order: 3; }
+  #tale-page .mf-wf-fml .mf-slot > .muted:first-child { flex: 1 1 auto; order: 0; }
+  #tale-page .mf-wf-fml .mf-slot > label { flex: 0 0 auto; order: 1; min-height: 40px; }
+  #tale-page .mf-wf-fml .mf-slot > img,
+  #tale-page .mf-wf-fml .mf-slot > div.text-xs.muted:not(.mf-picture-head),
+  #tale-page .mf-wf-fml .mf-slot > .mf-picture-head { order: 2; }
+  #tale-page .mf-wf-fml .mf-slot textarea.mf-slot-prompt { min-height: 3.5rem; }
+  #tale-page .mf-wf-fml .mf-slot > img { flex: 0 0 auto; height: 96px !important; }
+  #tale-page .mf-wf-fml .mf-slot > .text-xs:has(> input[type="number"]) { flex: 0 0 auto; margin: 0; }
+  #tale-page .mf-wf-fml .mf-slot > input[type="file"] { flex: 1 1 0; }
+}
+
+/* Field help (v1.7.0): a "?" at the end of each field's label, which a
+   tap opens like every other one. */
+#tale-page .manage-table tbody tr td:has(> .tp-field-help) { position: relative; }
+#tale-page .manage-table tbody tr td:has(> .tp-field-help)::before { padding-right: 28px; }
+#tale-page .tp-field-help { position: absolute; top: 10px; right: 12px; font-size: 13px; width: 18px; height: 18px; z-index: 1; }
+#tale-page .mf-sc-toggle { margin-top: 6px; }
+@media (max-width: 900px) {
+  #tale-page .tp-field-help { position: absolute; top: 9px; right: 12px; }
+}
+
+/* Script parts you can tap to edit, each on its own. */
+#tale-page .sc-part { cursor: text; border-radius: 6px; transition: background-color 120ms ease; outline-offset: 2px; }
+#tale-page .sc-part:focus-visible { outline: 2px solid var(--accent); }
+@media (hover: hover) and (pointer: fine) { #tale-page .sc-part:not(.sc-editing):hover { background: color-mix(in srgb, var(--accent) 9%, transparent); } }
+#tale-page .sc-say .sc-line { display: block; }
+#tale-page .sc-voice.sc-part { display: inline-block; }
+#tale-page .sc-scene .sc-x + .sc-x, #tale-page .sc-extra .sc-x + .sc-x { margin-top: 4px; }
+#tale-page .sc-time.sc-part { align-self: start; padding: 2px 4px; margin: -2px -4px; }
+#tale-page .sc-part.sc-editing { display: block; width: 100%; margin: 0; padding: 0; }
+#tale-page td[data-field] textarea.sc-edit,
+#tale-page.tp-review td[data-field] textarea.sc-edit { display: block; width: 100%; min-height: 0; margin: 0; padding: 6px 8px; box-sizing: border-box; resize: none; overflow: hidden; font: inherit; line-height: inherit; border-radius: 6px; }
+@media (max-width: 900px) { #tale-page td[data-field] textarea.sc-edit { font-size: 16px; } }
+
+/* Every box on a Tale's page is the column's full width; Title and Workflow
+   used to shrink to their content and sit centred. */
+#tale-page .manage-table tbody tr[data-number] > td.mf-cell,
+#tale-page .manage-table tbody tr[data-number] > td.mf-images { align-self: stretch; width: auto; max-width: none; }
+#tale-page .manage-table tbody tr[data-number] > td.tp-group-head { align-self: flex-start; }

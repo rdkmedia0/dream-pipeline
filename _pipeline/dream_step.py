@@ -1594,10 +1594,23 @@ def discuss_golden_rules(sections, message, history):
             "change_summary": parsed.get("change_summary") or None}, model_label
 
 
+# positive_prompt goes to the video model as its POSITIVE prompt, word
+# for word. Every "no X" or "without X" in it names X to the model, which
+# tends to draw it; and long corrective prose gets drawn from too (a #144
+# script grew to 723 words of corrections and got worse). Unwanted things
+# belong in negative_prompt. Shared by both hints below so neither path
+# loses it.
+POSITIVE_PROMPT_PURPOSE = (" This text is the video model's positive prompt: "
+                           "describe only what should be seen and heard, in short "
+                           "plain sentences, one action per beat plus its spoken "
+                           "line. Never write what must not happen (no 'no', "
+                           "'without', 'avoid' or 'do not'); unwanted things go "
+                           "in negative_prompt.")
+
 SPEC_SCHEMA_HINT = {
     "title": "string",
     "premise": "string",
-    "positive_prompt": "string -- MUST use the [Scene Setup]:/[Timeline & Audio Sync]: structure (see format rules), with at least 2 timestamped beats each carrying Video:/Audio: lines, and Voice A (plus Voice B/C/... only if the content genuinely needs more than one voice) tagging quoted dialogue in most beats",
+    "positive_prompt": "string -- MUST use the [Scene Setup]:/[Timeline & Audio Sync]: structure (see format rules), with at least 2 timestamped beats each carrying Video:/Audio: lines, and Voice A (plus Voice B/C/... only if the content genuinely needs more than one voice) tagging quoted dialogue in most beats." + POSITIVE_PROMPT_PURPOSE,
     "negative_prompt": "string (optional -- a confirmed default is applied if omitted)",
     "description": "string, 1-2 sentence summary only, no channel boilerplate",
     "tags": "single comma-separated STRING, e.g. 'loris,night,alibi' -- never a JSON array",
@@ -1621,7 +1634,8 @@ def lean_positive_prompt_hint():
             "Sync] structure shown in reviewed_examples' own positive_prompt. "
             f"The final beat's end timestamp MUST be exactly {_target_duration_timestamp()} "
             "(the actual rendered clip is this fixed length regardless of the "
-            "scripted timeline -- anything shorter renders as dead air)")
+            "scripted timeline -- anything shorter renders as dead air)."
+            + POSITIVE_PROMPT_PURPOSE)
 
 
 # Fields the model is NEVER asked for and NEVER allowed to return -- these
@@ -2525,6 +2539,10 @@ def get_manage_row(number):
         if concept_entry:
             title, premise = parse_concept_entry(concept_entry)
             from_concept_list = True
+    if not title and entry:
+        # An uploaded Tale whose spec was deleted after upload: the video
+        # list still knows what it was called.
+        title, premise = entry.get("title", ""), premise or entry.get("premise", "")
 
     images = find_reference_images(number)
     single_ok = len(images) == 1
@@ -2678,6 +2696,9 @@ CONCEPTS:
   last) OR a complete fml2v_keyframe_prompts object with all three sub-fields -- never
   a partial mix of some images and some prompts.
 - tags and negative_prompt are both short comma-separated lists (pill-style in the UI).
+- positive_prompt is sent to the video model as its positive prompt: when proposing or
+  editing it, describe only what should be seen and heard, simply. Never write "no X",
+  "without X" or corrections into it -- unwanted things go in negative_prompt, kept short.
 
 TABLE MECHANICS (field-locking -- the most important rule to explain if asked):
 - Any field the human typed content into is used VERBATIM, always -- never touched by AI,
@@ -5169,6 +5190,130 @@ def delete_media_folder(folder_name, location):
     kept = [e for e in index if e.get("published") or e.get("folder") != folder_name]
     if len(kept) != len(index):
         _write_index(kept)
+
+
+_YOUTUBE_ID = re.compile(r"^[A-Za-z0-9_-]{11}$")
+
+
+def parse_youtube_link(text):
+    """The video id in anything a person pastes: a bare id, youtu.be/ID,
+    youtube.com/shorts/ID, /watch?v=ID or a Studio link (/video/ID/...).
+    None when there is no id in it."""
+    text = (text or "").strip()
+    if _YOUTUBE_ID.match(text):
+        return text
+    m = re.search(r"(?:youtu\.be/|/shorts/|/embed/|/live/|/video/|[?&]v=)([A-Za-z0-9_-]{11})(?![A-Za-z0-9_-])", text)
+    return m.group(1) if m else None
+
+
+def youtube_ids():
+    """{Tale number: YouTube video id}, from the video list (index.json):
+    an upload writes it there (upload_dream.update_index_published), and
+    a person can fill or correct it (set_youtube_link). The one record,
+    so what plays, what Remove local video trusts and what the person
+    sees are the same."""
+    return {e["number"]: e["youtube_video_id"] for e in _index_lines()
+            if e.get("number") is not None and e.get("youtube_video_id")}
+
+
+def youtube_ids_from_analytics():
+    """{Tale number: id} read off the analytics cache's titles, which
+    start with the episode label and number ("Tale #12 ..."), the way
+    every upload is titled. Only public videos are in the cache, so a
+    scheduled upload is never found here."""
+    cache = load_json(DATA_DIR / "youtube" / "analytics_cache.json", {})
+    videos = (cache.get("videos") or []) if isinstance(cache, dict) else []
+    pattern = re.compile(rf"^{re.escape(get_episode_label())} #(\d+)\b")
+    found = {}
+    for v in videos:
+        m = pattern.match(str(v.get("title") or ""))
+        if m and _YOUTUBE_ID.match(str(v.get("video_id") or "")):
+            found.setdefault(int(m.group(1)), v["video_id"])
+    return found
+
+
+def _set_links(links):
+    """Write {number: id or None} into index.json's uploaded lines, after
+    a copy of the old file (see _keep_copy). Returns the numbers changed."""
+    index = _index_lines()
+    changed = []
+    for e in index:
+        n = e.get("number")
+        if n not in links or not e.get("published"):
+            continue
+        vid = links[n]
+        if (e.get("youtube_video_id") or None) == vid:
+            continue
+        if vid:
+            e["youtube_video_id"], e["youtube_url"] = vid, f"https://youtu.be/{vid}"
+        else:
+            e.pop("youtube_video_id", None)
+            e.pop("youtube_url", None)
+        changed.append(n)
+    if changed:
+        _keep_copy(INDEX_PATH, "index")
+        _write_index(index)
+    return changed
+
+
+def set_youtube_link(number, text):
+    """Record (or, with blank text, clear) an uploaded Tale's YouTube link
+    by hand. Refused for a Tale the tool hasn't marked uploaded: the link
+    is what says where an upload is, not what makes one."""
+    vid = parse_youtube_link(text) if (text or "").strip() else None
+    if (text or "").strip() and not vid:
+        raise SystemExit(f"[dream_step] no YouTube video id in {text!r}")
+    if not any(e.get("number") == number and e.get("published") for e in _index_lines()):
+        raise SystemExit(f"[dream_step] #{number} is not marked uploaded")
+    _set_links({number: vid})
+    return vid
+
+
+def backfill_youtube_links():
+    """Fill the link of every uploaded Tale that has none, from the
+    analytics cache (refresh Numbers first for the newest). Never
+    overwrites a link already recorded. Returns the numbers filled and
+    those still without one, for the person to add by hand."""
+    have = youtube_ids()
+    uploaded = sorted(e["number"] for e in _index_lines() if e.get("published") and e.get("number") is not None)
+    found = youtube_ids_from_analytics()
+    filled = _set_links({n: found[n] for n in uploaded if n not in have and n in found})
+    missing = [n for n in uploaded if n not in have and n not in filled]
+    return {"filled": sorted(filled), "missing": missing}
+
+
+def remove_local_video(number):
+    """Delete an uploaded Tale's video files, keeping everything else.
+
+    YouTube holds the video now, and the files are most of the disk an
+    old Tale uses. Only the .mp4s go: the folder's own and each kept
+    take's. The .txt (the script it was rendered from, which the trend
+    writer reads once the spec is gone), made_with/ and the index line
+    stay, so the Tale still counts as rendered and uploaded.
+
+    Refused unless the Tale is uploaded and has a YouTube id to play from
+    instead. Only folders that belong to this Tale's current title are
+    touched: a folder left behind under an old title (number_owner) may
+    be a different Tale. Returns {"files": n, "bytes": freed}."""
+    if not any(e.get("number") == number and e.get("published") for e in _index_lines()):
+        raise SystemExit(f"[dream_step] #{number} is not uploaded -- its video stays")
+    if number not in youtube_ids():
+        raise SystemExit(f"[dream_step] #{number} has no YouTube link recorded -- "
+                          "add it first, so the Tale can still be played")
+    files = []
+    for e in list_media_folders(None):
+        if e["number"] != number or e["number_owner"]:
+            continue
+        folder = _media_base(e["location"]) / e["folder"]
+        files += [p for p in folder.iterdir() if p.is_file() and p.suffix.lower() == ".mp4"]
+        files += [take / "video.mp4" for take in _reserve_takes(folder)]
+    freed = 0
+    for p in files:
+        freed += p.stat().st_size
+        p.unlink()
+    print(f"[dream_step] #{number}: removed {len(files)} local video file(s), "
+          f"{freed / 1e6:.0f} MB; it plays from YouTube now", flush=True)
+    return {"files": len(files), "bytes": freed}
 
 
 # --- Reserve: earlier videos of a Tale, kept for a Restore ---------------

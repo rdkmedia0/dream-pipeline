@@ -89,5 +89,96 @@ class TalesLayoutTest(unittest.TestCase):
                 self.assertIn("#tale-page", rule, line)
 
 
+class WriteSeveralTest(unittest.TestCase):
+    """Several scripts at once: pick ideas, write them with the usual
+    confirm, then read them on the review page before rendering."""
+
+    def test_ideas_can_be_picked_and_written_together(self):
+        self.assertIn("const pickable = ['render', 'idea'].includes(t.filter);", PAGE)
+        self.assertIn("'Write several'", PAGE)
+        self.assertIn("openRenderReview([...t.pick].sort((a, b) => a - b), t.filter === 'idea')", PAGE)
+        start = PAGE.index("async function openRenderReview(numbers, write = false)")
+        body = PAGE[start:PAGE.index("\n}", start)]
+        self.assertIn("if (write) handleManagePrimaryClick();", body)   # goes through the billing confirm
+
+    def test_picking_ideas_never_offers_all_of_them(self):
+        self.assertIn("const WRITE_BATCH = 7", PAGE)
+        self.assertIn("const all = t.filter === 'idea' ? nextIdeas()", PAGE)
+
+    def test_the_review_page_reloads_its_own_tales(self):
+        self.assertIn("reviewing ? (state.tales.reviewNumbers || []).join(',')", PAGE)
+
+    def test_ideas_due_soon_need_you(self):
+        self.assertIn("group: 'write'", PAGE)
+
+
+class WorkflowBoxTest(unittest.TestCase):
+    """The Workflow box opens on the Tale's saved type and is laid out to
+    the size of the boxes around it, not Manage's tall stacked form."""
+
+    def test_tabs_open_on_the_saved_type(self):
+        start = PAGE.index("function manageSlotsHtml(row, type)")
+        body = PAGE[start:PAGE.index("\n}", start)]
+        self.assertIn('aria-checked="${value === type}"', body)
+        self.assertIn("const type = workflowToType(row.workflow);", PAGE)
+
+    def test_pictures_are_laid_out_compactly(self):
+        self.assertIn('<div class="mf-wf-body mf-wf-${type}">', PAGE)
+        self.assertIn("#tale-page .mf-wf-fml { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr))", CSS)
+        self.assertIn("height: 120px !important", CSS)
+
+
+class RenderingFromTalesTest(unittest.TestCase):
+    def test_a_tale_to_render_opens_with_its_text_showing(self):
+        # The script is read before Render: folded only elsewhere.
+        self.assertIn("t.details = taleStage(row) === 'render'", function_body("openTale"))
+
+    def test_several_tales_render_through_manages_own_button(self):
+        review = function_body("openRenderReview")
+        self.assertIn("state.manageRows = rows", review)
+        self.assertIn("renderManageTable()", review)
+        self.assertIn("leaveTaleOk()", review)
+        # Every row on the page is checked for unsaved edits, not just the first.
+        self.assertIn("(state.manageRows || []).filter(", function_body("leaveTaleOk"))
+
+    def test_the_filter_chips_wrap_rather_than_hide(self):
+        rule = re.search(r"^\.tl-filters \{[^}]*\}", CSS, re.M).group(0)
+        self.assertIn("flex-wrap: wrap", rule)
+        self.assertNotIn("overflow-x", rule)
+
+    def test_older_uploads_are_fetched_for_the_uploaded_filter(self):
+        self.assertIn("loadOlderTales();", function_body("renderTalesView"))
+        self.assertIn("numbers=1-${from - 1}", function_body("loadOlderTales"))
+
+    def test_workflow_tabs_set_the_rows_own_type(self):
+        # The tabs are only a face on Manage's .mf-type select: saving, the
+        # unsaved-changes check and Render all read that select.
+        tabs = function_body("manageSlotsHtml")
+        self.assertIn("state.view === 'tales' && inNewShell()", tabs)
+        self.assertIn("return manageSlotsInnerHtml(row, type)", tabs)   # classic Manage unchanged
+        self.assertIn("row.uploaded", tabs)
+        start = PAGE.index("const tab = ev.target.closest('#tale-page [data-wf]')")
+        handler = PAGE[start:start + 500]
+        self.assertIn("querySelector('.mf-type')", handler)
+        self.assertIn("dispatchEvent(new Event('change', { bubbles: true }))", handler)
+
+
+    def test_a_tale_page_reads_idea_prompts_then_youtube(self):
+        order = {m.group(1): int(m.group(2)) for m in re.finditer(
+            r'#tale-page td\[data-field="(\w+)"\] \{ order: (\d+); \}', CSS)}
+        group = int(re.search(r"td\.tp-group-head \{ order: (\d+);", CSS).group(1))
+        self.assertLess(order["premise"], order["positive_prompt"])
+        self.assertEqual(order["negative_prompt"], order["positive_prompt"] + 1)   # the two prompts together
+        self.assertLess(order["negative_prompt"], group)
+        self.assertTrue(group < order["title"] < order["description"] < order["tags"])
+        self.assertIn('class="tp-group-head"', PAGE)
+        self.assertIn('class="tp-idea"', function_body("taleHeadHtml"))
+
+    def test_ai_direction_shows_only_when_something_is_written(self):
+        self.assertIn('#tale-page .manage-table tbody tr td[data-field="note"] { display: none; }', CSS)
+        self.assertIn('#tale-page:has(#manage-run-video-btn[data-mode="generate"]) .manage-table tbody tr td[data-field="note"] { display: block; }', CSS)
+
+
+
 if __name__ == "__main__":
     unittest.main()

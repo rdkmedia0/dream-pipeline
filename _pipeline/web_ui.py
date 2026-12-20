@@ -1379,7 +1379,27 @@ def h_manage_rows(qs, body):
         reviewed = {e["number"] for e in ds.list_media_folders(project)
                     if e["location"] == "reviewed" and e["number"] is not None}
         numbers = [n for n in numbers if n not in reviewed]
-    return {"rows": [ds.get_manage_row(n) for n in numbers]}
+    rows = [ds.get_manage_row(n) for n in numbers]
+    # Where an uploaded Tale can be played once its local file is gone.
+    ids = ds.youtube_ids()
+    for row in rows:
+        row["youtube_id"] = ids.get(row["number"])
+    return {"rows": rows}
+
+
+def h_youtube_link(qs, body):
+    _project_from_body(body)
+    return {"ok": True, "youtube_id": ds.set_youtube_link(int(body["number"]), body.get("link", ""))}
+
+
+def h_youtube_links_backfill(qs, body):
+    _project_from_body(body)
+    return {"ok": True, **ds.backfill_youtube_links()}
+
+
+def h_remove_local_video(qs, body):
+    _project_from_body(body)
+    return {"ok": True, **ds.remove_local_video(int(body["number"]))}
 
 
 def _capture(fn, *args, **kwargs):
@@ -2607,6 +2627,9 @@ ROUTES = {
     ("GET", "/api/videos"): h_videos,
     ("POST", "/api/videos/move"): h_move_video,
     ("POST", "/api/videos/delete"): h_delete_video,
+    ("POST", "/api/videos/remove-local"): h_remove_local_video,
+    ("POST", "/api/youtube-link"): h_youtube_link,
+    ("POST", "/api/youtube-links/backfill"): h_youtube_links_backfill,
     ("POST", "/api/videos/reserve/restore"): h_restore_reserve,
     ("POST", "/api/videos/reserve/delete"): h_delete_reserve,
     ("POST", "/api/videos/renumber"): h_renumber_video,
@@ -2994,7 +3017,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.6.0</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.7.0</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
@@ -5783,7 +5806,7 @@ function renderPlayerCard() {
       <button data-action="delete" class="btn-danger">Delete</button>
     </div>
     ${selectedVideo() && selectedVideo().number_owner ? `<p class="muted text-sm">#${selectedVideo().number}'s row is now titled ${esc(selectedVideo().number_owner)}, so this video can't be uploaded or rendered again under it. Rename it if it is the same Tale with a corrected title; Renumber it if the row now holds another idea.</p>` : ''}
-    ${selectedVideo() && selectedVideo().seeds ? `<p class="muted text-sm" title="The random seeds this video was rendered with. A re-render reuses them unless New seed is ticked in Manage, so only what you changed differs.">Seeds: ${selectedVideo().seeds.map(n => esc(String(n))).join(', ')}</p>` : ''}
+    ${selectedVideo() && selectedVideo().seeds ? `<p class="muted text-sm" title="The seeds this video was rendered with.">Seeds: ${selectedVideo().seeds.map(n => esc(String(n))).join(', ')}</p>` : ''}
     ${reserveHtml(selectedVideo())}` : '';
   const { topLine, bar, feedbackInline, feedbackBanner } = buildFsOverlayHtml();
 
@@ -6066,7 +6089,7 @@ function applyFieldToRow(tr, field, value) {
   const td = tr.querySelector(`td[data-field="${field}"]`);
   if (!td) return false;
   td.dataset.value = value;
-  td.innerHTML = manageCellPreviewHtml(value);
+  td.innerHTML = manageCellPreviewHtml(value, field);
   return true;
 }
 
@@ -6913,7 +6936,7 @@ const TALE_FILTERS = [['todo', 'To do'], ['render', 'To render'], ['idea', 'Idea
 // The newest video for a Tale: Active before Reviewed, since a re-render
 // waiting to be watched is the one that matters.
 function taleVideo(n) {
-  const vids = (state.videos || []).filter(v => v.number === n);
+  const vids = (state.videos || []).filter(v => v.number === n && v.video_file);
   return vids.find(v => v.location === 'active') || vids.find(v => v.location === 'reviewed') || null;
 }
 
@@ -7009,12 +7032,14 @@ async function renderTalesView() {
       state.schedule === undefined ? loadSchedule() : null,
     ]);
     if (state.view !== 'tales' || !document.getElementById('tales')) return;
-    state.tales.rows = rows.rows.filter(r => r.exists || r.from_concept_list);
+    state.tales.rows = rows.rows.filter(r => r.exists || r.from_concept_list || r.uploaded);
+    state.tales.olderLoaded = state.tales.olderDone = false;   // the recent rows only: fetch the older ones again
   } catch (e) {
     document.getElementById('tl-body').innerHTML = `<pre>ERROR: ${esc(e.message)}</pre>`;
     return;
   }
   renderTalesList();
+  loadOlderTales();
   // A wide window always shows a Tale beside the list: the one you had
   // open, else the first that needs you, else the first still to do.
   if (!phoneLayout.matches || state.tales.open) {
@@ -7024,6 +7049,50 @@ async function renderTalesView() {
     if (pick) openTale(pick.number, { push: false, scroll: false });
     else document.getElementById('tale-page').innerHTML = '<div class="tp-empty muted">No Tales yet. Add ideas below the list.</div>';
   }
+}
+
+// The first load covers the plan: from a week before the first Tale not
+// yet uploaded. Everything older is uploaded and only matters to the
+// Uploaded and All filters and to a search, so it follows in the
+// background rather than holding up the list (all 200 rows are 0.7 MB).
+// Before this, Uploaded counted 7 of the channel's 140.
+async function loadOlderTales() {
+  const t = state.tales;
+  const from = Number(tableRange().split('-')[0]);
+  if (from <= 1 && t) t.olderDone = true;
+  if (!t || !t.rows || t.olderLoaded || from <= 1) return;
+  t.olderLoaded = true;
+  try {
+    const res = await api('GET', `/api/manage-rows?project=${encodeURIComponent(state.project)}&numbers=1-${from - 1}`);
+    if (state.tales !== t || !t.rows) return;
+    const have = new Set(t.rows.map(r => r.number));
+    t.rows = res.rows.filter(r => (r.exists || r.from_concept_list || r.uploaded) && !have.has(r.number)).concat(t.rows);
+    t.olderDone = true;
+    if (state.view === 'tales' && document.getElementById('tales')) renderTalesList();
+  } catch (e) {
+    t.olderLoaded = false;   // try again on the next visit
+  }
+}
+
+// Ideas to write in one go: a week of Tales. Due soon: an idea that goes out
+// within two weeks still needs its script, its video and a look.
+const WRITE_BATCH = 7, IDEA_DUE_DAYS = 14;
+// Ideas still to come: a past date has gone out already (or been missed),
+// so writing for it now helps nobody.
+function upcomingIdeas() {
+  const today = new Date(); today.setUTCHours(0, 0, 0, 0);
+  return ((state.tales && state.tales.rows) || []).filter(r => {
+    if (taleStage(r) !== 'idea') return false;
+    const d = talePublishDate(r.number);
+    return !d || d >= today;
+  });
+}
+function nextIdeas() {
+  return upcomingIdeas().slice(0, WRITE_BATCH).map(r => r.number);
+}
+function ideasDueSoon() {
+  const soon = Date.now() + IDEA_DUE_DAYS * 864e5;
+  return upcomingIdeas().filter(r => { const d = talePublishDate(r.number); return d && d.getTime() <= soon; }).map(r => r.number);
 }
 
 // What needs you, most urgent first. Tales to render are one line, not
@@ -7039,6 +7108,8 @@ function taleNeeds() {
   out.sort((a, b) => a.order - b.order || a.row.number - b.row.number);
   const toRender = rows.filter(r => taleStage(r) === 'render');
   if (toRender.length) out.push({ group: 'render', text: `${toRender.length} Tale${toRender.length === 1 ? '' : 's'} ready to render`, sub: fmtRanges(toRender.map(r => r.number)), order: 2 });
+  const due = ideasDueSoon();
+  if (due.length) out.push({ group: 'write', text: `${due.length} idea${due.length === 1 ? '' : 's'} due within ${IDEA_DUE_DAYS} days, no script`, sub: fmtRanges(due), order: 1.5 });
   const approved = rows.filter(r => taleStage(r) === 'ready');
   if (approved.length) out.push({ group: 'upload', text: `${approved.length} approved, ready to upload`, sub: fmtRanges(approved.map(r => r.number)), order: 3 });
   return out;
@@ -7063,6 +7134,7 @@ function renderTalesList() {
     if (!['todo', 'all'].includes(t.filter) && st !== t.filter) return false;
     return !q || String(r.number).includes(q.replace('#', '')) || taleTitle(r).toLowerCase().includes(q);
   });
+  if (t.filter === 'published') rows.reverse();   // newest upload first
   const needs = q ? [] : taleNeeds();
   const thumb = r => {
     const v = taleVideo(r.number);
@@ -7084,18 +7156,41 @@ function renderTalesList() {
         <span class="tl-date muted">${esc(fmtTaleDate(nd.row.number))}</span>
       </button>`).join('')}</div>` : '';
   const nextIdea = t.rows.find(r => taleStage(r) === 'idea');
-  const planNote = nextIdea && t.filter === 'todo' && !q ? `<span class="muted">first idea without a script: #${nextIdea.number}</span>` : '';
+  // Several at once: render several from To render, write several from Ideas.
+  const pickable = ['render', 'idea'].includes(t.filter);
+  const writing = t.filter === 'idea';
+  const picking = pickable && t.pick;
+  const pickBtn = pickable && rows.length > 1 && !q
+    ? `<button type="button" class="tl-fill" data-tl-pick>${picking ? 'Cancel' : writing ? 'Write several' : 'Render several'}</button>` : '';
+  const noLink = t.filter === 'published' ? t.rows.filter(r => taleStage(r) === 'published' && !r.youtube_id).length : 0;
+  const planNote = nextIdea && t.filter === 'todo' && !q ? `<span class="muted">first idea without a script: #${nextIdea.number}</span>`
+    : noLink && t.olderDone && !t.backfillNote ? `<button type="button" class="tl-fill" data-tl-backfill title="Copies each missing link from the YouTube numbers (Numbers tab). Links already recorded are kept.">Fill ${noLink} missing link${noLink === 1 ? '' : 's'}</button>` : '';
+  const fillNote = t.filter === 'published' && t.backfillNote ? `<p class="tl-fill-note muted">${esc(t.backfillNote)}</p>` : '';
   body.innerHTML = `${needHtml}
-    <div class="tl-section-row"><h3 class="tl-section">${t.filter === 'todo' ? 'The plan' : esc((TALE_FILTERS.find(f => f[0] === t.filter) || [, ''])[1])}</h3>${planNote}</div>
+    <div class="tl-section-row"><h3 class="tl-section">${t.filter === 'todo' ? 'The plan' : esc((TALE_FILTERS.find(f => f[0] === t.filter) || [, ''])[1])}</h3>${pickBtn || planNote}</div>${fillNote}
+    ${picking ? `<p class="tl-fill-note muted">${writing ? 'Tick the ideas to write scripts for.' : 'Tick the Tales to render together. You read each script on the next page before anything starts.'}</p>` : ''}
     <div class="tl-rows">${rows.length ? rows.map(r => {
       const st = TALE_STAGES[taleStage(r)];
+      if (picking) {
+        const on = t.pick.has(r.number);
+        return `<button type="button" class="tl-row tl-pickable" data-tl-pick-row="${r.number}" aria-pressed="${on}">
+        <span class="tl-check" aria-hidden="true"></span>
+        <span class="tl-num">#${r.number}</span>
+        <span class="tl-date muted">${esc(fmtTaleDate(r.number))}</span>
+        <span class="tl-title">${esc(taleTitle(r)) || '<span class="muted">(no title)</span>'}</span>
+      </button>`;
+      }
       return `<button type="button" class="tl-row" data-tale="${r.number}"${t.open === r.number ? ' aria-current="true"' : ''}>
         <span class="tl-num">#${r.number}</span>
         <span class="tl-date muted">${esc(fmtTaleDate(r.number))}</span>
         <span class="tl-title">${esc(taleTitle(r)) || '<span class="muted">(no title)</span>'}</span>
-        <span class="pill ${st.cls}">${st.label}</span>
+        <span class="pill ${st.cls}">${st === TALE_STAGES.published && !r.youtube_id ? 'No link' : st.label}</span>
       </button>`;
     }).join('') : '<div class="muted tl-pad">Nothing here.</div>'}</div>
+    ${picking ? `<div class="tl-pickbar">
+      <button type="button" data-tl-pick-all>${t.pick.size ? 'None' : writing ? `Next ${Math.min(WRITE_BATCH, rows.length)}` : 'All'}</button>
+      <button type="button" class="btn-primary" data-tl-review${t.pick.size ? '' : ' disabled'}>${writing ? `Write ${t.pick.size || ''} script${t.pick.size === 1 ? '' : 's'}` : `Review ${t.pick.size || ''} and render`}</button>
+    </div>` : ''}
     <details class="tl-ideas">
       <summary>Add ideas <span class="muted">${esc(String((state.status || {}).concept_list_remaining ?? ''))} left in the concept list</span></summary>
       ${ideasCardHtml()}
@@ -7110,11 +7205,29 @@ app.addEventListener('input', (ev) => {
 });
 app.addEventListener('click', async (ev) => {
   const f = ev.target.closest('[data-tl-filter]');
-  if (f) { state.tales.filter = f.dataset.tlFilter; renderTalesList(); return; }
+  if (f) { state.tales.filter = f.dataset.tlFilter; state.tales.pick = null; renderTalesList(); return; }
+  const t = state.tales;
+  if (ev.target.closest('[data-tl-pick]')) { t.pick = t.pick ? null : t.filter === 'idea' ? new Set(nextIdeas()) : new Set(); renderTalesList(); return; }
+  const pr = ev.target.closest('[data-tl-pick-row]');
+  if (pr) {
+    const n = Number(pr.dataset.tlPickRow);
+    if (t.pick.has(n)) t.pick.delete(n); else t.pick.add(n);
+    renderTalesList();
+    return;
+  }
+  if (ev.target.closest('[data-tl-pick-all]')) {
+    // Ideas offer the next week's worth, never all of them: each is a billed call.
+    const all = t.filter === 'idea' ? nextIdeas() : t.rows.filter(r => taleStage(r) === 'render').map(r => r.number);
+    t.pick = new Set(t.pick.size ? [] : all);
+    renderTalesList();
+    return;
+  }
+  if (ev.target.closest('[data-tl-review]')) { openRenderReview([...t.pick].sort((a, b) => a - b), t.filter === 'idea'); return; }
   const g = ev.target.closest('[data-tl-group]');
   if (g) {
     if (g.dataset.tlGroup === 'upload') goToPlace('upload');
-    else { state.tales.filter = 'render'; renderTalesList(); document.getElementById('tl-body').scrollTop = 0; }
+    else if (g.dataset.tlGroup === 'write') { state.tales.filter = 'idea'; state.tales.pick = new Set(ideasDueSoon()); renderTalesList(); document.getElementById('tl-body').scrollTop = 0; }
+    else { state.tales.filter = 'render'; state.tales.pick = new Set(); renderTalesList(); document.getElementById('tl-body').scrollTop = 0; }
     return;
   }
   const row = ev.target.closest('[data-tale]');
@@ -7123,7 +7236,7 @@ app.addEventListener('click', async (ev) => {
   if (ev.target.closest('[data-tale-details]')) {
     state.tales.details = !state.tales.details;
     const page = document.getElementById('tale-page');
-    page.classList.toggle('tp-show-details', state.tales.details);
+    page.classList.toggle('tp-show-details', !!state.tales.details);
     ev.target.closest('[data-tale-details]').setAttribute('aria-expanded', state.tales.details);
     const note = page.querySelector('.tp-fold-note');
     if (note) note.hidden = state.tales.details;
@@ -7135,16 +7248,100 @@ app.addEventListener('click', async (ev) => {
     if (tp.dataset.tp === 'approve' && v) moveVideo(v.folder, v.location);
     else if (tp.dataset.tp === 'publish') goToPlace('upload');
     else if (tp.dataset.tp === 'run') document.getElementById('manage-run-video-btn')?.click();
+    else if (tp.dataset.tp === 'remove-local') removeLocalVideo(state.tales.open);
   }
 });
+
+app.addEventListener('submit', async (ev) => {
+  const form = ev.target.closest('[data-tale-link]');
+  if (!form) return;
+  ev.preventDefault();
+  const n = state.tales.open, row = state.tales.rows.find(r => r.number === n);
+  if (!row) return;
+  const btn = form.querySelector('button');
+  btn.disabled = true;
+  try {
+    const res = await api('POST', '/api/youtube-link', { project: state.project, number: n, link: form.querySelector('input').value });
+    row.youtube_id = res.youtube_id;
+  } catch (e) {
+    alert(`Not saved: ${e.message}`);
+    btn.disabled = false;
+    return;
+  }
+  form.outerHTML = taleLinkHtml(row);
+  refreshTaleHead(row);
+  refreshTaleVideo(row);
+  renderTalesList();
+});
+app.addEventListener('click', async (ev) => {
+  const b = ev.target.closest('[data-tl-backfill]');
+  if (!b) return;
+  b.disabled = true;
+  const t = state.tales;
+  try {
+    const res = await api('POST', '/api/youtube-links/backfill', { project: state.project });
+    t.backfillNote = `Filled ${res.filled.length}.` + (res.missing.length
+      ? ` Still without a link: ${numberRanges(res.missing)}. Scheduled videos only reach the Numbers tab once public; paste those by hand.` : '');
+  } catch (e) {
+    alert(`Not filled: ${e.message}`);
+    b.disabled = false;
+    return;
+  }
+  renderTalesView();   // reload every row with its new link
+});
+
+app.addEventListener('click', (ev) => {
+  const tab = ev.target.closest('#tale-page [data-wf]');
+  if (!tab || tab.disabled) return;
+  const sel = tab.closest('tr') && tab.closest('tr').querySelector('.mf-type');
+  if (!sel || sel.value === tab.dataset.wf) return;
+  sel.value = tab.dataset.wf;
+  sel.dispatchEvent(new Event('change', { bubbles: true }));
+});
+
+// [1,2,3,7] -> "#1-#3, #7"
+function numberRanges(nums) {
+  const out = [];
+  for (let i = 0; i < nums.length; i++) {
+    let j = i;
+    while (j + 1 < nums.length && nums[j + 1] === nums[j] + 1) j++;
+    out.push(j > i ? `#${nums[i]}-#${nums[j]}` : `#${nums[i]}`);
+    i = j;
+  }
+  return out.join(', ');
+}
+
+// An uploaded Tale's video files go; YouTube's copy is what plays after.
+async function removeLocalVideo(n) {
+  const row = state.tales.rows.find(r => r.number === n);
+  if (!row || !row.youtube_id) return;
+  const date = talePublishDate(n);
+  const later = date && date > new Date();
+  const ok = await confirmModal(`Delete #${n}'s video files from the server? This can't be undone here; YouTube keeps the video and this Tale will play from there.`
+    + (later ? ` It goes public on ${fmtTaleDate(n, true)}; until then YouTube plays it only for you in Studio.` : '')
+    + ' The script and pictures stay.', 'Delete local video');
+  if (!ok) return;
+  try {
+    await api('POST', '/api/videos/remove-local', { project: state.project, number: n });
+  } catch (e) {
+    alert(`Not removed: ${e.message}`);
+    return;
+  }
+  await reloadVideos();
+  if (state.tales.open !== n) return;
+  refreshTaleHead(row);
+  refreshTaleVideo(row);
+}
 
 // Unsaved edits on the open Tale: ask before they are thrown away.
 async function leaveTaleOk() {
   if (state.view !== 'tales' || !state.tales || !state.tales.open) return true;
-  const row = (state.manageRows || [])[0];
-  const tr = row && document.querySelector(`#manage-table-wrap tr[data-number="${row.number}"]`);
-  if (!tr || !rowHasUnsavedChanges(row, tr)) return true;
-  return confirmModal(`#${row.number} has changes that are not saved. Leave without saving them?`, 'Leave without saving');
+  const dirty = (state.manageRows || []).filter(row => {
+    const tr = document.querySelector(`#manage-table-wrap tr[data-number="${row.number}"]`);
+    return tr && rowHasUnsavedChanges(row, tr);
+  }).map(r => r.number);
+  if (!dirty.length) return true;
+  return confirmModal(`${numberRanges(dirty)} ${dirty.length === 1 ? 'has' : 'have'} changes that are not saved. Leave without saving them?`, 'Leave without saving');
 }
 
 // opts.push: on a phone the page replaces the list, so it gets a history
@@ -7158,6 +7355,9 @@ async function openTale(n, { push = true, scroll = true } = {}) {
   const onPhone = phoneLayout.matches;
   if (onPhone && push && !(history.state && history.state.tale)) history.pushState({ tale: n }, '');
   else if (onPhone && push) history.replaceState({ tale: n }, '');
+  // A Tale waiting to render opens with its text showing: the script is
+  // read before Render, every time. Elsewhere it stays folded.
+  if (t.open !== n) t.details = taleStage(row) === 'render';
   t.open = n;
   document.getElementById('tales').dataset.open = onPhone ? '1' : '0';
   document.querySelectorAll('#tl-body [data-tale]').forEach(b => {
@@ -7199,12 +7399,15 @@ function taleHeadHtml(row) {
   const main = {
     watch: '<button type="button" class="btn-primary" data-tp="approve" title="Moves the video to Reviewed. Nothing is uploaded.">Approve video</button>',
     ready: '<button type="button" class="btn-primary" data-tp="publish">Go to Publish</button>',
-    published: '',
+    published: row.youtube_id && taleVideo(n)
+      ? '<button type="button" data-tp="remove-local" title="Deletes the video files on the server. YouTube keeps the video, and this Tale plays from there.">Remove local video</button>'
+      : row.youtube_id ? `<a class="tp-link-btn" href="https://youtu.be/${esc(row.youtube_id)}" target="_blank" rel="noopener">Open on YouTube</a>` : '',
   }[stage] ?? `<button type="button" class="btn-primary" data-tp="run">${stage === 'render' ? 'Render video' : 'Write the script'}</button>`;
   return `<header class="tp-head">
       <div class="tp-head-main">
         <div class="tp-meta">#${n}${date ? ` &middot; goes out ${esc(date)}${time ? `, ${esc(time)}` : ''}` : ''}</div>
         <h2 class="tp-title">${esc(taleTitle(row)) || '(no title yet)'}</h2>
+        ${String(row.premise || '').trim() ? `<p class="tp-idea">${esc(row.premise.trim())}</p>` : ''}
       </div>
       <div class="tp-main-action">${main}</div>
       <ol class="tp-steps" aria-label="Stage: ${st.label}">${steps}</ol>
@@ -7213,24 +7416,84 @@ function taleHeadHtml(row) {
 
 function taleVideoHtml(row) {
   const stage = taleStage(row);
+  const yt = /^[\w-]{6,20}$/.test(row.youtube_id || '') ? row.youtube_id : null;
+  if (!taleVideo(row.number) && stage === 'published' && yt) {
+    // youtube-nocookie: no YouTube cookies until the video is played.
+    return `<section class="tp-video tp-yt" aria-label="Video">${navigator.onLine
+      ? `<div class="tp-yt-frame"><iframe src="https://www.youtube-nocookie.com/embed/${yt}?playsinline=1&rel=0" title="#${row.number} on YouTube" allow="encrypted-media; picture-in-picture; fullscreen" allowfullscreen loading="lazy" referrerpolicy="strict-origin-when-cross-origin"></iframe></div>`
+      : '<p class="muted m-0">Offline. This Tale plays from YouTube once the tool can reach the internet.</p>'}
+      <p class="muted tp-yt-note">From YouTube; no copy on the server.${talePublishDate(row.number) > new Date() ? ` Scheduled: plays here once public on ${esc(fmtTaleDate(row.number, true))}.` : ''} <a href="https://youtu.be/${yt}" target="_blank" rel="noopener">Open on YouTube</a></p>
+    </section>`;
+  }
   return taleVideo(row.number)
     ? '<section class="tp-video card sidebar-player" id="sidebar-player-card" aria-label="Video"></section>'
-    : `<section class="tp-video tp-novideo" aria-label="Video"><p class="muted m-0">${stage === 'idea' ? 'No script yet. Write the script, then render.' : 'No video yet. It appears here once rendered.'}</p></section>`;
+    : `<section class="tp-video tp-novideo" aria-label="Video"><p class="muted m-0">${stage === 'idea' ? 'No script yet. Write the script, then render.' : stage === 'published' ? 'Uploaded, with no copy on the server. Add its YouTube link above to play it here.' : 'No video yet. It appears here once rendered.'}</p></section>`;
+}
+
+// Where an uploaded Tale is on YouTube. Uploads record it; older ones may
+// not have it, and a person can paste or correct it here.
+function taleLinkHtml(row) {
+  if (taleStage(row) !== 'published') return '';
+  return `<form class="tp-link" data-tale-link>
+      <label for="tp-link-input">YouTube link</label>
+      <div class="tp-link-row">
+        <input id="tp-link-input" type="text" inputmode="url" autocomplete="off" spellcheck="false" placeholder="Paste the video's link" value="${row.youtube_id ? `https://youtu.be/${esc(row.youtube_id)}` : ''}">
+        <button type="submit">Save</button>
+      </div>
+      ${row.youtube_id ? '' : '<p class="muted tp-link-hint">No link recorded. Paste it from YouTube or Studio, or fill the missing ones from the Uploaded list.</p>'}
+    </form>`;
+}
+
+// Several Tales to render together: each one's text in full, the tick to
+// leave one out, and Manage's own Render button for every ticked row --
+// the same saving, picture and replace questions as one Tale gets.
+// write: the Tales are ideas. The page opens the same way, then asks to
+// write their scripts with AI (the usual confirm), and shows them here to
+// read before rendering.
+async function openRenderReview(numbers, write = false) {
+  const t = state.tales;
+  if (!numbers.length || !await leaveTaleOk()) return;
+  t.reviewNumbers = numbers;
+  const rows = numbers.map(n => t.rows.find(r => r.number === n)).filter(Boolean);
+  const onPhone = phoneLayout.matches;
+  if (onPhone) history.pushState({ tale: 'review' }, '');
+  t.open = 'review';
+  t.details = true;
+  document.getElementById('tales').dataset.open = onPhone ? '1' : '0';
+  document.querySelectorAll('#tl-body [data-tale]').forEach(b => b.removeAttribute('aria-current'));
+  const page = document.getElementById('tale-page');
+  page.classList.add('tp-show-details', 'tp-review');
+  page.innerHTML = `
+    <div class="tp-top"><button type="button" class="tp-back" data-tale-back><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="m15 6-6 6 6 6"/></svg>Tales</button></div>
+    <header class="tp-head"><div class="tp-head-main">
+      <div class="tp-meta">${rows.length} Tales: ${esc(numberRanges(numbers))}</div>
+      <h2 class="tp-title">${write ? 'Write scripts' : 'Review and render'}</h2>
+    </div></header>
+    <p class="tp-fold-note muted">${write ? 'Once the scripts are written, read them here, then render.' : 'Read each script before rendering. Untick a Tale to leave it out. Edits are saved when you render.'}</p>
+    <div id="manage-table-wrap"></div>`;
+  rows.forEach(r => manageOpenRows.add(r.number));
+  state.manageRows = rows;
+  renderManageTable();
+  resumeActiveVideoGenJob();
+  if (onPhone) window.scrollTo(0, 0); else page.scrollIntoView({ block: 'nearest' });
+  if (write) handleManagePrimaryClick();
 }
 
 function renderTalePage(row) {
+  document.getElementById('tale-page').classList.remove('tp-review');
   const page = document.getElementById('tale-page');
   const n = row.number;
   page.classList.toggle('tp-show-details', !!state.tales.details);
   page.innerHTML = `
     <div class="tp-top"><button type="button" class="tp-back" data-tale-back><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="m15 6-6 6 6 6"/></svg>Tales</button></div>
     ${taleHeadHtml(row)}
+    ${taleLinkHtml(row)}
     <div class="tp-body">
       ${taleVideoHtml(row)}
       <div class="tp-edit">
-        <div class="tp-edit-head"><h3>${workflowToType(row.workflow) === 't2v' ? 'Text' : 'Pictures and text'}</h3>
+        <div class="tp-edit-head"><h3>Workflow and text</h3>
           <button type="button" class="tp-details-toggle" data-tale-details aria-expanded="${!!state.tales.details}">the generated text</button></div>
-        <p class="tp-fold-note muted"${state.tales.details ? ' hidden' : ''}>Title, idea, script, description, tags, workflow and negative words are written by the model. Open them only to tweak.</p>
+        <p class="tp-fold-note muted"${state.tales.details ? ' hidden' : ''}>Title, idea, script, description, tags and negative prompt are written by the model. Open them only to tweak.</p>
         <div id="manage-table-wrap"></div>
       </div>
     </div>`;
@@ -7683,7 +7946,10 @@ async function loadManageTable() {
   // On a Tale's page there is no numbers box: the editor holds that Tale.
   const numbersInput = document.getElementById('manage-numbers');
   const taleMode = !numbersInput && state.view === 'tales' && !!(state.tales && state.tales.open);
-  const numbersStr = numbersInput ? numbersInput.value : taleMode ? String(state.tales.open) : '';
+  // The review page holds several Tales: reload all of them, not "review".
+  const reviewing = taleMode && state.tales.open === 'review';
+  const numbersStr = numbersInput ? numbersInput.value
+    : reviewing ? (state.tales.reviewNumbers || []).join(',') : taleMode ? String(state.tales.open) : '';
   if (numbersInput) localStorage.setItem(manageNumbersKey(), numbersStr);
   const wrap = document.getElementById('manage-table-wrap');
   if (!numbersStr.trim()) { wrap.innerHTML = ''; return; }
@@ -7723,14 +7989,14 @@ async function loadManageTable() {
     } catch (e) { state.kfBackend = 'all_local'; }
     const data = await api('GET', `/api/manage-rows?project=${encodeURIComponent(state.project)}&numbers=${encodeURIComponent(numbersStr)}`);
     state.manageRows = data.rows;
-    if (taleMode && data.rows[0]) {
-      const i = state.tales.rows.findIndex(r => r.number === data.rows[0].number);
-      if (i !== -1) state.tales.rows[i] = data.rows[0];
-      manageOpenRows.add(data.rows[0].number);
+    if (taleMode) for (const row of data.rows) {
+      const i = state.tales.rows.findIndex(r => r.number === row.number);
+      if (i !== -1) state.tales.rows[i] = row;
+      manageOpenRows.add(row.number);
     }
     renderManageTable();
     resumeActiveVideoGenJob();
-    if (taleMode && data.rows[0]) { refreshTaleHead(data.rows[0]); renderTalesList(); }
+    if (taleMode && data.rows[0]) { if (!reviewing) refreshTaleHead(data.rows[0]); renderTalesList(); }
     window.scrollTo(0, scrollY);
   } catch (e) { wrap.innerHTML = `<pre>ERROR: ${e.message}</pre>`; }
 }
@@ -7779,26 +8045,179 @@ async function resumeActiveVideoGenJob() {
 // in-progress edits elsewhere on the table are never disturbed.
 const MANAGE_MULTILINE_FIELDS = ['premise', 'positive_prompt', 'negative_prompt', 'description'];
 
-function manageCellHtml(field, value) {
-  return `<td class="mf-cell" data-field="${field}" data-value="${esc(value)}">${manageCellPreviewHtml(value)}</td>`;
+// The Tale page's field help: one line on what the field is for.
+const TALE_FIELD_HELP = {
+  title: 'The title on YouTube.',
+  premise: 'The premise or concept, in short.',
+  positive_prompt: 'The timeline, action and narration, used as the positive prompt to guide video generation. Tap a part to edit it.',
+  negative_prompt: 'The negative prompt: what video generation should leave out.',
+  description: 'The description on YouTube.',
+  tags: 'The tags on YouTube.',
+  note: 'Optional direction for the AI when it writes the empty fields. Not saved.',
+  workflow: 'Text to video, or key frames that visually guide the video.',
+};
+function taleFieldHelpHtml(field) {
+  return state.view === 'tales' && inNewShell() && TALE_FIELD_HELP[field]
+    ? `<span class="mf-help tp-field-help" title="${esc(TALE_FIELD_HELP[field])}">?</span>` : '';
 }
 
-function manageCellPreviewHtml(value) {
+function manageCellHtml(field, value) {
+  return `<td class="mf-cell" data-field="${field}" data-value="${esc(value)}">${manageCellPreviewHtml(value, field)}</td>`;
+}
+
+function manageCellPreviewHtml(value, field) {
   const v = value || '';
   const hasContent = !!v.trim();
   const full = state.view === 'tales' && inNewShell();
-  const preview = hasContent ? esc(!full && v.length > 70 ? v.slice(0, 70) + '…' : v) : '<span class="muted">(empty)</span>';
-  return `<div class="mf-cell-row">
-    <div class="mf-cell-preview" onclick="expandManageCell(this)">${preview}</div>
+  // A Tale's script reads as scene and timed beats, not one block of text.
+  // Only the reading view changes: a tap still edits the plain text.
+  const parsed = full && field === 'positive_prompt' && hasContent ? parseScript(v) : null;
+  const formatted = parsed && localStorage.getItem('scriptView') !== 'text';
+  const preview = formatted ? scriptHtml(parsed)
+    : hasContent ? esc(!full && v.length > 70 ? v.slice(0, 70) + '…' : v) : '<span class="muted">(empty)</span>';
+  return `${taleFieldHelpHtml(field)}${parsed ? `<button type="button" class="mf-sc-toggle" onclick="toggleScriptView(event)">${formatted ? 'Show as text' : 'Show formatted'}</button>` : ''}<div class="mf-cell-row">
+    <div class="mf-cell-preview${formatted ? ' sc-preview' : ''}"${formatted ? '' : ' onclick="expandManageCell(this)"'}>${preview}</div>
     ${hasContent ? `<button type="button" class="mf-cell-clear" onclick="clearManageCell(this, event)" title="Clear this field">&times;</button>` : ''}
   </div>`;
 }
+
+// The script's own shape (golden rules, structure_action_timing):
+//   [Scene Setup]: the place, light and look
+//   [Timeline & Audio Sync]:
+//   00:00-00:06:
+//   - Video: what happens
+//   - Audio: Voice A [tone]: the spoken line   (or a sound)
+// -> { scene, beats: [{time, video, audio: [{voice, line}]}], extra }, or
+// null when there are no timed beats (then it shows as plain text). Every
+// part is {text, at: [line, start, end]}: where it sits in the script, so
+// a tap edits just that part and every other character stays as written.
+// Every non-empty line lands somewhere, so the formatted view hides nothing.
+const SCRIPT_TIME = /^\[?(\d{1,2}:\d{2})\s*[-\u2013\u2014]\s*(\d{1,2}:\d{2})\]?\s*:?\s*(.*)$/;
+function parseScript(text) {
+  const out = { scene: [], beats: [], extra: [] };
+  let beat = null, inScene = false, m;
+  String(text || '').split('\n').forEach((raw, i) => {
+    const line = raw.trim();
+    if (!line) return;
+    const end = raw.indexOf(line) + line.length;
+    // A part that runs to the end of the line (every captured group here does).
+    const tail = t => ({ text: t, at: [i, end - t.length, end] });
+    if ((m = line.match(/^\[scene setup\]\s*:?\s*(.*)$/i) || line.match(/^scene setup\s*:\s*(.*)$/i))) {
+      inScene = true; beat = null;
+      if (m[1]) out.scene.push(tail(m[1]));
+      return;
+    }
+    if (/^\[?timeline[^\]:]*\]?\s*:?\s*$/i.test(line)) { inScene = false; return; }
+    if ((m = line.match(SCRIPT_TIME))) {
+      inScene = false;
+      const from = raw.indexOf(m[1]), to = raw.indexOf(m[2], from + m[1].length) + m[2].length;
+      beat = { start: m[1], end: m[2], time: { text: raw.slice(from, to), at: [i, from, to] }, video: [], audio: [] };
+      out.beats.push(beat);
+      if (m[3]) beat.video.push(tail(m[3]));
+      return;
+    }
+    if (beat) {
+      const item = line.replace(/^[-*\u2022]\s*/, '');
+      if ((m = item.match(/^video\s*:\s*(.*)$/i))) beat.video.push(tail(m[1]));
+      else if ((m = item.match(/^audio\s*:\s*(.*)$/i))) beat.audio.push(parseScriptAudio(tail(m[1])));
+      else beat.video.push(tail(item));
+      return;
+    }
+    (inScene ? out.scene : out.extra).push(tail(line));
+  });
+  // #38-49 open with the scene but no [Scene Setup] tag: text before the
+  // first beat is the scene then (beats take everything after it).
+  if (!out.scene.length) { out.scene = out.extra; out.extra = []; }
+  return out.beats.length ? out : null;
+}
+// part: the text after "Audio:". "Voice A [tone]: line" splits into the
+// speaker and the line; anything else is a sound.
+function parseScriptAudio(part) {
+  const m = part.text.match(/^(voice\s+\w+)\s*(?:\[([^\]]*)\]|\(([^)]*)\))?\s*:\s*(.*)$/i);
+  if (!m) return { voice: null, line: part };
+  const [i, s, e] = part.at;
+  const head = part.text.slice(0, part.text.length - m[4].length).replace(/\s*:\s*$/, '');
+  // A quoted line is edited inside its quotes, which stay as they are.
+  const q = m[4].match(/^(["\u201c])(.*)(["\u201d])$/);
+  const line = q ? { text: q[2], at: [i, e - m[4].length + 1, e - 1], quoted: true } : { text: m[4], at: [i, e - m[4].length, e] };
+  return { voice: { text: head, at: [i, s, s + head.length], name: m[1], tone: m[2] || m[3] || '' }, line };
+}
+function scriptHtml(p) {
+  const at = part => ` data-at="${part.at.join(',')}" tabindex="0"`;
+  const show = t => t.replace(/^0(\d:)/, '$1');
+  const say = a => a.voice
+    ? `<div class="sc-say"><span class="sc-voice sc-part"${at(a.voice)}>${esc(a.voice.name)}${a.voice.tone ? ` &middot; ${esc(a.voice.tone)}` : ''}</span><p class="sc-line sc-part"${at(a.line)}>${a.line.quoted ? `&ldquo;${esc(a.line.text)}&rdquo;` : esc(a.line.text)}</p></div>`
+    : `<p class="sc-sound sc-part"${at(a.line)}>${esc(a.line.text)}</p>`;
+  const lines = (parts, cls) => parts.map(x => `<p class="${cls} sc-part"${at(x)}>${esc(x.text)}</p>`).join('');
+  return `<div class="sc">`
+    + (p.extra.length ? `<div class="sc-extra">${lines(p.extra, 'sc-x')}</div>` : '')
+    + (p.scene.length ? `<div class="sc-scene"><span class="sc-k">Scene</span>${lines(p.scene, 'sc-x')}</div>` : '')
+    + `<ol class="sc-beats">${p.beats.map(b => `<li class="sc-beat"><span class="sc-time sc-part"${at(b.time)}>${show(b.start)}&ndash;${show(b.end)}</span><div class="sc-body">`
+      + lines(b.video, 'sc-video') + b.audio.map(say).join('') + '</div></li>').join('')}</ol></div>`;
+}
+function toggleScriptView(ev) {
+  ev.stopPropagation();
+  localStorage.setItem('scriptView', localStorage.getItem('scriptView') === 'text' ? 'formatted' : 'text');
+  document.querySelectorAll('#tale-page td[data-field="positive_prompt"]').forEach(td => {
+    if (!td.querySelector('textarea')) td.innerHTML = manageCellPreviewHtml(td.dataset.value || '', 'positive_prompt');
+  });
+}
+// One part of the formatted script, edited in place: the box holds that
+// part's own text only (a time, an action, who speaks, a line). The full
+// script is the Text view's. Enter or leaving the box keeps it, Escape
+// drops it. Line breaks are taken out, so the script's shape stays.
+function editScriptPart(el) {
+  const td = el.closest('td');
+  const [i, s, e] = el.dataset.at.split(',').map(Number);
+  const lines = (td.dataset.value || '').split('\n');
+  if (!lines[i]) return;
+  const ta = document.createElement('textarea');
+  ta.className = 'sc-edit';
+  ta.rows = 1;
+  ta.value = lines[i].slice(s, e);
+  ta.setAttribute('aria-label', 'Edit this part of the script');
+  el.replaceChildren(ta);
+  el.classList.add('sc-editing');
+  const fit = () => { ta.style.height = 'auto'; ta.style.height = ta.scrollHeight + 'px'; };
+  fit();
+  ta.focus();
+  ta.setSelectionRange(ta.value.length, ta.value.length);
+  let done = false;
+  const finish = keep => {
+    if (done) return;
+    done = true;
+    if (keep) {
+      const text = ta.value.replace(/\s*\n\s*/g, ' ').trim();
+      lines[i] = lines[i].slice(0, s) + text + lines[i].slice(e);
+      td.dataset.value = lines.join('\n');
+    }
+    td.innerHTML = manageCellPreviewHtml(td.dataset.value, 'positive_prompt');
+    updateManagePrimaryButton();
+  };
+  ta.addEventListener('input', fit);
+  ta.addEventListener('blur', () => finish(true));
+  ta.addEventListener('keydown', ev => {
+    if (ev.key === 'Enter' && !ev.shiftKey) { ev.preventDefault(); finish(true); }
+    else if (ev.key === 'Escape') { ev.preventDefault(); finish(false); }
+  });
+  ta.addEventListener('click', ev => ev.stopPropagation());
+}
+app.addEventListener('click', ev => {
+  const part = ev.target.closest('#tale-page .sc-part');
+  if (part && !part.classList.contains('sc-editing')) editScriptPart(part);
+});
+app.addEventListener('keydown', ev => {
+  if ((ev.key === 'Enter' || ev.key === ' ') && ev.target.matches && ev.target.matches('#tale-page .sc-part')) {
+    ev.preventDefault();
+    editScriptPart(ev.target);
+  }
+});
 
 function clearManageCell(btn, ev) {
   ev.stopPropagation();
   const td = btn.closest('td');
   td.dataset.value = '';
-  td.innerHTML = manageCellPreviewHtml('');
+  td.innerHTML = manageCellPreviewHtml('', td.dataset.field);
 }
 
 // YouTube-style tag input: each comma-separated item renders as a
@@ -7812,7 +8231,7 @@ function clearManageCell(btn, ev) {
 // colliding when looking one up by field.
 function manageTagsCellHtml(field, valueCsv, placeholder) {
   const items = (valueCsv || '').split(',').map(t => t.trim()).filter(Boolean);
-  return `<td class="mf-cell" data-field="${field}">
+  return `<td class="mf-cell" data-field="${field}">${taleFieldHelpHtml(field)}
     <div class="items-start nowrap gap-2 row">
       <div class="flex-auto min-w-0 mf-tags-pills" data-field="${field}" onclick="focusTagsInput(this, event)">
         ${items.map(tagPillHtml).join('')}
@@ -7899,7 +8318,7 @@ function expandManageCell(el) {
 function collapseManageCell(textarea) {
   const td = textarea.closest('td');
   td.dataset.value = textarea.value;
-  td.innerHTML = manageCellPreviewHtml(textarea.value);
+  td.innerHTML = manageCellPreviewHtml(textarea.value, td.dataset.field);
 }
 
 function getCellValue(tr, field) {
@@ -7915,7 +8334,7 @@ function setCellValue(tr, field, value) {
   const td = tr.querySelector(`td[data-field="${field}"]`);
   if (!td) return;
   td.dataset.value = value || '';
-  td.innerHTML = manageCellPreviewHtml(value || '');
+  td.innerHTML = manageCellPreviewHtml(value || '', field);
 }
 
 function setTagsValue(tr, field, valueCsv) {
@@ -7978,7 +8397,7 @@ function renderManageTable() {
           ${th('#', 'Row number, plus status badges: new (no spec yet), from list (title/premise pre-filled from the master concept list), rendered, uploaded.', textFilter('number', 'filter #'))}
           ${th('Title', 'The video’s title. Type it directly and it’s saved verbatim; leave blank with "AI: spec" ticked to have it composed.', textFilter('title', 'filter title'))}
           ${th('Premise', 'A 1-2 sentence internal story summary -- context for the AI, not shown to viewers.', textFilter('premise'))}
-          ${th('Positive prompt', 'The actual animation prompt. Needs [Scene Setup]: and [Timeline & Audio Sync]: sections, at least 2 timestamped beats each with Video: and Audio: lines.', textFilter('positive_prompt'))}
+          ${th('Positive prompt', 'Sent to the video model as its positive prompt: describe only what should be seen and heard, simply. No negatives here; they go in the negative prompt. Needs [Scene Setup]: and [Timeline & Audio Sync]: sections, at least 2 timestamped beats each with Video: and Audio: lines.', textFilter('positive_prompt'))}
           ${th('Negative prompt', 'What to avoid in the render. A sensible default is applied if left blank.', textFilter('negative_prompt'))}
           ${th('Description', 'Short public-facing summary used in the video’s upload description -- required, separate from Premise.', textFilter('description'))}
           ${th('Tags', 'Comma-separated, e.g. loris,pirate,treasure -- never a list/array.', textFilter('tags'))}
@@ -8004,17 +8423,17 @@ function renderManageTable() {
     <div class="my-5 row mf-actions">
       <div class="row mf-actions-main">
       <button id="manage-run-video-btn" class="btn-primary" onclick="handleManagePrimaryClick()">Render video</button>
-      <span class="mf-help" title="One button, two modes depending on the SELECTED+visible rows: if any of them still has a blank field, this reads 'Auto-generate missing content' -- fields you've already filled in are used exactly as-is, only blanks get AI-composed, then the table refreshes so you can review before rendering. Once every selected row is fully filled in, it reads 'Render video' -- renders for the first time if a row has no video yet, or RE-RENDERS and overwrites the existing one if it does. Always confirms what it's about to do first.">?</span>
+      <span class="mf-help" id="manage-run-help" title="">?</span>
+      <label class="w-auto gap-3 row mf-new-seed" id="manage-new-seed-label" title="Gives the next render new motion." hidden>
+        <input type="checkbox" id="manage-new-seed" class="w-auto">New motion
+      </label>
       <button id="manage-save-text-btn" style="display:none" onclick="saveManageText(manageEditedNumbers())"
-              title="Saves every row with unsaved edits, ticked or not, exactly as typed. Never calls the AI and never renders. If a video is already on YouTube, use Update metadata in the Upload tab afterwards to change it there.">Save text</button>
+              title="Saves your edits.">Save text</button>
       </div>
       <button id="manage-clear-btn" class="btn-danger" onclick="runManageClearContent()">Clear content</button>
-      <span class="mf-help" title="Wipes the script of every selected row back to blank, ready for a completely fresh generation. Its pictures stay under Earlier. Never touches an already-rendered video -- use Delete video for that.">?</span>
-      <label class="w-auto gap-3 ml-auto row" title="Re-renders normally reuse the current video's seeds, so only what you changed differs between two takes. Tick this for new random seeds, which give different motion. Applies to the next Render video only.">
-        <input type="checkbox" id="manage-new-seed" class="w-auto">New seed
-      </label>
-      <label class="w-auto gap-3 row" title="Also show the exact prompt sent to the AI and its raw response, for every attempt.">
-        <input type="checkbox" id="manage-verbose" class="w-auto">Verbose
+      <span class="mf-help" title="Empties the title, idea, script and tags.">?</span>
+      <label class="w-auto gap-3 ml-auto row" title="Shows every step in the results.">
+        <input type="checkbox" id="manage-verbose" class="w-auto">Detailed log
       </label>
     </div>
     <div id="manage-results"></div>`;
@@ -8166,6 +8585,7 @@ function manageRowHtml(row) {
       </select></td>
       ${manageCellHtml('note', '')}
       <td class="mf-images">${manageSlotsHtml(row, type)}</td>
+      ${state.view === 'tales' && inNewShell() ? '<td class="tp-group-head">On YouTube</td>' : ''}
     </tr>`;
 }
 
@@ -8191,7 +8611,24 @@ function getRowImageItems(row, type) {
     .map(slot => ({ number: row.number, slot }));
 }
 
+// On a Tale's page the pictures sit in a Workflow frame whose tabs choose
+// the type: the type decides what the frame holds, so the two live in one
+// place instead of a dropdown folded away with the text. The tabs only set
+// the row's own .mf-type select and fire its change, so unsaved-changes,
+// Save and Render read the type exactly as they do in Manage.
+const WORKFLOW_TABS = [['t2v', 'Text only'], ['i2v', '1 picture'], ['fml', '3 pictures']];
 function manageSlotsHtml(row, type) {
+  if (!(state.view === 'tales' && inNewShell())) return manageSlotsInnerHtml(row, type);
+  const locked = !!row.uploaded;   // changing an uploaded Tale's type does nothing
+  const tabs = `<div class="mf-wf-tabs" role="radiogroup" aria-label="Workflow">${WORKFLOW_TABS.map(([value, label]) =>
+    `<button type="button" role="radio" aria-checked="${value === type}" data-wf="${value}"${locked ? ' disabled' : ''}>${label}</button>`).join('')}</div>`;
+  const body = type === 't2v'
+    ? '<p class="mf-wf-none muted">No pictures: the video is made from the script alone.</p>'
+    : `<div class="mf-wf-body mf-wf-${type}">${manageSlotsInnerHtml(row, type)}</div>`;
+  return taleFieldHelpHtml('workflow') + tabs + (locked ? '<p class="mf-wf-none muted">Uploaded: the workflow is fixed.</p>' : '') + body;
+}
+
+function manageSlotsInnerHtml(row, type) {
   if (type === 't2v') return '<span class="muted">n/a</span>';
   // One picture per slot, and it is the one the next render uses
   // (2026-12-18, the human's rule): choosing or generating a picture
@@ -9226,6 +9663,15 @@ function updateManagePrimaryButton() {
     const mode = (selected.length > 0 && manageSelectionHasMissingContent(selected)) ? 'generate' : 'render';
     btn.dataset.mode = mode;
     btn.textContent = mode === 'render' ? 'Render video' : 'Auto-generate missing content';
+    // Its help says what a tap does now, not both modes.
+    const help = document.getElementById('manage-run-help');
+    if (help) help.title = mode === 'render'
+      ? 'Renders the current video.'
+      : 'Writes the empty fields with AI.';
+    // New motion only changes a re-render, so it shows only when one of
+    // the selected Tales already has a video.
+    const seed = document.getElementById('manage-new-seed-label');
+    if (seed) seed.hidden = !(mode === 'render' && selected.some(r => r.rendered));
   } catch (e) {
     // Never leave the button silently stuck on a stale label if this
     // throws for some row shape not anticipated here -- surface it in
@@ -9248,10 +9694,7 @@ async function handleManagePrimaryClick() {
   if (!selected.length) { alert('No rows selected (untick the header checkbox to deselect all, or tick at least one row).'); return; }
   if (btn.dataset.mode === 'generate') {
     const numbers = fmtRanges(selected.map(r => r.number));
-    if (!await confirmModal(
-      `Auto-generate missing content for #${numbers}? Fields you've already filled in are used ` +
-      `exactly as-is and left untouched -- only fields still blank are composed by AI. Nothing ` +
-      `renders yet; review the result after, then click Render video.`)) return;
+    if (!await confirmModal(`Write the empty fields of #${numbers} with AI? Filled fields stay as they are.`)) return;
     await runManageSave(selected);
   } else {
     await runManageVideoGen(selected);
@@ -9316,7 +9759,7 @@ async function runManageVideoGen(selected) {
   const newSeed = !!document.getElementById('manage-new-seed')?.checked;
   const seedNote = newSeed
     ? 'New seeds, so the motion will differ.'
-    : 'Same seeds, so only your changes differ (tick New seed for different motion).';
+    : 'Same seeds, so only your changes differ (tick New motion for different motion).';
   const firstTime = numbers.filter(n => !alreadyRendered.includes(n));
   const draws = picturesDrawnFirst(selected, keep);
   const message = (alreadyRendered.length
