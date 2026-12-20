@@ -123,10 +123,10 @@ class UploadedTalePageTest(unittest.TestCase):
 
     def test_one_clear_delete_on_an_uploaded_tale(self):
         page = (Path(__file__).resolve().parent.parent / "_pipeline" / "web_ui.py").read_text(encoding="utf-8")
-        self.assertIn('data-tp="remove-local"', page)
+        self.assertIn('data-action="remove-local" class="btn-danger"', page)   # under the video, as Delete always is
         self.assertIn(">Delete server copy</button>", page)
         start = page.index("function renderPlayerCard()")
-        body = page[start:start + 400]
+        body = page[start:start + 800]
         self.assertIn("sel && selectedTaleUploaded()", body)
         self.assertIn("Playing the copy on the server.", body)
         self.assertIn("From YouTube; no copy on the server.", page)

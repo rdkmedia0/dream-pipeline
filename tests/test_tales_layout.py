@@ -89,6 +89,25 @@ class TalesLayoutTest(unittest.TestCase):
                 self.assertIn("#tale-page", rule, line)
 
 
+class UploadedTaleTest(unittest.TestCase):
+    """An uploaded Tale leads with its YouTube text; the workflow and script
+    fold away, and Update YouTube shows only while the sign-in works."""
+
+    def test_youtube_fields_lead_and_the_rest_folds(self):
+        self.assertIn("page.classList.toggle('tp-uploaded', uploaded);", PAGE)
+        self.assertIn('#tale-page.tp-uploaded .manage-table tbody tr td[data-field="title"] { order: 1; }', CSS)
+        self.assertIn("#tale-page.tp-uploaded:not(.tp-show-details) .manage-table tbody tr td.mf-images { display: none; }", CSS)
+
+    def test_update_youtube_only_when_connected_and_asks_first(self):
+        start = PAGE.index("function syncYouTubeUpdate()")
+        self.assertIn("h.youtube.state === 'ok'", PAGE[start:start + 900])
+        start = PAGE.index("async function updateTaleOnYouTube()")
+        body = PAGE[start:PAGE.index("\n}", start)]
+        self.assertIn("confirmModal(", body)
+        self.assertIn("reschedule: false", body)          # never moves the schedule
+        self.assertLess(body.index("confirmModal("), body.index("/api/upload/update-metadata"))
+
+
 class WriteSeveralTest(unittest.TestCase):
     """Several scripts at once: pick ideas, write them with the usual
     confirm, then read them on the review page before rendering."""

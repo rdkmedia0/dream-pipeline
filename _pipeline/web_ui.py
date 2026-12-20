@@ -3017,7 +3017,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.7.1</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.8.0</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
@@ -5793,9 +5793,9 @@ function reserveHtml(v) {
     </section>`;
 }
 
-// An uploaded Tale's page: the player shows the server's copy. Delete there
-// would take the whole folder, script copy included, so the page offers only
-// Delete server copy (at the top), which keeps the script and the record.
+// An uploaded Tale's page: the player shows the server's copy. Delete stays
+// where it always is, under the video, but deletes only that copy (the
+// script and the record stay); YouTube keeps the video.
 function selectedTaleUploaded() {
   const v = selectedVideo();
   if (!v || state.view !== 'tales' || !inNewShell() || !state.tales || !state.tales.rows) return false;
@@ -5806,7 +5806,10 @@ function selectedTaleUploaded() {
 function renderPlayerCard() {
   const sel = state.selected;
   const manage = sel && selectedTaleUploaded()
-    ? '<p class="muted text-sm mt-3 tp-source">Playing the copy on the server. The video is also on YouTube.</p>'
+    ? `<div class="mt-5 row"><span class="flex-1"></span>
+        <button data-action="remove-local" class="btn-danger" title="Deletes the copy on the server. YouTube keeps the video.">Delete server copy</button>
+      </div>
+      <p class="muted text-sm mt-3 tp-source">Playing the copy on the server. The video is also on YouTube.</p>`
     : sel ? `
     <div class="mt-5 row">
       ${sel.location === 'active'
@@ -6114,6 +6117,7 @@ function onMediaClick(ev) {
     if (action === 'move') moveVideo(state.selected.folder, state.selected.location);
     else if (action === 'fs-move') approveInFull();
     else if (action === 'delete') deleteVideo(state.selected.folder, state.selected.location);
+    else if (action === 'remove-local') removeLocalVideo(selectedVideo().number);
     else if (action === 'renumber') renumberVideo(state.selected.folder, state.selected.location);
     else if (action === 'retitle') retitleVideo(state.selected.folder, state.selected.location);
     else if (action === 'check-list') checkVideoList();
@@ -7260,7 +7264,6 @@ app.addEventListener('click', async (ev) => {
     if (tp.dataset.tp === 'approve' && v) moveVideo(v.folder, v.location);
     else if (tp.dataset.tp === 'publish') goToPlace('upload');
     else if (tp.dataset.tp === 'run') document.getElementById('manage-run-video-btn')?.click();
-    else if (tp.dataset.tp === 'remove-local') removeLocalVideo(state.tales.open);
   }
 });
 
@@ -7411,9 +7414,7 @@ function taleHeadHtml(row) {
   const main = {
     watch: '<button type="button" class="btn-primary" data-tp="approve" title="Moves the video to Reviewed. Nothing is uploaded.">Approve video</button>',
     ready: '<button type="button" class="btn-primary" data-tp="publish">Go to Publish</button>',
-    published: row.youtube_id && taleVideo(n)
-      ? '<button type="button" data-tp="remove-local" title="Deletes the copy on the server. YouTube keeps the video.">Delete server copy</button>'
-      : row.youtube_id ? `<a class="tp-link-btn" href="https://youtu.be/${esc(row.youtube_id)}" target="_blank" rel="noopener">Open on YouTube</a>` : '',
+    published: row.youtube_id ? `<a class="tp-link-btn" href="https://youtu.be/${esc(row.youtube_id)}" target="_blank" rel="noopener">Open on YouTube</a>` : '',
   }[stage] ?? `<button type="button" class="btn-primary" data-tp="run">${stage === 'render' ? 'Render video' : 'Write the script'}</button>`;
   return `<header class="tp-head">
       <div class="tp-head-main">
@@ -7496,6 +7497,10 @@ function renderTalePage(row) {
   const page = document.getElementById('tale-page');
   const n = row.number;
   page.classList.toggle('tp-show-details', !!state.tales.details);
+  // Uploaded: the YouTube text is what can still change, so it shows first
+  // and the workflow and script fold away.
+  const uploaded = taleStage(row) === 'published';
+  page.classList.toggle('tp-uploaded', uploaded);
   page.innerHTML = `
     <div class="tp-top"><button type="button" class="tp-back" data-tale-back><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="m15 6-6 6 6 6"/></svg>Tales</button></div>
     ${taleHeadHtml(row)}
@@ -7503,9 +7508,9 @@ function renderTalePage(row) {
     <div class="tp-body">
       ${taleVideoHtml(row)}
       <div class="tp-edit">
-        <div class="tp-edit-head"><h3>Workflow and text</h3>
-          <button type="button" class="tp-details-toggle" data-tale-details aria-expanded="${!!state.tales.details}">the generated text</button></div>
-        <p class="tp-fold-note muted"${state.tales.details ? ' hidden' : ''}>Title, idea, script, description, tags and negative prompt are written by the model. Open them only to tweak.</p>
+        <div class="tp-edit-head"><h3>${uploaded ? 'On YouTube' : 'Workflow and text'}</h3>
+          <button type="button" class="tp-details-toggle" data-tale-details aria-expanded="${!!state.tales.details}">${uploaded ? 'the workflow and script' : 'the generated text'}</button></div>
+        <p class="tp-fold-note muted"${state.tales.details ? ' hidden' : ''}>${uploaded ? '' : 'Title, idea, script, description, tags and negative prompt are written by the model. Open them only to tweak.'}</p>
         <div id="manage-table-wrap"></div>
       </div>
     </div>`;
@@ -7516,6 +7521,51 @@ function renderTalePage(row) {
   renderManageTable();
   resumeActiveVideoGenJob();
   showTaleVideo();
+  syncYouTubeUpdate();
+}
+
+// Update YouTube shows on an uploaded Tale's page while the YouTube
+// sign-in works; otherwise a line says to reconnect.
+function syncYouTubeUpdate() {
+  const btn = document.getElementById('tp-yt-update');
+  if (!btn) return;
+  const page = document.getElementById('tale-page');
+  const on = !!page && page.classList.contains('tp-uploaded') && !page.classList.contains('tp-review');
+  // health is declared further down; before that line has run it can't be read yet.
+  let h = null;
+  try { h = health; } catch (e) { h = null; }
+  const ok = !!(h && h.youtube && h.youtube.state === 'ok');
+  btn.hidden = !(on && ok);
+  const off = document.getElementById('tp-yt-offline');
+  if (off) off.hidden = !(on && !ok && h && h.youtube);
+}
+
+// Saves any edits, then sends this Tale's title, description and tags to
+// its video on YouTube (Update metadata: no re-upload, and the visibility
+// and schedule stay as they are).
+async function updateTaleOnYouTube() {
+  const row = (state.manageRows || [])[0];
+  if (!row) return;
+  const n = row.number;
+  if (!await confirmModal(`Update #${n}'s title, description and tags on YouTube? Its visibility and schedule stay as they are.`, 'Update YouTube')) return;
+  if (manageEditedNumbers().includes(n)) {
+    await saveManageText([n]);
+    if (manageEditedNumbers().includes(n)) return;   // not saved: nothing is sent
+  }
+  const btn = document.getElementById('tp-yt-update');
+  btn.disabled = true;
+  const label = btn.textContent;
+  btn.textContent = 'Updating...';
+  const out = document.getElementById('manage-results');
+  try {
+    const data = await api('POST', '/api/upload/update-metadata', { project: state.project, numbers: String(n), reschedule: false });
+    if (out) out.innerHTML = `<div class="card"><pre>${esc(data.log)}</pre></div>`;
+  } catch (e) {
+    if (out) out.innerHTML = `<div class="card"><pre>Not updated: ${esc(e.message)}</pre></div>`;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = label;
+  }
 }
 
 // Header and video again, the editor left alone: it may hold unsaved edits.
@@ -8441,7 +8491,10 @@ function renderManageTable() {
       </label>
       <button id="manage-save-text-btn" style="display:none" onclick="saveManageText(manageEditedNumbers())"
               title="Saves your edits.">Save text</button>
+      <button id="tp-yt-update" class="btn-primary" hidden onclick="updateTaleOnYouTube()"
+              title="Sends the title, description and tags to YouTube.">Update YouTube</button>
       </div>
+      <p id="tp-yt-offline" class="muted text-sm m-0" hidden>Reconnect YouTube to change the video there.</p>
       <button id="manage-clear-btn" class="btn-danger" onclick="runManageClearContent()">Clear content</button>
       <span class="mf-help" title="Empties the title, idea, script and tags.">?</span>
       <label class="w-auto gap-3 ml-auto row" title="Shows every step in the results.">
@@ -9649,7 +9702,7 @@ async function saveManageText(numbers) {
   const onYouTube = saved.filter(n => state.manageRows.find(r => r.number === n).uploaded);
   document.getElementById('manage-results').innerHTML = `<div class="card">
     ${saved.length ? `<div>Saved #${fmtRanges(saved)}. Nothing was rendered and the AI was not used.</div>` : ''}
-    ${onYouTube.length ? `<div class="muted mt-2">#${fmtRanges(onYouTube)} ${onYouTube.length === 1 ? 'is' : 'are'} already on YouTube. To change the text there too, use Update metadata in the Upload tab.</div>` : ''}
+    ${onYouTube.length ? `<div class="muted mt-2">#${fmtRanges(onYouTube)} ${onYouTube.length === 1 ? 'is' : 'are'} already on YouTube. ${document.getElementById('tp-yt-update') && !document.getElementById('tp-yt-update').hidden ? 'Update YouTube sends the change there.' : 'To change the text there too, use Update metadata in the Upload tab.'}</div>` : ''}
     ${failed.map(f => `<div class="mt-2">${esc(f)}</div>`).join('')}
   </div>`;
 }
@@ -11895,6 +11948,7 @@ function sinceText(seconds) {
 }
 
 function renderHealth() {
+  syncYouTubeUpdate();
   const problems = healthProblems();
   const light = document.getElementById('health-light');
   light.classList.toggle('is-bad', problems.length > 0);

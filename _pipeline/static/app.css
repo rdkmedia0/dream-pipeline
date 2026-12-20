@@ -1532,3 +1532,28 @@ body.new-shell:not(.chat-open) .sidebar { display: none; }
 #tale-page .manage-table tbody tr[data-number] > td.mf-cell,
 #tale-page .manage-table tbody tr[data-number] > td.mf-images { align-self: stretch; width: auto; max-width: none; }
 #tale-page .manage-table tbody tr[data-number] > td.tp-group-head { align-self: flex-start; }
+
+/* An uploaded Tale (v1.8.0): its YouTube text leads, open; the workflow and
+   script fold away behind "Show the workflow and script". Render, writing
+   and Clear content don't apply to a video that is out, so they go. */
+#tale-page.tp-uploaded .manage-table tbody tr td[data-field="title"],
+#tale-page.tp-uploaded .manage-table tbody tr td[data-field="description"],
+#tale-page.tp-uploaded .manage-table tbody tr td[data-field="tags"] { display: block !important; }
+#tale-page.tp-uploaded .manage-table tbody tr td[data-field="title"] { order: 1; }
+#tale-page.tp-uploaded .manage-table tbody tr td[data-field="description"] { order: 2; }
+#tale-page.tp-uploaded .manage-table tbody tr td[data-field="tags"] { order: 3; }
+#tale-page.tp-uploaded .manage-table tbody tr td[data-field="premise"] { order: 11; }
+#tale-page.tp-uploaded .manage-table tbody tr td.mf-images { order: 12; }
+#tale-page.tp-uploaded .manage-table tbody tr td[data-field="note"] { order: 13; }
+#tale-page.tp-uploaded .manage-table tbody tr td[data-field="positive_prompt"] { order: 14; }
+#tale-page.tp-uploaded .manage-table tbody tr td[data-field="negative_prompt"] { order: 15; }
+#tale-page.tp-uploaded:not(.tp-show-details) .manage-table tbody tr td.mf-images { display: none; }
+#tale-page.tp-uploaded .manage-table tbody tr td.tp-group-head { display: none !important; }
+#tale-page.tp-uploaded #manage-run-video-btn,
+#tale-page.tp-uploaded #manage-run-help,
+#tale-page.tp-uploaded #manage-new-seed-label,
+#tale-page.tp-uploaded #manage-clear-btn,
+#tale-page.tp-uploaded #manage-clear-btn + .mf-help { display: none !important; }
+#tale-page.tp-uploaded #tp-yt-offline { margin-top: 6px; }
+/* AI direction only steers writing, which an uploaded Tale doesn't do. */
+#tale-page.tp-uploaded .manage-table tbody tr td[data-field="note"] { display: none !important; }
