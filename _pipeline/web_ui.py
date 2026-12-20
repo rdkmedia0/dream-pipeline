@@ -807,6 +807,26 @@ def h_youtube_import(qs, body):
     return {**out, "log": log.getvalue()}
 
 
+def h_channel_setup_get(qs, body):
+    """Set up from the channel: what it would write, from files already
+    here (imported videos, numbers, a drafted premise). Reads only."""
+    _project_from_qs(qs)
+    return ds.channel_setup_proposal()
+
+
+def h_channel_setup_premise(qs, body):
+    """Drafts the premise from the channel's best videos: one AI call,
+    billed when the creative backend is Gemini. Saves the draft only."""
+    _project_from_body(body)
+    return ds.draft_channel_premise((body.get("comment") or "").strip())
+
+
+def h_channel_setup_apply(qs, body):
+    """Writes what the person approved on the setup screen."""
+    _project_from_body(body)
+    return ds.apply_channel_setup(body)
+
+
 def h_project_rename(qs, body):
     old_name = body["old_name"]
     new_name = (body.get("new_name") or "").strip()
@@ -2661,6 +2681,9 @@ ROUTES = {
     ("POST", "/api/new-project"): h_new_project,
     ("GET", "/api/youtube/import"): h_youtube_import_preview,
     ("POST", "/api/youtube/import"): h_youtube_import,
+    ("GET", "/api/channel-setup"): h_channel_setup_get,
+    ("POST", "/api/channel-setup/premise"): h_channel_setup_premise,
+    ("POST", "/api/channel-setup/apply"): h_channel_setup_apply,
     ("POST", "/api/project/rename"): h_project_rename,
     ("POST", "/api/project/delete"): h_project_delete,
     ("POST", "/api/concepts"): h_concepts,
@@ -7294,9 +7317,12 @@ function renderTalesList() {
   const planNote = nextIdea && t.filter === 'todo' && !q ? `<span class="muted">first idea without a script: #${nextIdea.number}</span>`
     : noLink && t.olderDone && !t.backfillNote ? `<button type="button" class="tl-fill" data-tl-backfill title="Copies each missing link from the YouTube numbers (Numbers tab). Links already recorded are kept.">Fill ${noLink} missing link${noLink === 1 ? '' : 's'}</button>` : '';
   const fillNote = t.filter === 'published' && t.backfillNote ? `<p class="tl-fill-note muted">${esc(t.backfillNote)}</p>` : '';
-  const importHtml = managing && !q ? `<div class="tl-import">
-      <span class="tl-need-text"><strong>${t.rows.length ? 'New on the channel?' : 'Bring in your channel'}</strong><span class="muted">${t.rows.length ? 'Adds the videos not here yet.' : `Adds every video on ${esc((state.status && state.status.channel_handle) || 'the channel')}.`}</span></span>
-      <button type="button" class="btn-primary" data-tl-import>Import from YouTube</button>
+  const importHtml = managing && !q ? (t.rows.length ? `<div class="tl-import">
+      <span class="tl-need-text"><strong>New on the channel?</strong><span class="muted">Adds the videos not here yet.</span></span>
+      <button type="button" data-tl-import>Import from YouTube</button>
+    </div>` : '') + `<div class="tl-import">
+      <span class="tl-need-text"><strong>Set up from the channel</strong><span class="muted">Brings in its videos and numbers and suggests the settings, to make new videos here.</span></span>
+      <button type="button" class="btn-primary" data-tl-setup>Set up</button>
     </div>` : '';
   body.innerHTML = `${needHtml}${importHtml}
     <div class="tl-section-row"><h3 class="tl-section">${managing ? 'On YouTube' : t.filter === 'todo' ? 'The plan' : esc((TALE_FILTERS.find(f => f[0] === t.filter) || [, ''])[1])}</h3>${pickBtn || planNote}</div>${fillNote}
@@ -7338,6 +7364,7 @@ app.addEventListener('input', (ev) => {
 app.addEventListener('click', async (ev) => {
   const imp = ev.target.closest('[data-tl-import]');
   if (imp) { importFromChannel(imp); return; }
+  if (ev.target.closest('[data-tl-setup]')) { openChannelSetup(); return; }
   const f = ev.target.closest('[data-tl-filter]');
   if (f) { state.tales.filter = f.dataset.tlFilter; state.tales.pick = null; renderTalesList(); return; }
   const t = state.tales;
@@ -10502,27 +10529,28 @@ async function metadataOnlyUpload(number, remainingStr) {
 // made elsewhere, starting from the channel itself.
 function showNewProject() {
   app.innerHTML = `<div class="card np-card"><h2>New project</h2>
-    <div class="np-kind" role="radiogroup" aria-label="What the project is for">
+    <div class="np-kind" role="radiogroup" aria-label="How the project starts">
       <label class="np-kind-opt"><input type="radio" name="np-kind" value="make" checked>
-        <span><strong>Make videos</strong><span class="muted">Ideas, scripts and rendering, on a schedule.</span></span></label>
+        <span><strong>Make videos</strong><span class="muted">A new series, set up from scratch.</span></span></label>
       <label class="np-kind-opt"><input type="radio" name="np-kind" value="manage">
-        <span><strong>Manage a channel</strong><span class="muted">Starts from the videos already on it.</span></span></label>
+        <span><strong>Start from a channel</strong><span class="muted">Brings in its videos and numbers, then suggests the settings.</span></span></label>
     </div>
-    <label>Name <input id="np-name"></label>
     <label>YouTube channel <input id="np-channel_handle" placeholder="youtube.com/@yourchannel or @yourchannel" autocapitalize="off" spellcheck="false"></label>
-    <label>What to call each video <input id="np-episode_label" placeholder="Tale, Dream, Episode..."></label>
+    <label>Name <input id="np-name"></label>
     <div class="np-make">
+      <label>What to call each video <input id="np-episode_label" placeholder="Tale, Dream, Episode..."></label>
       <label>First upload date <input id="np-schedule_anchor_date" type="date"></label>
       <label>Days it publishes on (comma-separated) <input id="np-schedule_days" placeholder="Monday, Thursday"></label>
     </div>
     <div class="row gap-5">
-      <button class="btn-primary" onclick="submitNewProject()">Create</button>
+      <button class="btn-primary" id="np-create" onclick="submitNewProject()">Create</button>
       <button onclick="renderProjectList()">Cancel</button>
     </div></div>`;
   const sync = () => {
-    const manage = app.querySelector('input[name="np-kind"]:checked').value === 'manage';
-    app.querySelector('.np-make').hidden = manage;
-    document.getElementById('np-episode_label').placeholder = manage ? 'Video' : 'Tale, Dream, Episode...';
+    const channel = app.querySelector('input[name="np-kind"]:checked').value === 'manage';
+    app.querySelector('.np-make').hidden = channel;
+    document.getElementById('np-name').placeholder = channel ? 'From the channel' : '';
+    document.getElementById('np-create').textContent = channel ? 'Continue' : 'Create';
   };
   app.querySelectorAll('input[name="np-kind"]').forEach(r => r.addEventListener('change', sync));
 }
@@ -10533,21 +10561,235 @@ async function submitNewProject() {
     body[id] = document.getElementById(`np-${id}`).value.trim();
   }
   if (kind === 'manage') {
-    body.episode_label = body.episode_label || 'Video';
+    // Only the channel is asked for: the name, the video name and the
+    // schedule are worked out from the channel on the setup page, where
+    // they can be changed before anything else is written.
+    const handle = (body.channel_handle.match(/@([\w.-]+)/) || [, body.channel_handle.replace(/^@/, '')])[1];
+    body.name = body.name || handle;
+    body.episode_label = 'Video';
     delete body.schedule_anchor_date; delete body.schedule_days;
   }
   try {
     await api('POST', '/api/new-project', body);
   } catch (e) { await noticeModal(e.message); return; }
   if (kind === 'manage') {
-    // No concept or scripts to set up: straight to the list, which offers
-    // Import from YouTube once the channel is connected.
     await selectProject(body.name);
+    openChannelSetup();
     return;
   }
   state.pendingNewProject = body.name;
   showCreativeDraftStep();
 }
+
+// ---- Set up from the channel (v1.10.0) -------------------------------------
+// A project that starts from a channel asks only for its link. This page
+// then brings in the videos, fetches their numbers and drafts a premise
+// from the best of them, and shows every setting it worked out with the
+// reason for it. Nothing beyond the import and the numbers is written
+// until Set up project, and any field can be changed or redrafted first.
+// Each step can run again safely (the import adds only what is new), so
+// the page picks up where it left off.
+const CS_STEPS = [
+  ['connect', 'Connect YouTube'],
+  ['import', 'Bring in the videos'],
+  ['numbers', 'Fetch their numbers'],
+  ['premise', 'Draft the premise'],
+];
+
+async function openChannelSetup() {
+  if (!await leaveTaleOk()) return;
+  setPhonePane('app');
+  state.view = 'setup';
+  renderMainNav();
+  state.setup = { project: state.project, busy: null, error: null, done: {} };
+  app.innerHTML = `<div class="card place-card cs-card" id="cs"><div class="muted">Loading...</div></div>`;
+  window.scrollTo(0, 0);
+  await loadChannelSetup();
+}
+
+async function loadChannelSetup() {
+  const st = state.setup;
+  // The sign-in is the new project's own: the light may still show the
+  // project open before this one.
+  const [proposal, analytics] = await Promise.all([
+    checkHealth().then(() => api('GET', `/api/channel-setup?project=${encodeURIComponent(state.project)}`)),
+    api('GET', `/api/youtube/analytics?project=${encodeURIComponent(state.project)}`).catch(() => ({})),
+  ]);
+  if (state.setup !== st) return;
+  st.proposal = proposal;
+  let h = null;
+  try { h = health; } catch (e) { h = null; }
+  st.done = {
+    connect: !!(h && h.youtube && h.youtube.state === 'ok'),
+    import: proposal.imported > 0,
+    numbers: !!analytics.fetched_at,
+    premise: !!proposal.draft,
+  };
+  if (!st.form) st.form = channelSetupForm(proposal);
+  renderChannelSetup();
+}
+
+function channelSetupForm(p) {
+  const f = p.fields || {}, d = p.draft || {};
+  return {
+    name: f.name || state.project, episode_label: f.episode_label || 'Video', make_videos: true,
+    anchor_number: f.anchor_number || 1, anchor_date: f.anchor_date || '', days_of_week: f.days_of_week || [],
+    time_of_day: f.time_of_day || '15:00', credit_dream_pipeline: true,
+    premise: d.premise || '', genre: d.genre || '', style1: d.style1 || '', style2: d.style2 || '',
+  };
+}
+
+function renderChannelSetup() {
+  const st = state.setup, el = document.getElementById('cs');
+  if (!st || !el) return;
+  const p = st.proposal || {};
+  const todo = CS_STEPS.filter(([k]) => !st.done[k]);
+  const steps = CS_STEPS.map(([k, label]) => {
+    const now = st.busy === k, done = st.done[k];
+    const note = k === 'import' && done ? `${p.imported} videos` : k === 'premise' && done && p.draft ? `best ${p.draft.based_on} by ${p.draft.best_by.startsWith('stay') ? 'stay rate' : 'views'}` : '';
+    return `<li class="cs-step${done ? ' is-done' : ''}${now ? ' is-now' : ''}">
+      <span class="cs-dot" aria-hidden="true"></span><span>${label}</span>${note ? `<span class="muted">${esc(note)}</span>` : ''}${now ? '<span class="muted">working...</span>' : ''}</li>`;
+  }).join('');
+  const start = todo.length ? `
+    <p class="cs-note">${st.done.connect ? '' : 'Connect first: the rest reads the channel. '}Reads the channel and asks the AI for a premise once. Nothing on YouTube changes.</p>
+    ${st.error ? `<p class="cs-error">${esc(st.error)}</p>` : ''}
+    <button type="button" class="btn-primary cs-go" data-cs-run ${st.busy ? 'disabled' : ''}>${!st.done.connect ? 'Connect YouTube' : st.busy ? 'Working...' : st.error ? 'Try again' : Object.values(st.done).some(Boolean) ? 'Continue' : 'Start'}</button>` : '';
+  el.innerHTML = `
+    <h2 class="place-title">Set up from ${esc(p.channel || 'the channel')}</h2>
+    <ol class="cs-steps">${steps}</ol>${start}
+    ${st.done.import ? channelSetupReviewHtml() : ''}`;
+}
+
+function csField(label, why, control) {
+  return `<div class="cs-field"><label>${label}${control}</label>${why ? `<span class="cs-why">${esc(why)}</span>` : ''}</div>`;
+}
+
+function channelSetupReviewHtml() {
+  const st = state.setup, p = st.proposal || {}, why = p.why || {}, f = st.form, d = p.draft || {};
+  const days = WEEKDAY_NAMES.map(day => `<button type="button" class="chip" data-cs-day="${day}" aria-pressed="${f.days_of_week.includes(day)}">${day.slice(0, 3)}</button>`).join('');
+  const make = f.make_videos ? `
+    <div class="cs-group">
+      ${csField('First number and its date', why.anchor, `<span class="cs-pair"><input type="number" min="1" data-cs="anchor_number" value="${esc(f.anchor_number)}"><input type="date" data-cs="anchor_date" value="${esc(f.anchor_date)}"></span>`)}
+      <div class="cs-field"><span class="cs-label">Days it publishes on</span><div class="cs-days" role="group" aria-label="Days it publishes on">${days}</div><span class="cs-why">${esc(why.days_of_week || '')}</span></div>
+      ${csField(`Time (${esc(p.timezone || 'Europe/Zurich')})`, why.time_of_day, `<input type="time" data-cs="time_of_day" value="${esc(f.time_of_day)}">`)}
+      <label class="cs-check"><input type="checkbox" data-cs="credit_dream_pipeline" ${f.credit_dream_pipeline ? 'checked' : ''}> Credit Dream Pipeline in new videos' descriptions</label>
+    </div>
+    <div class="cs-group">
+      ${csField('Premise', d.premise ? `From the ${d.based_on} videos with the best ${d.best_by.startsWith('stay') ? 'stay rate' : 'views'}` : 'Not drafted yet', `<textarea rows="5" data-cs="premise">${esc(f.premise)}</textarea>`)}
+      ${(d.whats_working || []).length ? `<details class="cs-working"><summary>What it found works</summary><ul>${d.whats_working.map(w => `<li>${esc(w)}</li>`).join('')}</ul></details>` : ''}
+      <div class="cs-trio">
+        ${csField('Genre', '', `<input data-cs="genre" value="${esc(f.genre)}">`)}
+        ${csField('Style', '', `<input data-cs="style1" value="${esc(f.style1)}">`)}
+        ${csField('Second style', '', `<input data-cs="style2" value="${esc(f.style2)}">`)}
+      </div>
+      <div class="cs-redraft">
+        <textarea rows="2" id="cs-comment" placeholder="What to change in the premise"></textarea>
+        <button type="button" data-cs-redraft ${st.done.numbers ? '' : 'disabled title="Fetch the numbers first"'}>${d.premise ? 'Redraft' : 'Draft'}</button>
+      </div>
+    </div>` : '';
+  return `<div class="cs-review">
+    <h3>What the project will use</h3>
+    <div class="cs-group">
+      ${csField('Name', why.name, `<input data-cs="name" value="${esc(f.name)}">`)}
+      ${csField('What to call each video', why.episode_label, `<input data-cs="episode_label" value="${esc(f.episode_label)}">`)}
+      <label class="cs-check"><input type="checkbox" data-cs="make_videos" ${f.make_videos ? 'checked' : ''}> Make new videos here too</label>
+    </div>
+    ${make}
+    ${st.applyError ? `<p class="cs-error">${esc(st.applyError)}</p>` : ''}
+    <div class="cs-actions"><button type="button" data-cs-later>Not now</button><button type="button" class="btn-primary" data-cs-apply>Set up project</button></div>
+  </div>`;
+}
+
+const WEEKDAY_NAMES = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
+
+// Runs the steps not done yet, in order, stopping at the first that fails.
+async function runChannelSetup() {
+  const st = state.setup;
+  if (!st.done.connect) { reconnectYoutube(); return; }
+  st.error = null;
+  const steps = {
+    import: () => api('POST', '/api/youtube/import', { project: state.project }),
+    numbers: () => api('POST', '/api/youtube/analytics-refresh', { project: state.project }),
+    premise: () => api('POST', '/api/channel-setup/premise', { project: state.project }),
+  };
+  for (const [k] of CS_STEPS.slice(1)) {
+    if (st.done[k]) continue;
+    st.busy = k;
+    renderChannelSetup();
+    try {
+      await steps[k]();
+    } catch (e) {
+      if (state.setup !== st) return;
+      st.busy = null;
+      st.error = `${CS_STEPS.find(x => x[0] === k)[1]} didn't work: ${e.message}`;
+      renderChannelSetup();
+      return;
+    }
+    if (state.setup !== st) return;
+    st.done[k] = true;
+    // Later steps and the form build on what this one found.
+    st.proposal = await api('GET', `/api/channel-setup?project=${encodeURIComponent(state.project)}`);
+    const fresh = channelSetupForm(st.proposal);
+    if (k === 'import') { const keep = st.form && st.form.premise; st.form = { ...fresh, premise: keep || fresh.premise }; }
+    if (k === 'premise') Object.assign(st.form, { premise: fresh.premise, genre: fresh.genre, style1: fresh.style1, style2: fresh.style2 });
+  }
+  st.busy = null;
+  state.status = await api('GET', `/api/status?project=${encodeURIComponent(state.project)}`);
+  renderChannelSetup();
+}
+
+async function redraftPremise(btn) {
+  const st = state.setup;
+  const comment = (document.getElementById('cs-comment').value || '').trim();
+  btn.disabled = true; btn.textContent = 'Drafting...';
+  try {
+    const d = await api('POST', '/api/channel-setup/premise', { project: state.project, comment });
+    st.proposal.draft = d;
+    Object.assign(st.form, { premise: d.premise, genre: d.genre, style1: d.style1, style2: d.style2 });
+    st.done.premise = true;
+  } catch (e) {
+    st.error = `The premise wasn't drafted: ${e.message}`;
+  }
+  renderChannelSetup();
+}
+
+async function applyChannelSetup(btn) {
+  const st = state.setup;
+  st.applyError = null;
+  btn.disabled = true; btn.textContent = 'Setting up...';
+  try {
+    const res = await api('POST', '/api/channel-setup/apply', { project: state.project, ...st.form });
+    state.setup = null;
+    await selectProject(res.name);
+  } catch (e) {
+    st.applyError = e.message;
+    renderChannelSetup();
+  }
+}
+
+app.addEventListener('input', ev => {
+  const k = ev.target.dataset && ev.target.dataset.cs;
+  if (!k || !state.setup || !state.setup.form) return;
+  const f = state.setup.form;
+  f[k] = ev.target.type === 'checkbox' ? ev.target.checked : ev.target.value;
+  if (k === 'make_videos') renderChannelSetup();
+});
+app.addEventListener('click', ev => {
+  if (!state.setup || !ev.target.closest('#cs')) return;
+  const day = ev.target.closest('[data-cs-day]');
+  if (day) {
+    const f = state.setup.form, d = day.dataset.csDay;
+    f.days_of_week = f.days_of_week.includes(d) ? f.days_of_week.filter(x => x !== d) : WEEKDAY_NAMES.filter(x => x === d || f.days_of_week.includes(x));
+    day.setAttribute('aria-pressed', f.days_of_week.includes(d));
+    return;
+  }
+  if (ev.target.closest('[data-cs-run]')) { runChannelSetup(); return; }
+  const re = ev.target.closest('[data-cs-redraft]');
+  if (re) { redraftPremise(re); return; }
+  const ap = ev.target.closest('[data-cs-apply]');
+  if (ap) { applyChannelSetup(ap); return; }
+  if (ev.target.closest('[data-cs-later]')) { state.setup = null; goToPlace('tales'); }
+});
 
 // CREATIVE.md is human-approved-only everywhere else in this pipeline (no
 // agent, this web UI included, ever writes it directly) -- these only

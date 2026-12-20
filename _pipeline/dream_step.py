@@ -4005,6 +4005,11 @@ def load_json(path, default):
     return default
 
 
+def save_json(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
 def rel_path_str(path, base):
     """The ONLY way a spec's image_path/fml2v_*_image fields should ever
     be written -- ALWAYS forward-slash (.as_posix()), never OS-native
@@ -7039,11 +7044,21 @@ def import_channel_videos(write=False, fetch=None):
     quota unit per 50 videos)."""
     youtube_dir = DATA_DIR / "youtube"
     template = load_json(youtube_dir / "upload_template.json", {})
+    channel = {}
     if fetch is None:
         def fetch():
             import upload_dream
             import youtube_analytics
             client = upload_dream.get_authenticated_service(youtube_dir, template.get("channel_handle"))
+            # The channel's own name, kept for Set up from the channel's
+            # project name. One more quota unit; a failure here costs
+            # only the suggestion.
+            try:
+                found = client.channels().list(part="snippet", mine=True).execute().get("items") or []
+                if found:
+                    channel["title"] = found[0].get("snippet", {}).get("title", "")
+            except Exception:
+                pass
             ids = youtube_analytics.list_all_channel_video_ids(client)
             items = []
             for i in range(0, len(ids), 50):
@@ -7059,19 +7074,40 @@ def import_channel_videos(write=False, fetch=None):
     concept_list = find_concept_list_path()
     if concept_list.exists():   # an idea not yet written keeps its number too
         taken += [int(m) for m in re.findall(r"(?m)^\w+ #(\d+):", concept_list.read_text(encoding="utf-8"))]
-    start = max(taken, default=0) + 1
     label = template.get("episode_label", "Video")
 
+    # A channel that numbers its videos in the title ("Tale #12 ...") keeps
+    # those numbers: Tale numbers are publish dates, so renumbering them
+    # would break the schedule the channel already follows. Only the word
+    # most of the titles use counts, so a stray "Top #1" stays unnumbered,
+    # and a number already taken here is never reused.
+    title_word = numbered_title_word([(v.get("snippet") or {}).get("title", "") for v in new])
+    used = set(taken)
+    numbers = {}
+    for v in new:
+        n = title_number((v.get("snippet") or {}).get("title", ""), title_word)
+        if n is not None and n not in used:
+            numbers[v["id"]] = n
+            used.add(n)
+    next_n = max(used, default=0) + 1
+    for v in new:
+        if v["id"] not in numbers:
+            numbers[v["id"]] = next_n
+            next_n += 1
+
     plan = []
-    for offset, v in enumerate(new):
+    for v in new:
         snippet, status = v.get("snippet") or {}, v.get("status") or {}
         plan.append({
-            "number": start + offset, "video_id": v["id"], "title": snippet.get("title", ""),
+            "number": numbers[v["id"]], "video_id": v["id"], "title": snippet.get("title", ""),
             "when": _video_when(v), "privacy": status.get("privacyStatus"),
             "scheduled": bool(status.get("publishAt")) and status.get("privacyStatus") == "private",
         })
+    plan.sort(key=lambda item: item["number"])
     out = {"channel": template.get("channel_handle"), "found": len(videos),
            "already_here": len(videos) - len(new), "new": plan}
+    if write and channel.get("title"):
+        save_json(youtube_dir / "channel.json", {"handle": template.get("channel_handle"), **channel})
     if not write or not plan:
         return out
 
@@ -7082,7 +7118,7 @@ def import_channel_videos(write=False, fetch=None):
         snippet = v.get("snippet") or {}
         n = item["number"]
         spec_path = DATA_DIR / f"spec_{n:03d}.json"
-        if spec_path.exists():   # numbered after the highest, so this means files changed meanwhile
+        if spec_path.exists():   # every number was checked free, so files changed meanwhile
             raise RuntimeError(f"spec_{n:03d}.json appeared during the import; nothing more was written.")
         spec = {
             "number": n, "title": snippet.get("title", ""), "premise": "",
@@ -7108,6 +7144,263 @@ def import_channel_videos(write=False, fetch=None):
     print(f"[dream_step] Imported {len(plan)} video(s) from {out['channel']} as "
           f"#{plan[0]['number']}-{plan[-1]['number']}.")
     return out
+
+
+_TITLE_NUMBER = re.compile(r"^\s*(\S+)\s+#(\d+)\b")
+
+
+def numbered_title_word(titles):
+    """The word a channel puts before its video numbers ("Tale" in "Tale #12
+    The Otter"), when at least half the titles use one; else None."""
+    words = [m.group(1) for m in map(_TITLE_NUMBER.match, titles) if m]
+    if not titles or not words:
+        return None
+    word = max(set(words), key=words.count)
+    return word if words.count(word) * 2 >= len(titles) else None
+
+
+def title_number(title, word):
+    m = _TITLE_NUMBER.match(title or "")
+    return int(m.group(2)) if m and word and m.group(1) == word else None
+
+
+WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
+
+
+def _schedule_date(anchor, days, index):
+    """The date of the index-th slot from anchor, counting only weekdays in
+    days. Same walk as upload_dream.compute_schedule_date, which needs the
+    google packages to import."""
+    target = {WEEKDAYS.index(d) for d in days}
+    d, count = anchor, 0
+    while True:
+        if d.weekday() in target:
+            if count == index:
+                return d
+            count += 1
+        d += timedelta(days=1)
+
+
+def infer_channel_settings(entries, tz_name="Europe/Zurich", today=None, now=None):
+    """Pure: the schedule a channel already follows, read from its videos.
+    entries are {"number", "title", "when"} (when: ISO time in UTC). Each
+    setting comes with the evidence for it, so the person approving it can
+    see why. The anchor is #1's date when that date and the days found
+    reproduce most of the channel's numbering; otherwise the schedule
+    starts with the next number at the next free slot, which leaves every
+    existing video where it is."""
+    from zoneinfo import ZoneInfo
+    tz = ZoneInfo(tz_name)
+    # Tests pass today (a date: the day counts as still to come) or now.
+    if today is None:
+        now = (now or datetime.now(tz)).astimezone(tz)
+        today = now.date()
+    rows = []
+    for e in entries:
+        try:
+            when = datetime.fromisoformat(str(e.get("when") or "").replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        rows.append({**e, "local": when.astimezone(tz)})
+    titles = [e.get("title") or "" for e in entries]
+    word = numbered_title_word(titles)
+    with_word = sum(1 for t in titles if title_number(t, word) is not None)
+    out, why = {}, {}
+    out["episode_label"] = word or "Video"
+    why["episode_label"] = (f"{with_word} of {len(titles)} titles start \"{word} #\"" if word
+                            else "The titles have no numbering, so a plain name")
+
+    if not rows:
+        out.update(days_of_week=[], time_of_day="15:00", anchor_number=1, anchor_date="",
+                   next_number=1, next_date="")
+        why.update(days_of_week="No videos with a date yet", time_of_day="No videos with a date yet",
+                   anchor="No videos with a date yet")
+        return {"fields": out, "why": why, "timezone": tz_name}
+
+    times = [r["local"].strftime("%H:%M") for r in rows]
+    common_time = max(set(times), key=times.count)
+    out["time_of_day"] = common_time
+    # The first slot still to come: today's has gone once its time has.
+    earliest = today + timedelta(days=1) if now and now.strftime("%H:%M") >= common_time else today
+    why["time_of_day"] = f"{times.count(common_time)} of {len(times)} went out at {common_time}"
+
+    counts = [sum(1 for r in rows if r["local"].weekday() == i) for i in range(7)]
+    top = max(counts)
+    days = [WEEKDAYS[i] for i in range(7) if counts[i] and counts[i] * 2 >= top]
+    out["days_of_week"] = days
+    why["days_of_week"] = ("Videos went out on every day of the week" if len(days) == 7
+                           else "Most videos went out on " + ", ".join(d[:3] for d in days))
+
+    numbered = sorted((r for r in rows if isinstance(r.get("number"), int)), key=lambda r: r["number"])
+    max_number = max((e["number"] for e in entries if isinstance(e.get("number"), int)), default=0)
+    out["next_number"] = max_number + 1
+    fit = 0
+    if numbered:
+        first = numbered[0]
+        anchor_date = first["local"].date()
+        if anchor_date.weekday() in {WEEKDAYS.index(d) for d in days}:
+            fit = sum(1 for r in numbered
+                      if _schedule_date(anchor_date, days, r["number"] - first["number"]) == r["local"].date())
+    fits = bool(numbered) and fit * 5 >= len(numbered) * 4
+    next_on_schedule = fits and _schedule_date(numbered[0]["local"].date(), days,
+                                               out["next_number"] - numbered[0]["number"])
+    if fits and next_on_schedule >= earliest:
+        out["anchor_number"], out["anchor_date"] = numbered[0]["number"], numbered[0]["local"].date().isoformat()
+        out["next_date"] = next_on_schedule.isoformat()
+        why["anchor"] = (f"#{numbered[0]['number']} went out on {out['anchor_date']}; "
+                         f"{fit} of {len(numbered)} numbered videos match this schedule")
+    else:
+        # A lapsed or irregular schedule restarts at the next number: kept
+        # as it was, its next slot would be a date already gone.
+        last = max(r["local"].date() for r in rows)
+        slot = _schedule_date(max(last + timedelta(days=1), earliest), days, 0)
+        out["anchor_number"], out["anchor_date"], out["next_date"] = out["next_number"], slot.isoformat(), slot.isoformat()
+        why["anchor"] = (f"The last video went out on {last:%d %b}, so #{out['next_number']} starts the schedule again"
+                         if fits else "The videos don't follow one schedule, so it starts with "
+                         f"#{out['next_number']} on the first free day")
+    return {"fields": out, "why": why, "timezone": tz_name}
+
+
+def channel_setup_proposal():
+    """What Set up from the channel would write, from what is already here:
+    the imported videos, the channel's name, and a premise drafted
+    earlier. Reads files only; nothing is fetched or written."""
+    youtube_dir = DATA_DIR / "youtube"
+    template = load_json(youtube_dir / "upload_template.json", {})
+    sched = template.get("schedule") or {}
+    index = [e for e in load_json(INDEX_PATH, []) if isinstance(e, dict)]
+    imported = [{"number": e.get("number"), "title": e.get("title", ""), "when": e.get("uploaded_at")}
+                for e in index if e.get("imported")]
+    inferred = infer_channel_settings(imported, sched.get("timezone") or "Europe/Zurich")
+    channel = load_json(youtube_dir / "channel.json", {})
+    draft = load_json(youtube_dir / "channel_setup.json", {})
+    name_ok = channel.get("title") and re.fullmatch(r"[\w .-]+", channel["title"]) and channel["title"] != PROJECT_DIR.name
+    inferred["fields"]["name"] = channel["title"].strip() if name_ok else PROJECT_DIR.name
+    inferred["why"]["name"] = ("The channel's name on YouTube" if name_ok
+                               else "This project's name" + (" (the channel's name can't be a folder name)" if channel.get("title") else ""))
+    return {**inferred, "channel": template.get("channel_handle"), "imported": len(imported),
+            "kind": template.get("kind", "make"), "credit_dream_pipeline": bool(template.get("credit_dream_pipeline")),
+            "draft": draft or None}
+
+
+def draft_channel_premise(comment=""):
+    """One AI call: reads the channel's best videos (by stay rate when the
+    numbers have it, else by views) and drafts the project's premise, what
+    works, and a genre and two styles for the Creative rules. A comment
+    revises the last draft. Saved to channel_setup.json; nothing else is
+    written until the person applies it."""
+    youtube_dir = DATA_DIR / "youtube"
+    cache = load_json(youtube_dir / "analytics_cache.json", {})
+    videos = [v for v in cache.get("videos") or [] if v.get("privacy_status") in (None, "public")]
+    if not videos:
+        raise SystemExit("[dream_step] No numbers yet: fetch the channel's numbers first.")
+    by_stay = [v for v in videos if v.get("stay_rate") is not None and (v.get("views") or 0) >= 30]
+    best = sorted(by_stay, key=lambda v: v["stay_rate"], reverse=True) if len(by_stay) >= 5 else \
+        sorted(videos, key=lambda v: v.get("views") or 0, reverse=True)
+    best, rest = best[:12], best[-8:]
+    by_id = {e.get("youtube_video_id"): e for e in load_json(INDEX_PATH, []) if isinstance(e, dict)}
+
+    def card(v):
+        spec = load_json(DATA_DIR / f"spec_{(by_id.get(v['video_id']) or {}).get('number', 0):03d}.json", {})
+        return {"title": v.get("title", ""), "views": v.get("views"), "stay_rate": v.get("stay_rate"),
+                "tags": (v.get("tags") or [])[:8], "description": (spec.get("description") or "")[:300]}
+
+    previous = load_json(youtube_dir / "channel_setup.json", {})
+    payload = {
+        "best_by": "stay rate (share of viewers who stayed to watch)" if len(by_stay) >= 5 else "views",
+        "best": [card(v) for v in best],
+        "weakest": [card(v) for v in rest if v not in best],
+        "previous_draft": previous.get("premise") if comment else None,
+        "change_requested": comment or None,
+    }
+    prompt = (
+        "You are setting up a short-video channel's creative brief from its own videos. "
+        "Here are its best and weakest videos as JSON:\n\n" + json.dumps(payload, indent=2, ensure_ascii=False) +
+        "\n\nWrite the premise a new video for this channel should follow: what kind of video, its "
+        "characters, its tone, and the shape of the joke or story, in 2 to 4 plain sentences, "
+        "based only on what the best videos share and the weakest lack. If change_requested is "
+        "set, revise previous_draft as asked. Return ONLY JSON shaped exactly like: "
+        '{"premise": "...", "whats_working": ["3 to 5 short points, each naming videos"], '
+        '"genre": "one or two words", "style1": "a visual style", "style2": "a second visual style"}'
+    )
+    content, _history = _creative_completion(prompt)
+    premise = (content.get("premise") or "").strip()
+    if not premise:
+        raise SystemExit("[dream_step] The AI returned no premise; try again.")
+    draft = {
+        "premise": premise,
+        "whats_working": [str(x) for x in content.get("whats_working") or []][:5],
+        "genre": (content.get("genre") or "").strip(),
+        "style1": (content.get("style1") or "").strip(),
+        "style2": (content.get("style2") or "").strip(),
+        "based_on": len(best), "best_by": payload["best_by"],
+        "generated_at": datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
+    }
+    save_json(youtube_dir / "channel_setup.json", draft)
+    return draft
+
+
+def apply_channel_setup(fields):
+    """Writes what the person approved on the setup screen: the video name,
+    and with make_videos the schedule, credit and Creative rules (premise as
+    the concept, genre and styles), switching the project to making videos.
+    Everything is checked before anything is written. The project is
+    renamed last, and its new name returned."""
+    youtube_dir = DATA_DIR / "youtube"
+    path = youtube_dir / "upload_template.json"
+    template = load_json(path, {})
+    label = (fields.get("episode_label") or "").strip()
+    if not label or not re.fullmatch(r"[\w-]+", label):
+        raise ValueError("The video name must be one word, like Tale or Episode.")
+    make = bool(fields.get("make_videos"))
+    name = (fields.get("name") or "").strip() or PROJECT_DIR.name
+    if name != PROJECT_DIR.name:
+        if not re.fullmatch(r"[\w .-]+", name):
+            raise ValueError("Use letters, numbers, spaces, dots or dashes in the name.")
+        if (projects_root() / name).exists():
+            raise ValueError(f"A project called {name} already exists.")
+    if make:
+        days = [d for d in WEEKDAYS if d in (fields.get("days_of_week") or [])]
+        if not days:
+            raise ValueError("Pick at least one day it publishes on.")
+        try:
+            anchor = datetime.strptime(fields.get("anchor_date") or "", "%Y-%m-%d").date()
+        except ValueError:
+            raise ValueError("The first date must be a date.")
+        if anchor.weekday() not in {WEEKDAYS.index(d) for d in days}:
+            raise ValueError(f"{anchor:%a %d %b} isn't one of the days it publishes on.")
+        if not re.fullmatch(r"\d{1,2}:\d{2}", fields.get("time_of_day") or ""):
+            raise ValueError("The time must look like 15:00.")
+        try:
+            anchor_number = int(fields.get("anchor_number"))
+        except (TypeError, ValueError):
+            raise ValueError("The first number must be a number.")
+        premise = (fields.get("premise") or "").strip()
+        if not premise:
+            raise ValueError("Write the premise, or draft one first.")
+
+    template["episode_label"] = label
+    if make:
+        hh, mm = fields["time_of_day"].split(":")
+        template["kind"] = "make"
+        template["credit_dream_pipeline"] = bool(fields.get("credit_dream_pipeline"))
+        template["schedule"] = {**(template.get("schedule") or {}), "enabled": True,
+                                "anchor_number": anchor_number, "anchor_date": anchor.isoformat(),
+                                "days_of_week": days, "time_of_day_local": f"{int(hh):02d}:{mm}:00",
+                                "timezone": (template.get("schedule") or {}).get("timezone") or "Europe/Zurich"}
+    path.write_text(json.dumps(template, indent=2), encoding="utf-8")
+    if make:
+        cf = creative_fields()
+        save_creative_fields(PROJECT_DIR.name, (fields.get("genre") or cf["genre"]).strip(),
+                             (fields.get("style1") or cf["style1"]).strip(), (fields.get("style2") or cf["style2"]).strip(),
+                             cf["duration_s"], cf["resolution"], premise, cf["template"])
+    draft = load_json(youtube_dir / "channel_setup.json", {})
+    save_json(youtube_dir / "channel_setup.json", {**draft, "applied_at": datetime.now().strftime("%Y-%m-%dT%H:%M:%S")})
+    if name != PROJECT_DIR.name:
+        rename_project(PROJECT_DIR.name, name)
+    return {"ok": True, "name": name, "kind": template.get("kind")}
 
 
 def compute_status(project_name):

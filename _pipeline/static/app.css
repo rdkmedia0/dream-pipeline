@@ -1638,3 +1638,47 @@ body.new-shell:not(.chat-open) .sidebar { display: none; }
   .nb-table th, .nb-table td { padding: 8px 6px; font-size: 13px; }
   .nb-card-head .nb-range { width: 100%; }
 }
+
+/* ---- Set up from the channel (v1.10.0) ----
+   Steps first, as a short checklist, then every setting with the reason
+   it was chosen underneath, in muted text, so the person approving it
+   can see where each value came from. */
+.cs-card { max-width: 640px; }
+.cs-steps { list-style: none; margin: 0 0 12px; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.cs-step { display: flex; align-items: center; gap: 10px; font-size: 14px; color: var(--muted-fg); }
+.cs-step .muted { font-size: 12px; margin-left: auto; text-align: right; }
+.cs-step.is-done, .cs-step.is-now { color: var(--fg); }
+.cs-dot { width: 14px; height: 14px; flex: none; border-radius: 50%; border: 2px solid var(--border); }
+.cs-step.is-done .cs-dot { border-color: var(--success); background: var(--success); }
+.cs-step.is-now .cs-dot { border-color: var(--accent); border-right-color: transparent; animation: cs-spin 0.8s linear infinite; }
+@keyframes cs-spin { to { transform: rotate(360deg); } }
+.cs-note { font-size: 13px; color: var(--muted-fg); margin: 0 0 10px; }
+.cs-error { font-size: 13px; color: var(--danger, #c0392b); margin: 0 0 10px; }
+.cs-go { min-height: 44px; padding: 0 20px; border-radius: 10px; }
+.cs-review { margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--border-soft); }
+.cs-review h3 { margin: 0 0 10px; font-size: 1.1rem; }
+.cs-group { display: flex; flex-direction: column; gap: 12px; padding: 12px 0; border-bottom: 1px solid var(--border-soft); }
+.cs-field { display: flex; flex-direction: column; gap: 3px; }
+.cs-field label, .cs-label { font-size: 13px; font-weight: 600; display: flex; flex-direction: column; gap: 4px; }
+.cs-field input, .cs-field textarea { margin-bottom: 0; font-weight: 400; }
+.cs-why { font-size: 12px; color: var(--muted-fg); }
+.cs-pair { display: grid; grid-template-columns: 6rem minmax(0, 1fr); gap: 8px; }
+.cs-days { display: flex; flex-wrap: wrap; gap: 6px; }
+.cs-days .chip { min-height: 36px; min-width: 48px; padding: 0 10px; }
+.cs-check { display: flex; align-items: center; gap: 8px; font-size: 14px; }
+.cs-check input { width: auto; margin: 0; }
+.cs-trio { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.cs-working summary { cursor: pointer; font-size: 13px; color: var(--muted-fg); }
+.cs-working ul { margin: 6px 0 0; padding-left: 1.2rem; font-size: 13px; }
+.cs-redraft { display: flex; gap: 8px; align-items: flex-end; }
+.cs-redraft textarea { flex: 1; margin-bottom: 0; }
+.cs-redraft button { min-height: 40px; }
+.cs-actions { display: flex; justify-content: flex-end; gap: 8px; padding-top: 14px; }
+.cs-actions button { min-height: 44px; padding: 0 18px; border-radius: 10px; }
+@media (prefers-reduced-motion: reduce) { .cs-step.is-now .cs-dot { animation: none; } }
+@media (max-width: 900px) {
+  .cs-trio { grid-template-columns: 1fr; }
+  .cs-redraft { flex-direction: column; align-items: stretch; }
+  .cs-actions { flex-direction: column-reverse; }
+  .cs-actions button { width: 100%; }
+}
