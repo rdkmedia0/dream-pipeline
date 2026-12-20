@@ -1577,3 +1577,64 @@ body.new-shell:not(.chat-open) .sidebar { display: none; }
   .tl-import { flex-wrap: wrap; }
   .tl-import button { width: 100%; }
 }
+
+/* ---- Numbers (v1.10.0) ----
+   Stay rate and same-age views first, as four tiles, then the Tales list,
+   the group tables, the trend and the AI review. Each block is a card with
+   the same head (title left, its one control right) so the page reads as
+   one system on a phone and a wide window alike. */
+.nb-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 14px; }
+.nb-fresh { font-size: 14px; font-variant-numeric: tabular-nums; }
+.nb-fresh.is-stale { color: var(--warning); font-weight: 600; }
+.nb-fresh.is-stale .muted { color: inherit; opacity: 0.8; }
+.nb-head button { min-height: 40px; padding: 0 16px; border-radius: 10px; }
+.nb-tiles { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin-bottom: 16px; }
+.nb-tile { display: flex; flex-direction: column; gap: 2px; padding: 12px 14px; border: 1px solid var(--border-soft); border-radius: 12px; background: var(--bg); min-width: 0; }
+.nb-tile:first-child { border-color: color-mix(in srgb, var(--accent) 45%, var(--border-soft)); background: color-mix(in srgb, var(--accent) 7%, var(--bg)); }
+.nb-tile-label { font-size: 12px; font-weight: 650; color: var(--muted-fg); text-transform: uppercase; letter-spacing: 0.04em; }
+.nb-tile-value { font-size: 1.75rem; line-height: 1.15; font-weight: 700; letter-spacing: -0.02em; font-variant-numeric: tabular-nums; }
+.nb-tile-sub { font-size: 12px; color: var(--muted-fg); }
+.nb-card { margin-bottom: 16px; }
+.nb-card-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
+.nb-card-head h3 { margin: 0; font-size: 1.1rem; }
+.nb-card-head button { min-height: 36px; }
+.nb-sorts { display: flex; gap: 6px; flex-wrap: wrap; }
+.nb-note { margin: 0 0 10px; font-size: 13px; color: var(--muted-fg); }
+.nb-sub { margin: 14px 0 6px; font-size: 12px; font-weight: 650; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted-fg); }
+.nb-list { display: flex; flex-direction: column; }
+.nb-row { display: flex; align-items: center; gap: 12px; width: 100%; min-height: 52px; padding: 8px; border: 0; border-radius: 10px; background: none; box-shadow: none; color: var(--fg); text-align: left; font-weight: 400; transition: transform 120ms cubic-bezier(0.23, 1, 0.32, 1); }
+.nb-row + .nb-row { border-top: 1px solid var(--border-soft); border-radius: 0; }
+.nb-row:active { transform: scale(0.99); }
+@media (hover: hover) and (pointer: fine) { .nb-row:hover { background: var(--border-soft); border-radius: 10px; } }
+.nb-num { width: 2.7rem; flex: none; font-size: 13px; font-weight: 650; font-variant-numeric: tabular-nums; }
+.nb-main { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.nb-title { font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.nb-meta { font-size: 12px; color: var(--muted-fg); font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.nb-figs { flex: none; display: flex; flex-direction: column; align-items: flex-end; gap: 1px; font-variant-numeric: tabular-nums; }
+.nb-stay { font-size: 15px; font-weight: 700; }
+.nb-stay.is-up { color: var(--success); }
+.nb-stay.is-few { color: var(--muted-fg); font-weight: 500; }
+.nb-sorts .chip { min-height: 32px; padding: 0 12px; font-size: 13px; }
+.nb-d7 { font-size: 12px; color: var(--muted-fg); }
+.nb-more { display: block; width: 100%; margin-top: 8px; min-height: 40px; }
+.nb-table-wrap { overflow-x: auto; }
+.nb-table { width: 100%; border-collapse: collapse; font-size: 14px; font-variant-numeric: tabular-nums; }
+.nb-table th, .nb-table td { padding: 8px 10px; border-bottom: 1px solid var(--border-soft); text-align: right; white-space: nowrap; }
+.nb-table thead th { font-size: 12px; font-weight: 650; color: var(--muted-fg); }
+.nb-table th:first-child { text-align: left; font-weight: 600; white-space: normal; }
+.nb-table thead th:first-child { font-weight: 650; }
+.nb-table tr.is-few { color: var(--muted-fg); }
+.nb-table tr.is-few th { font-weight: 400; }
+.nb-few summary { cursor: pointer; font-size: 13px; color: var(--muted-fg); padding: 8px 0; }
+.nb-range summary { cursor: pointer; font-size: 13px; color: var(--muted-fg); padding: 6px 0; }
+.nb-range-body { display: flex; gap: 8px; align-items: flex-end; flex-wrap: wrap; padding: 6px 0; }
+.nb-range-body label { width: auto; font-size: 13px; }
+.nb-range-body input { margin-bottom: 0; }
+@media (prefers-reduced-motion: reduce) { .nb-row { transition: none; } .nb-row:active { transform: none; } }
+@media (max-width: 900px) {
+  .nb-tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .nb-tile { padding: 10px 12px; }
+  .nb-tile-value { font-size: 1.5rem; }
+  .nb-table th, .nb-table td { padding: 8px 6px; font-size: 13px; }
+  .nb-card-head .nb-range { width: 100%; }
+}

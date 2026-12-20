@@ -26,6 +26,7 @@ one-time browser re-consent for each project -- expected, not a bug (see
 upload_dream.SCOPES's own comment).
 """
 import json
+import re
 import time
 from datetime import datetime, timedelta, timezone
 
@@ -44,18 +45,28 @@ _VIDEO_FILTER_BATCH = 200
 # videos().list(id=...) (Data API v3) caps at 50 ids per call.
 _VIDEO_LIST_BATCH = 50
 
-ANALYTICS_METRICS = (
-    "views,likes,comments,dislikes,averageViewPercentage,"
-    "estimatedMinutesWatched,subscribersGained"
+# engagedViews is YouTube's "Stayed to watch" count: Shorts views that went
+# past the first few seconds. engagedViews / views is the stay rate, the one
+# figure this channel is judged by, so it is asked for first. dislikes and
+# engagedViews are each dropped and retried when an account's API refuses
+# them, rather than failing the whole refresh over one optional metric.
+_BASE_METRICS = "views,likes,comments,averageViewPercentage,estimatedMinutesWatched,subscribersGained"
+ANALYTICS_METRIC_SETS = (
+    _BASE_METRICS + ",engagedViews,dislikes",
+    _BASE_METRICS + ",engagedViews",
+    _BASE_METRICS,
 )
-# Fallback used only if the account/API rejects "dislikes" outright (some
-# accounts don't get it back through the Analytics API even though it's
-# still the API's own documented metric) -- confirmed worth guarding rather
-# than hard-failing the whole refresh over one optional metric.
-ANALYTICS_METRICS_NO_DISLIKES = (
-    "views,likes,comments,averageViewPercentage,"
-    "estimatedMinutesWatched,subscribersGained"
-)
+# Kept for anything that still imports the old names.
+ANALYTICS_METRICS = ANALYTICS_METRIC_SETS[0]
+ANALYTICS_METRICS_NO_DISLIKES = ANALYTICS_METRIC_SETS[1]
+
+# Same-age comparison windows: a Tale is compared on its first 7 and first
+# 30 days, so a week-old Tale is not ranked against one that has had months.
+# A window only counts once YouTube's reporting has caught up past its end
+# (the reporting feed lags up to 3 days), so a half-reported week never
+# reads as a weak one.
+EARLY_WINDOWS = (7, 30)
+_REPORTING_LAG_DAYS = 3
 
 
 def _chunks(seq, size):
@@ -84,31 +95,25 @@ def _query_analytics_rows(analytics_client, video_ids):
     today = datetime.now(timezone.utc).date().isoformat()
     rows_by_id = {}
     for batch in _chunks(video_ids, _VIDEO_FILTER_BATCH):
-        metrics = ANALYTICS_METRICS
         video_filter = "video==" + ",".join(batch)
-        try:
-            result = analytics_client.reports().query(
-                ids="channel==MINE",
-                startDate=_EARLIEST_POSSIBLE_DATE,
-                endDate=today,
-                metrics=metrics,
-                dimensions="video",
-                filters=video_filter,
-                sort="-views",
-            ).execute()
-        except Exception as e:
-            if "dislikes" not in str(e).lower():
-                raise
-            metrics = ANALYTICS_METRICS_NO_DISLIKES
-            result = analytics_client.reports().query(
-                ids="channel==MINE",
-                startDate=_EARLIEST_POSSIBLE_DATE,
-                endDate=today,
-                metrics=metrics,
-                dimensions="video",
-                filters=video_filter,
-                sort="-views",
-            ).execute()
+        result = None
+        for i, metrics in enumerate(ANALYTICS_METRIC_SETS):
+            try:
+                result = analytics_client.reports().query(
+                    ids="channel==MINE",
+                    startDate=_EARLIEST_POSSIBLE_DATE,
+                    endDate=today,
+                    metrics=metrics,
+                    dimensions="video",
+                    filters=video_filter,
+                    sort="-views",
+                ).execute()
+                break
+            except Exception as e:
+                text = str(e).lower()
+                last = i == len(ANALYTICS_METRIC_SETS) - 1
+                if last or ("dislikes" not in text and "engagedviews" not in text):
+                    raise
         headers = [h["name"] for h in result.get("columnHeaders", [])]
         for row in result.get("rows", []):
             values = dict(zip(headers, row))
@@ -303,7 +308,7 @@ def ensure_daily_trend_range(youtube_dir, existing_trend, start_date, end_date, 
     return merged
 
 
-def fetch_channel_analytics(youtube_dir, expected_channel_handle=None):
+def fetch_channel_analytics(youtube_dir, expected_channel_handle=None, previous_videos=None):
     """The only function in this module that touches the network. Pulls
     stats for EVERY video on the channel (see list_all_channel_video_ids),
     not just ones this project's own records already know about. Returns a
@@ -359,6 +364,8 @@ def fetch_channel_analytics(youtube_dir, expected_channel_handle=None):
             "likes_reported": likes_reported,
             "comments_reported": comments_reported,
             "dislikes": int(dislikes) if dislikes is not None else None,
+            "engaged_views": int(row["engagedViews"]) if row.get("engagedViews") is not None else None,
+            "stay_rate": stay_rate(row.get("engagedViews"), views_reported),
             "avg_view_percentage": float(row.get("averageViewPercentage", 0) or 0),
             "estimated_minutes_watched": float(row.get("estimatedMinutesWatched", 0) or 0),
             "subscribers_gained": int(row.get("subscribersGained", 0) or 0),
@@ -370,7 +377,192 @@ def fetch_channel_analytics(youtube_dir, expected_channel_handle=None):
             # still existing, confirmed neither does for older uploads).
             "tags": snippet.get("tags") or [],
         })
+    fetch_early_figures(analytics_client, videos, previous_videos or [])
     return videos
+
+
+def stay_rate(engaged, views):
+    """engagedViews / views, both from the reporting feed so the two halves
+    lag alike. None when YouTube gave no engagedViews or there are no views
+    yet: an unknown stay rate must not read as 0%."""
+    if engaged is None or not views:
+        return None
+    return round(int(engaged) / int(views), 4)
+
+
+def _to_date(value):
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(str(value)[:10]).date()
+    except ValueError:
+        return None
+
+
+def early_window_figures(day_rows, published, today):
+    """Pure: views and engagedViews over a video's first N days, for each N
+    in EARLY_WINDOWS. day_rows are {"day","views","engagedViews"} from a
+    day-dimension report starting on the publish day. A window is left out
+    until the reporting feed covers its last day, so every figure kept here
+    is final and comparable with every other video's."""
+    out = {}
+    if not published:
+        return out
+    reported_through = today - timedelta(days=_REPORTING_LAG_DAYS)
+    for n in EARLY_WINDOWS:
+        last_day = published + timedelta(days=n - 1)
+        if last_day > reported_through:
+            continue
+        views = engaged = 0
+        has_engaged = False
+        for r in day_rows:
+            d = _to_date(r.get("day"))
+            if d is None or d < published or d > last_day:
+                continue
+            views += int(r.get("views") or 0)
+            if r.get("engagedViews") is not None:
+                has_engaged = True
+                engaged += int(r.get("engagedViews") or 0)
+        out[f"views_d{n}"] = views
+        out[f"stay_d{n}"] = stay_rate(engaged, views) if has_engaged else None
+    return out
+
+
+def _query_early_days(analytics_client, video_id, published, today):
+    end = min(published + timedelta(days=max(EARLY_WINDOWS) - 1), today)
+    rows = []
+    for metrics in ("views,engagedViews", "views"):
+        try:
+            result = analytics_client.reports().query(
+                ids="channel==MINE", startDate=published.isoformat(), endDate=end.isoformat(),
+                metrics=metrics, dimensions="day", filters=f"video=={video_id}", sort="day",
+            ).execute()
+        except Exception as e:
+            if metrics != "views" and "engagedviews" in str(e).lower():
+                continue
+            raise
+        headers = [h["name"] for h in result.get("columnHeaders", [])]
+        rows = [dict(zip(headers, r)) for r in result.get("rows", [])]
+        break
+    return rows
+
+
+def fetch_early_figures(analytics_client, videos, previous_videos, today=None):
+    """Adds views_d7/stay_d7/views_d30/stay_d30 to each public video, in
+    place. One small day-by-day query per video, and only while a window is
+    still open: once both windows are final they are copied from the last
+    Refresh's cache and never asked for again, so a channel of a few hundred
+    Tales costs a few calls per Refresh, not hundreds."""
+    today = today or datetime.now(timezone.utc).date()
+    previous = {v.get("video_id"): v for v in previous_videos or []}
+    keys = [f"{k}_d{n}" for n in EARLY_WINDOWS for k in ("views", "stay")]
+    for v in videos:
+        if v.get("privacy_status") not in (None, "public"):
+            continue
+        published = _to_date(v.get("published_at"))
+        if not published:
+            continue
+        old = previous.get(v["video_id"]) or {}
+        if old.get("early_final") and all(k in old for k in keys):
+            v.update({k: old[k] for k in keys}, early_final=True)
+            continue
+        rows = _query_early_days(analytics_client, v["video_id"], published, today)
+        v.update(early_window_figures(rows, published, today))
+        v["early_final"] = all(f"views_d{n}" in v for n in EARLY_WINDOWS)
+
+
+def _median_or_none(values):
+    values = [x for x in values if x is not None]
+    if not values:
+        return None
+    m = _median(values)
+    return round(m, 4) if isinstance(m, float) else m
+
+
+# Fewer public videos than this in a group is an anecdote, not a finding
+# (the channel's own rule): such groups are still listed, but marked and
+# sorted after the ones that can be compared.
+MIN_GROUP_SIZE = 5
+# A tag on (nearly) every video, like the credit tag, cannot tell one
+# video from another, so it is left out of the tag table.
+_UBIQUITOUS_TAG_SHARE = 0.9
+
+
+def tale_number_for(video, video_id_to_number):
+    n = video_id_to_number.get(video.get("video_id"))
+    if n is not None:
+        return n
+    m = re.search(r"#(\d+)", video.get("title") or "")
+    return int(m.group(1)) if m else None
+
+
+def build_numbers_summary(videos, video_id_to_number, video_id_to_workflow, today=None):
+    """Pure: what the Numbers page shows, from the cached videos. Public
+    videos only (scheduled and private ones would drag every median toward
+    0), medians rather than means (a few videos take most of the views), and
+    every figure carries the count of videos behind it."""
+    today = today or datetime.now(timezone.utc).date()
+    public = [v for v in videos or [] if v.get("privacy_status") in (None, "public")]
+    tales = []
+    for v in public:
+        published = _to_date(v.get("published_at"))
+        tales.append({
+            "video_id": v.get("video_id"),
+            "number": tale_number_for(v, video_id_to_number),
+            "title": v.get("title") or "",
+            "published": published.isoformat() if published else None,
+            "age_days": (today - published).days if published else None,
+            "views": v.get("views") or 0,
+            "likes": v.get("likes") or 0,
+            "comments": v.get("comments") or 0,
+            "stay_rate": v.get("stay_rate"),
+            **{f"{k}_d{n}": v.get(f"{k}_d{n}") for n in EARLY_WINDOWS for k in ("views", "stay")},
+        })
+
+    def stats(rows):
+        out = {"count": len(rows)}
+        for key in ("views", "stay_rate") + tuple(f"views_d{n}" for n in EARLY_WINDOWS):
+            vals = [r[key] for r in rows if r.get(key) is not None]
+            out[key] = _median_or_none(vals)
+            out[key + "_count"] = len(vals)
+        out["enough"] = len(rows) >= MIN_GROUP_SIZE
+        return out
+
+    def groups(key_of):
+        buckets = {}
+        for t, v in zip(tales, public):
+            for k in key_of(v):
+                buckets.setdefault(k, []).append(t)
+        out = [{"name": k, **stats(rows)} for k, rows in buckets.items()]
+
+        def order(g):
+            stay = g["stay_rate"]
+            return (not g["enough"], stay is None, -(stay or 0), -(g["views"] or 0))
+        return sorted(out, key=order)
+
+    tag_counts = {}
+    for v in public:
+        for t in {t.strip().lower() for t in v.get("tags") or [] if t.strip()}:
+            tag_counts[t] = tag_counts.get(t, 0) + 1
+    common = {t for t, c in tag_counts.items()
+              if len(public) >= MIN_GROUP_SIZE and c >= _UBIQUITOUS_TAG_SHARE * len(public)}
+
+    def tags_of(v):
+        return sorted({t.strip().lower() for t in v.get("tags") or [] if t.strip()} - common)
+
+    def workflow_of(v):
+        w = video_id_to_workflow.get(v.get("video_id"))
+        return [w] if w else []
+
+    return {
+        "headline": stats(tales),
+        "tales": tales,
+        "by_workflow": groups(workflow_of),
+        "by_tag": groups(tags_of)[:20],
+        "left_out_tags": sorted(common),
+        "min_group_size": MIN_GROUP_SIZE,
+        "windows": list(EARLY_WINDOWS),
+    }
 
 
 def build_style_correlation(cache_videos, video_id_to_workflow):
@@ -554,6 +746,7 @@ def run_ai_review(cache_data, project_name):
     never a claim about YouTube norms in general."""
     videos = cache_data.get("videos", [])
     correlation = cache_data.get("correlation", {})
+    summary = cache_data.get("summary")
 
     def top(metric, n=5):
         ranked = sorted(videos, key=lambda v: v.get(metric, 0), reverse=True)[:n]
@@ -589,8 +782,13 @@ def run_ai_review(cache_data, project_name):
                        "as incomplete, not as a decline."),
         "channel_baseline": channel_baseline,
         "trend_highlights": build_trend_highlights(cache_data.get("daily_trend", [])),
-        "by_workflow": correlation.get("by_workflow", []),
-        "by_tag": correlation.get("by_tag", []),
+        # Medians over public videos only, with the count behind each and
+        # same-age views (first 7 / 30 days). Preferred over the averaged
+        # correlation when the caller supplied it (web_ui does).
+        "stay_rate_and_same_age": ({k: summary[k] for k in ("headline", "by_workflow", "by_tag", "min_group_size")}
+                                   if summary else None),
+        "by_workflow": [] if summary else correlation.get("by_workflow", []),
+        "by_tag": [] if summary else correlation.get("by_tag", []),
         "top_by_views": top("views"),
         "top_by_likes": top("likes"),
         "top_by_comments": top("comments"),
@@ -615,6 +813,10 @@ def run_ai_review(cache_data, project_name):
         "framing only, never an absolute verdict. Use trend_highlights to call out the "
         "channel's actual best-performing day/week/month by date, and note whether recent "
         "momentum is up or down -- these are real dates and numbers, not estimates.\n\n"
+        "The channel's main measure is stay rate (engaged views / views, YouTube Studio's "
+        "\"Stayed to watch\"); judge videos and groups by it first, and by views at day 7 "
+        "rather than lifetime views. A group whose \"enough\" is false has fewer than "
+        "min_group_size videos: mention it only as an anecdote, never as a finding.\n\n"
         "Write a short, specific review referencing the ACTUAL style/tag names and numbers "
         "above -- not generic YouTube advice. Return ONLY a JSON object shaped exactly like:\n"
         '{"summary": "2-3 sentence overview, relative to this channel\'s own baseline only", '

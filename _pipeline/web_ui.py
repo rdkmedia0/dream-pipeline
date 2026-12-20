@@ -2191,7 +2191,21 @@ def h_youtube_analytics_get(qs, body):
     button (h_youtube_analytics_refresh) is allowed to pull from YouTube."""
     _project_from_qs(qs)
     import youtube_analytics
-    return youtube_analytics.load_cache(ds.DATA_DIR / "youtube")
+    return _with_numbers_summary(youtube_analytics.load_cache(ds.DATA_DIR / "youtube"))
+
+
+def _with_numbers_summary(cache):
+    """Adds the Numbers page's summary (stay rate, same-age views, medians
+    per group) to a cache read. Worked out on every read rather than
+    stored, so a cache from an older version gets the new figures it can
+    support straight away, and the Tale numbers follow index.json."""
+    import youtube_analytics
+    index = ds.load_json(ds.DATA_DIR / "index.json", [])
+    to_number = {e["youtube_video_id"]: e.get("number") for e in index if e.get("youtube_video_id")}
+    to_workflow = {e["youtube_video_id"]: e["workflow"]
+                   for e in index if e.get("youtube_video_id") and e.get("workflow")}
+    return {**cache, "summary": youtube_analytics.build_numbers_summary(
+        cache.get("videos") or [], to_number, to_workflow)}
 
 
 def h_youtube_analytics_refresh(qs, body):
@@ -2214,11 +2228,12 @@ def h_youtube_analytics_refresh(qs, body):
     video_id_to_workflow = {e["youtube_video_id"]: e["workflow"]
                              for e in index if e.get("youtube_video_id") and e.get("workflow")}
 
-    videos = youtube_analytics.fetch_channel_analytics(youtube_dir, expected_handle)
+    existing = youtube_analytics.load_cache(youtube_dir)
+    videos = youtube_analytics.fetch_channel_analytics(youtube_dir, expected_handle,
+                                                       previous_videos=existing.get("videos"))
     if not videos:
         raise ValueError("no videos found on this channel")
     correlation = youtube_analytics.build_style_correlation(videos, video_id_to_workflow)
-    existing = youtube_analytics.load_cache(youtube_dir)
     daily_trend = youtube_analytics.fetch_daily_trend(youtube_dir, existing.get("daily_trend") or [], expected_handle)
 
     cache = {
@@ -2231,7 +2246,7 @@ def h_youtube_analytics_refresh(qs, body):
         "ai_review": existing.get("ai_review"),  # preserved -- a stats refresh shouldn't wipe it
     }
     youtube_analytics.save_cache(youtube_dir, cache)
-    return cache
+    return _with_numbers_summary(cache)
 
 
 def h_youtube_analytics_get_trend_range(qs, body):
@@ -2272,7 +2287,7 @@ def h_youtube_analytics_ai_review(qs, body):
     cache = youtube_analytics.load_cache(youtube_dir)
     if not cache.get("fetched_at"):
         raise ValueError("no analytics data yet -- click Refresh first")
-    ai_review = youtube_analytics.run_ai_review(cache, project)
+    ai_review = youtube_analytics.run_ai_review(_with_numbers_summary(cache), project)
     cache["ai_review"] = ai_review
     youtube_analytics.save_cache(youtube_dir, cache)
     return ai_review
@@ -3057,7 +3072,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.9.0</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.10.0</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
@@ -7145,7 +7160,11 @@ async function renderTalesView() {
   if (!phoneLayout.matches || state.tales.open) {
     const rows = state.tales.rows;
     const keep = state.tales.open && rows.find(r => r.number === state.tales.open);
-    const pick = keep || taleNeeds()[0]?.row || rows.find(r => taleStage(r) !== 'published') || rows[0];
+    // A Tale asked for from elsewhere (the Numbers list): opened here if
+    // it is among the recent rows, else by loadOlderTales once it arrives.
+    const want = state.tales.want && rows.find(r => r.number === state.tales.want);
+    if (want) state.tales.want = null;
+    const pick = want || keep || taleNeeds()[0]?.row || rows.find(r => taleStage(r) !== 'published') || rows[0];
     if (pick) openTale(pick.number, { push: false, scroll: false });
     else document.getElementById('tale-page').innerHTML = '<div class="tp-empty muted">No Tales yet. Add ideas below the list.</div>';
   }
@@ -7159,7 +7178,10 @@ async function renderTalesView() {
 async function loadOlderTales() {
   const t = state.tales;
   const from = Number(tableRange().split('-')[0]);
-  if (from <= 1 && t) t.olderDone = true;
+  if (from <= 1 && t) {
+    t.olderDone = true;   // nothing older: a Tale still wanted has no row
+    if (t.want && t.rows && !t.rows.some(r => r.number === t.want)) taleWantMissing(t);
+  }
   if (!t || !t.rows || t.olderLoaded || from <= 1) return;
   t.olderLoaded = true;
   try {
@@ -7168,7 +7190,11 @@ async function loadOlderTales() {
     const have = new Set(t.rows.map(r => r.number));
     t.rows = res.rows.filter(r => (r.exists || r.from_concept_list || r.uploaded) && !have.has(r.number)).concat(t.rows);
     t.olderDone = true;
-    if (state.view === 'tales' && document.getElementById('tales')) renderTalesList();
+    if (state.view === 'tales' && document.getElementById('tales')) {
+      renderTalesList();
+      if (t.want && t.rows.some(r => r.number === t.want)) { const n = t.want; t.want = null; openTale(n); }
+      else if (t.want) taleWantMissing(t);
+    }
   } catch (e) {
     t.olderLoaded = false;   // try again on the next visit
   }
@@ -10737,24 +10763,115 @@ async function loadAnalyticsTab() {
   renderAnalyticsTab();
 }
 
-if (state.analyticsTopN === undefined) state.analyticsTopN = 3;
+// ---- Numbers (v1.10.0) ---------------------------------------------------
+// The page leads with stay rate (YouTube Studio's "Stayed to watch":
+// engaged views / views), the measure this channel is judged by, then
+// views in each Tale's first 7 and 30 days so Tales are compared at the
+// same age. Every figure is a median over public videos only and says how
+// many videos are behind it; groups under summary.min_group_size are
+// shown greyed and sorted last, because a tag on one video is an anecdote.
+// All of it is worked out on the server (youtube_analytics.
+// build_numbers_summary) from the cache, so nothing here does arithmetic
+// that a test can't see.
+if (state.numbersSort === undefined) state.numbersSort = 'stay';
+if (state.numbersShowAll === undefined) state.numbersShowAll = false;
 
-// Refresh doubles as "Load" for missing data: with the date-range fields
-// below left blank, it does the normal full refresh (channel video stats
-// + this calendar year's trend data). With both From/To filled in, it
-// instead only ensures THAT range is cached (via
-// youtube_analytics.ensure_daily_trend_range) and leaves the video-level
-// stats alone -- explicit direction 2026-08-16: "the user can set the
-// dates for the data they want to load and click the refresh button
-// which in this case should be load when dates are provided. if none
-// then refresh which will pull missing data for the current year."
-function updateAnalyticsRefreshButtonLabel() {
-  const btn = document.getElementById('analytics-refresh-btn');
-  if (!btn) return;
-  const from = document.getElementById('analytics-range-from');
-  const to = document.getElementById('analytics-range-to');
-  const hasRange = from && to && from.value && to.value;
-  btn.innerHTML = hasRange ? '&#8595; Load' : '&#8635; Refresh';
+const NUMBERS_STALE_HOURS = 48;
+const NUMBERS_FEW_VIEWS = 30;
+const nbPct = x => x == null ? '' : `${(x * 100).toFixed(1)}%`;
+const nbNum = x => x == null ? '' : Math.round(x).toLocaleString();
+
+function numbersFreshHtml(fetchedAt) {
+  if (!fetchedAt) return `<span class="nb-fresh is-stale">Not fetched yet. Refresh to get this channel's numbers.</span>`;
+  const when = new Date(fetchedAt);
+  const hours = (Date.now() - when.getTime()) / 3600000;
+  const ago = hours < 1 ? 'just now' : hours < 48 ? `${Math.floor(hours)} h ago` : `${Math.floor(hours / 24)} days ago`;
+  const text = when.toLocaleString('en-GB', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+  return `<span class="nb-fresh${hours > NUMBERS_STALE_HOURS ? ' is-stale' : ''}">Refreshed ${esc(text)} <span class="muted">&middot; ${ago}</span></span>`;
+}
+
+function numbersTile(label, value, sub, help) {
+  return `<div class="nb-tile"><span class="nb-tile-label">${label}${help ? ` <span class="mf-help" title="${esc(help)}">?</span>` : ''}</span>
+    <strong class="nb-tile-value">${value === '' ? '&ndash;' : value}</strong><span class="nb-tile-sub">${sub}</span></div>`;
+}
+
+function numbersOf(n, label) { return n ? `median of ${n} ${esc(n === 1 ? videoLabel() : videoLabel(true))}` : label; }
+
+function numbersTilesHtml(sm, videos) {
+  const h = sm.headline || {};
+  const [w1, w2] = sm.windows || [7, 30];
+  const scheduled = (videos || []).filter(v => v.privacy_status && v.privacy_status !== 'public').length;
+  return `<div class="nb-tiles">
+    ${numbersTile('Stay rate', nbPct(h.stay_rate), numbersOf(h.stay_rate_count, 'Refresh to fetch'), 'Viewers who stayed to watch, out of all views.')}
+    ${numbersTile(`${w1}-day views`, nbNum(h[`views_d${w1}`]), numbersOf(h[`views_d${w1}_count`], 'None old enough yet'), `Views in each video's first ${w1} days.`)}
+    ${numbersTile(`${w2}-day views`, nbNum(h[`views_d${w2}`]), numbersOf(h[`views_d${w2}_count`], 'None old enough yet'), `Views in each video's first ${w2} days.`)}
+    ${numbersTile('Public', nbNum(h.count), scheduled ? `${scheduled} more scheduled` : 'none scheduled')}
+  </div>`;
+}
+
+const NUMBERS_SORTS = [
+  ['stay', 'Stay rate', t => t.stay_rate],
+  ['d7', '7 days', t => t.views_d7],
+  ['views', 'Views', t => t.views],
+  ['new', 'Newest', t => t.published ? Date.parse(t.published) : null],
+];
+
+function numbersTalesHtml(sm) {
+  const tales = sm.tales || [];
+  if (!tales.length) return '';
+  const [, , key] = NUMBERS_SORTS.find(s => s[0] === state.numbersSort) || NUMBERS_SORTS[0];
+  // Unknown values sort last whichever way: a Tale with no stay rate yet
+  // is not the worst one. Below NUMBERS_FEW_VIEWS a stay rate swings on a
+  // handful of viewers, so on the stay-rate sort those Tales follow the rest.
+  const few = t => state.numbersSort === 'stay' && t.views < NUMBERS_FEW_VIEWS;
+  const sorted = tales.slice().sort((a, b) => (few(a) - few(b)) || ((key(b) ?? -Infinity) - (key(a) ?? -Infinity)));
+  const shown = state.numbersShowAll ? sorted : sorted.slice(0, 10);
+  const median = (sm.headline || {}).stay_rate;
+  const row = t => {
+    const date = t.published ? new Date(t.published + 'T12:00:00').toLocaleDateString('en-GB', { day: 'numeric', month: 'short' }) : '';
+    const meta = [date, `${nbNum(t.views)} views`, t.likes ? `${nbNum(t.likes)} likes` : ''].filter(Boolean).join(' &middot; ');
+    const tone = t.views < NUMBERS_FEW_VIEWS ? ' is-few' : t.stay_rate == null || median == null ? '' : t.stay_rate >= median ? ' is-up' : ' is-down';
+    const stayTip = t.views < NUMBERS_FEW_VIEWS ? ` title="Under ${NUMBERS_FEW_VIEWS} views: too few to trust"` : '';
+    const open = t.number != null ? `data-nb-tale="${t.number}" data-nb-video="${esc(t.video_id)}"` : `data-nb-yt="${esc(t.video_id)}"`;
+    return `<button type="button" class="nb-row" ${open}>
+      <span class="nb-num">${t.number != null ? '#' + t.number : ''}</span>
+      <span class="nb-main"><span class="nb-title">${esc(t.title.replace(/^\S+ #\d+\s*/, '') || t.title)}</span><span class="nb-meta">${meta}</span></span>
+      <span class="nb-figs"><span class="nb-stay${tone}"${stayTip}>${nbPct(t.stay_rate) || '&ndash;'}</span><span class="nb-d7">${t.views_d7 == null ? '' : `${nbNum(t.views_d7)} in 7 days`}</span></span>
+    </button>`;
+  };
+  return `<section class="card nb-card">
+    <div class="nb-card-head"><h3>${esc(videoLabel(true))}</h3>
+      <div class="nb-sorts" role="group" aria-label="Sort by">${NUMBERS_SORTS.map(([k, label]) =>
+        `<button type="button" class="chip" data-nb-sort="${k}" aria-pressed="${k === state.numbersSort}">${label}</button>`).join('')}</div></div>
+    <div class="nb-list">${shown.map(row).join('')}</div>
+    ${sorted.length > 10 ? `<button type="button" class="nb-more" data-nb-all>${state.numbersShowAll ? 'Show the top 10' : `Show all ${sorted.length}`}</button>` : ''}
+  </section>`;
+}
+
+function numbersGroupTable(rows, label, minSize) {
+  if (!rows || !rows.length) return `<p class="nb-note">Nothing to compare yet.</p>`;
+  // Groups big enough to compare are the table; the rest fold away under
+  // it, since a long list of one-video tags buries the few that count.
+  const table = list => `<div class="nb-table-wrap"><table class="nb-table">
+    <thead><tr><th scope="col">${label}</th><th scope="col">${esc(videoLabel(true))}</th><th scope="col">Stay rate</th><th scope="col">7 days</th><th scope="col">Views</th></tr></thead>
+    <tbody>${list.map(g => `<tr class="${g.enough ? '' : 'is-few'}">
+      <th scope="row">${esc(g.name)}</th><td>${g.count}</td><td>${nbPct(g.stay_rate) || '&ndash;'}</td>
+      <td>${nbNum(g.views_d7) || '&ndash;'}</td><td>${nbNum(g.views)}</td></tr>`).join('')}</tbody>
+  </table></div>`;
+  const enough = rows.filter(g => g.enough), few = rows.filter(g => !g.enough);
+  return (enough.length ? table(enough) : `<p class="nb-note">None with ${minSize} or more yet.</p>`) +
+    (few.length ? `<details class="nb-few"><summary>${few.length} with fewer than ${minSize}</summary>${table(few)}</details>` : '');
+}
+
+function numbersGroupsHtml(sm) {
+  const min = sm.min_group_size || 5;
+  const left = (sm.left_out_tags || []).length ? ` Tags on nearly every video are left out: ${esc(sm.left_out_tags.join(', '))}.` : '';
+  return `<section class="card nb-card">
+    <div class="nb-card-head"><h3>What works</h3></div>
+    <p class="nb-note">Medians over groups of ${min} or more ${esc(videoLabel(true))}.${left}</p>
+    <h4 class="nb-sub">By workflow</h4>${numbersGroupTable(sm.by_workflow, 'Workflow', min)}
+    <h4 class="nb-sub">By tag</h4>${numbersGroupTable(sm.by_tag, 'Tag', min)}
+  </section>`;
 }
 
 function renderAnalyticsTab() {
@@ -10762,44 +10879,56 @@ function renderAnalyticsTab() {
   if (!container) return;
   const a = state.analytics || {};
   const hasData = !!a.fetched_at;
-  const hasTrend = (a.daily_trend || []).length > 0;
   const dailyTrend = a.daily_trend || [];
-  const rangeMin = dailyTrend.length ? dailyTrend[0].date : undefined;
-  const rangeMax = new Date().toISOString().slice(0, 10);
+  const sm = a.summary || {};
   container.innerHTML = `
-    <div class="items-center justify-between wrap gap-5 mb-8 row">
-      <span class="muted">${hasData ? `Last refreshed: ${esc(a.fetched_at)} (${analyticsPublishStatusSummary(a.videos)})` : 'Never refreshed yet.'}</span>
-      ${hasData ? analyticsTotalsHtml(a.videos) : ''}
-      <span class="w-auto gap-4 items-end row">
-        <label class="w-auto">From
-          <input type="date" id="analytics-range-from" class="mb-0" ${rangeMin ? `min="${rangeMin}"` : ''} max="${rangeMax}"
-            onchange="updateAnalyticsRefreshButtonLabel()">
-        </label>
-        <label class="w-auto">To
-          <input type="date" id="analytics-range-to" class="mb-0" ${rangeMin ? `min="${rangeMin}"` : ''} max="${rangeMax}"
-            onchange="updateAnalyticsRefreshButtonLabel()">
-        </label>
-        <button id="analytics-refresh-btn" onclick="refreshAnalytics()">&#8635; Refresh</button>
-      </span>
+    <div class="nb-head">
+      ${numbersFreshHtml(a.fetched_at)}
+      <button id="analytics-refresh-btn" type="button" onclick="refreshAnalytics()">Refresh</button>
     </div>
-    <div class="muted mb-8">
-      Every number here is fetched from YouTube when you click Refresh; nothing is kept
-      that can't be re-fetched. YouTube offers two feeds: <strong>live counters</strong>
-      (views, likes, comments per video -- current to the minute) and its
-      <strong>reporting feed</strong> (day-by-day figures, retention, watch time -- published
-      1-3 days behind, never including today). They are shown side by side and never
-      combined; each section says which one it is. Real-time views broken down by day is
-      not something YouTube provides.
-    </div>
-    ${!hasTrend ? '' : analyticsTrendHtml(dailyTrend)}
-    ${!hasData ? '' : analyticsLeaderboardHtml(a.videos) + analyticsCorrelationHtml(a.correlation) + analyticsAiReviewHtml(a.ai_review, hasData)}
-    <div id="analytics-refresh-error"></div>`;
+    <div id="analytics-refresh-error"></div>
+    ${hasData ? numbersTilesHtml(sm, a.videos) + numbersTalesHtml(sm) + numbersGroupsHtml(sm) : ''}
+    ${dailyTrend.length ? analyticsTrendHtml(dailyTrend) : ''}
+    ${hasData ? analyticsAiReviewHtml(a.ai_review, hasData) : ''}
+    <p class="nb-note">Views, likes and comments are live. Stay rate, the first-days figures and the trend come from YouTube's reports, 1 to 3 days behind.
+      <span class="mf-help" title="Live counts match Studio to the minute. Reports are YouTube's day-by-day figures; the last 3 days can still change. The two are never added together.">?</span></p>`;
 }
 
-function setAnalyticsTopN(n) {
-  state.analyticsTopN = parseInt(n, 10) || 3;
-  const el = document.getElementById('analytics-leaderboard');
-  if (el) el.outerHTML = analyticsLeaderboardHtml((state.analytics || {}).videos);
+// One click handler for the page instead of an onclick per row: the list
+// is redrawn on every sort.
+document.addEventListener('click', ev => {
+  const el = ev.target.closest('[data-nb-sort], [data-nb-all], [data-nb-tale], [data-nb-yt]');
+  if (!el || !el.closest('#analytics-tab-content')) return;
+  if (el.dataset.nbSort) { state.numbersSort = el.dataset.nbSort; renderAnalyticsTab(); return; }
+  if ('nbAll' in el.dataset) { state.numbersShowAll = !state.numbersShowAll; renderAnalyticsTab(); return; }
+  if (el.dataset.nbTale) { openTaleFromNumbers(Number(el.dataset.nbTale), el.dataset.nbVideo); return; }
+  if (el.dataset.nbYt) window.open(`https://youtu.be/${el.dataset.nbYt}`, '_blank', 'noopener');
+});
+
+// A Tale's page from the Numbers list. The Tales view reloads its rows on
+// the way in, so the Tale is handed over as `want` and opened by the view
+// itself once its row is there (renderTalesView, or loadOlderTales for an
+// older one), instead of racing that reload from here.
+async function openTaleFromNumbers(n, videoId) {
+  if (!state.tales || state.tales.project !== state.project) {
+    state.tales = { project: state.project, rows: null, filter: projectKind() === 'manage' ? 'all' : 'todo', query: '', open: null, details: false };
+  }
+  state.tales.want = n;
+  state.tales.wantVideo = videoId || null;
+  state.tales.open = n;
+  await goToPlace('tales');
+}
+
+// Every row is loaded and the Tale asked for isn't among them: an early
+// upload the project never had a row for. Says so and offers YouTube.
+async function taleWantMissing(t) {
+  const n = t.want, videoId = t.wantVideo;
+  t.want = t.wantVideo = null;
+  const label = videoLabel();
+  if (!videoId) { noticeModal(`${label} #${n} has no page in this project.`); return; }
+  if (await choiceModal(`${label} #${n} has no page in this project.`, [{ label: 'Open on YouTube', value: true, primary: true }])) {
+    window.open(`https://youtu.be/${videoId}`, '_blank', 'noopener');
+  }
 }
 
 // Resolves whatever period the trend chart's own controls currently show
@@ -10834,101 +10963,6 @@ async function getTrendDataForPeriod(letter) {
   } catch (e) {
     if (errEl) errEl.innerHTML = `<pre>ERROR: ${esc(e.message)}</pre>`;
   }
-}
-
-// "X videos" alone doesn't distinguish a video that's actually live from
-// one still scheduled/private -- confirmed worth surfacing 2026-08-16: a
-// scheduled video sitting at 0 views looks identical to a published one
-// still waiting on YouTube's own reporting lag otherwise. privacy_status
-// comes straight from the Data API's videos().list(part=status) call
-// (see youtube_analytics._fetch_video_snippets).
-function analyticsPublishStatusSummary(videos) {
-  videos = videos || [];
-  const scheduledVideos = videos.filter(v => v.privacy_status && v.privacy_status !== 'public');
-  const published = videos.length - scheduledVideos.length;
-  if (!scheduledVideos.length) return `${published} published`;
-  // Sorted ascending -- dates[0] is the SOONEST upcoming (the real "next
-  // scheduled"), dates[last] is the furthest-out one. Grabbing the last
-  // (latest) date and labeling it "next" would be backwards from what
-  // that word means.
-  const dates = scheduledVideos.map(v => v.scheduled_publish_at).filter(Boolean).sort();
-  let range = '';
-  if (dates.length) {
-    range = `, next scheduled ${esc(dates[0].slice(0, 10))}`;
-    if (dates.length > 1 && dates[dates.length - 1] !== dates[0]) {
-      range += `, last scheduled ${esc(dates[dates.length - 1].slice(0, 10))}`;
-    }
-  }
-  return `${published} published, ${scheduledVideos.length} scheduled/private${range}`;
-}
-
-// Channel totals from the LIVE per-video counters (Data API statistics,
-// current to within minutes -- see youtube_analytics.fetch_channel_analytics
-// for the one rule that picks them). Summed here, never mixed with the
-// Analytics API's lagging *_reported figures; the gap between the two is
-// shown as one number so it's visible how far behind reporting is
-// rather than silently folded in.
-function analyticsTotalsHtml(videos) {
-  videos = videos || [];
-  const sum = k => videos.reduce((t, v) => t + (v[k] || 0), 0);
-  const views = sum('views'), likes = sum('likes'), comments = sum('comments');
-  const liveCount = videos.filter(v => v.counts_source === 'live').length;
-  const allLive = videos.length > 0 && liveCount === videos.length;
-  const reportedViews = sum('views_reported');
-  const lag = allLive && reportedViews ? views - reportedViews : null;
-  const src = allLive
-    ? `live counters as of the refresh${lag !== null ? `; YouTube's reporting feed is ${lag.toLocaleString()} views behind` : ''}`
-    : (liveCount ? `${liveCount} of ${videos.length} videos on live counters, the rest on lagging reporting figures`
-                 : 'reporting figures only (lag 1-3 days) -- refresh to pick up live counters');
-  return `<span class="w-auto gap-6 items-center wrap row" title="views, likes, comments = YouTube's live lifetime counters (the numbers Studio shows). Retention, watch time and subscriber figures come from the Analytics reporting API, which lags 1-3 days. The two are never combined.">
-    <strong>${views.toLocaleString()}</strong><span class="muted">views</span>
-    <strong>${likes.toLocaleString()}</strong><span class="muted">likes</span>
-    <strong>${comments.toLocaleString()}</strong><span class="muted">comments</span>
-    <span class="muted">(${src})</span>
-  </span>`;
-}
-
-function analyticsLeaderboardHtml(videos) {
-  videos = videos || [];
-  const n = state.analyticsTopN;
-  const top = (metric, label) => {
-    // Only videos with a real nonzero value for THIS metric -- a "Most
-    // Liked" list padded out with 0-like videos just to fill N slots
-    // would be misleading, not helpful.
-    const sorted = videos.filter(v => (v[metric] || 0) > 0)
-      .sort((x, y) => (y[metric] || 0) - (x[metric] || 0)).slice(0, n);
-    const fmt = v => metric === 'engagement_rate' ? (v * 100).toFixed(1) + '%' : v.toLocaleString();
-    // Live counter is the number; the Analytics reporting figure is
-    // shown beside it only when it differs, so the lag is visible per
-    // video instead of being a mystery. Never blended.
-    const reported = v => {
-      const key = metric + '_reported';
-      if (v.counts_source !== 'live' || v[key] === undefined || v[key] === (v[metric] || 0)) return '';
-      return ` <span class="muted" title="What YouTube's reporting feed has caught up to (lags 1-3 days). Not added to the live number.">(reporting: ${fmt(v[key] || 0)})</span>`;
-    };
-    return `<div class="card" style="flex:1 1 220px">
-      <h4>${label}</h4>
-      ${sorted.map(v => `<div class="my-3">` +
-          `<a href="https://youtu.be/${esc(v.video_id)}" target="_blank" rel="noopener">${esc(v.title || v.video_id)}</a>` +
-          `<br><span class="muted">${fmt(v[metric] || 0)}</span>${reported(v)}</div>`).join('') || '<div class="muted">none yet</div>'}
-    </div>`;
-  };
-  return `<div id="analytics-leaderboard">
-    <div class="muted mb-4">Source: YouTube live counters (the numbers Studio shows), fetched at Refresh; the bracketed figure is what the reporting feed has caught up to.</div>
-    <div class="items-center gap-5 mb-5 row">
-      <label class="w-auto">Show top
-        <select class="w-auto" onchange="setAnalyticsTopN(this.value)">
-          ${[3, 5, 10, 20].map(v => `<option value="${v}" ${v === n ? 'selected' : ''}>${v}</option>`).join('')}
-        </select>
-      </label>
-    </div>
-    ${!videos.length ? '<div class="muted">No videos with recorded stats yet.</div>' : `<div class="gap-6 wrap mb-8 row">
-      ${top('views', 'Most Viewed')}
-      ${top('likes', 'Most Liked')}
-      ${top('comments', 'Most Commented')}
-      ${top('engagement_rate', 'Best Engagement Rate')}
-    </div>`}
-  </div>`;
 }
 
 // Trend chart: daily_trend is real per-day channel-wide numbers straight
@@ -11063,9 +11097,15 @@ function analyticsTrendHtml(dailyTrend) {
   if (state.analyticsChartType === undefined) state.analyticsChartType = 'line';
   seedAnalyticsPeriodDefaults(dailyTrend);
   const minDate = dailyTrend[0].date, maxDate = dailyTrend[dailyTrend.length - 1].date;
-  return `<div class="mb-8 card">
-    <h4>Trend</h4>
-    <div class="muted mb-4">Source: YouTube reporting feed -- its official day-by-day numbers, published 1-3 days behind; today never appears here.</div>
+  const today = new Date().toISOString().slice(0, 10);
+  return `<section class="card nb-card">
+    <div class="nb-card-head"><h3>Trend</h3>
+      <details class="nb-range"><summary>Load other dates</summary>
+        <div class="nb-range-body">
+          <label>From <input type="date" id="analytics-range-from" min="${esc(minDate)}" max="${today}"></label>
+          <label>To <input type="date" id="analytics-range-to" min="${esc(minDate)}" max="${today}"></label>
+          <button type="button" id="analytics-range-btn" onclick="loadAnalyticsRange()">Load</button>
+        </div></details></div>
     <div class="items-center gap-6 wrap mb-5 row">
       <label class="w-auto">Metric
         <select class="w-auto" onchange="state.analyticsTrendMetric=this.value; renderAnalyticsTrendChart();">
@@ -11087,7 +11127,7 @@ function analyticsTrendHtml(dailyTrend) {
           <option value="year" ${state.analyticsPeriodType === 'year' ? 'selected' : ''}>Year</option>
         </select>
       </label>
-      <span class="muted">(${esc(minDate)} to ${esc(maxDate)} available; the last ${ANALYTICS_PROVISIONAL_DAYS} days may still be revised by YouTube)</span>
+      <span class="nb-note">${esc(minDate)} to ${esc(maxDate)}. The last ${ANALYTICS_PROVISIONAL_DAYS} days can still change.</span>
     </div>
     <div class="items-center gap-6 wrap mb-5 row">
       ${analyticsPeriodPickerHtml('A', dailyTrend, minDate, maxDate)}
@@ -11100,7 +11140,7 @@ function analyticsTrendHtml(dailyTrend) {
     </div>
     <div id="analytics-trend-chart">${analyticsTrendChartSvg(dailyTrend)}</div>
     ${analyticsSinceReportingHtml(dailyTrend)}
-  </div>`;
+  </section>`;
 }
 
 // The chart above can only ever show YouTube's reporting feed, which has
@@ -11122,7 +11162,7 @@ function analyticsSinceReportingHtml(dailyTrend) {
     <strong>Since reporting ended (${esc(reportingEnd)}):</strong>
     ${anyGap ? `<strong>+${gap.views.toLocaleString()}</strong> views, <strong>+${gap.likes.toLocaleString()}</strong> likes, <strong>+${gap.comments.toLocaleString()}</strong> comments`
              : 'nothing -- reporting has caught up with the live counters'}
-    <span class="muted">(live counters as of the last refresh; real, but YouTube hasn't attributed them to days yet, so they can't be drawn on the chart above)</span>
+    <span class="mf-help" title="Live counts since the last reported day. YouTube hasn't put them on days yet, so the chart can't show them.">?</span>
   </div>`;
 }
 
@@ -11331,39 +11371,13 @@ function analyticsTrendChartSvg(dailyTrend) {
   <div class="muted">${totalA.toLocaleString()} ${esc(metric.replace('_', ' '))} in this period per YouTube's reporting feed, peak day ${Math.max(...valuesA).toLocaleString()}${compareNote} -- tap or hover a day's column for its exact value</div>`;
 }
 
-function analyticsCorrelationTableHtml(rows, keyName, keyLabel) {
-  rows = rows || [];
-  if (!rows.length) return '<div class="muted">not enough data yet</div>';
-  return `<table>
-    <thead><tr><th>${keyLabel}</th><th>Videos</th><th>Avg views</th><th>Avg likes</th><th>Avg engagement</th></tr></thead>
-    <tbody>${rows.map(r => `<tr>
-      <td>${esc(r[keyName])}</td><td>${r.video_count}</td><td>${(r.avg_views + 0).toLocaleString()}</td>
-      <td>${(r.avg_likes + 0).toLocaleString()}</td><td>${(r.avg_engagement_rate * 100).toFixed(1)}%</td>
-    </tr>`).join('')}</tbody>
-  </table>`;
-}
-
-function analyticsCorrelationHtml(correlation) {
-  correlation = correlation || {};
-  return `<div class="mb-8 card">
-    <h4>Performance by style</h4>
-    <div class="muted mb-4">Source: YouTube live counters (the numbers Studio shows), averaged per style/tag; fetched at Refresh.</div>
-    <div class="mb-4 muted">By rendering workflow</div>
-    ${analyticsCorrelationTableHtml(correlation.by_workflow, 'workflow', 'Workflow')}
-    <div class="muted" style="margin:0.6rem 0 0.4rem">By tag</div>
-    ${analyticsCorrelationTableHtml(correlation.by_tag, 'tag', 'Tag')}
-  </div>`;
-}
-
 function analyticsAiReviewHtml(review, hasData) {
-  return `<div class="card">
-    <div class="items-center justify-between row">
-      <h4 class="m-0">AI Review &amp; Suggestions</h4>
-      <button id="analytics-ai-review-btn" onclick="runAiReview()" ${hasData ? '' : 'disabled title="Refresh analytics first"'}>Get AI Review</button>
+  return `<section class="card nb-card">
+    <div class="nb-card-head"><h3>AI review</h3>
+      <button id="analytics-ai-review-btn" type="button" onclick="runAiReview()" ${hasData ? '' : 'disabled title="Refresh first"'}>${review ? 'Review again' : 'Get AI review'}</button>
     </div>
-    <div class="muted mb-4">Source: both feeds, and the review is told which numbers lag.</div>
-    <div id="analytics-ai-review-body">${review ? analyticsAiReviewBodyHtml(review) : '<div class="muted">Not generated yet -- click Get AI Review.</div>'}</div>
-  </div>`;
+    <div id="analytics-ai-review-body">${review ? analyticsAiReviewBodyHtml(review) : '<p class="nb-note">Reads these numbers and suggests what to try next.</p>'}</div>
+  </section>`;
 }
 
 function analyticsAiReviewBodyHtml(review) {
@@ -11376,27 +11390,34 @@ function analyticsAiReviewBodyHtml(review) {
 async function refreshAnalytics() {
   const btn = document.getElementById('analytics-refresh-btn');
   const errEl = document.getElementById('analytics-refresh-error');
-  const fromEl = document.getElementById('analytics-range-from');
-  const toEl = document.getElementById('analytics-range-to');
-  const hasRange = fromEl && toEl && fromEl.value && toEl.value;
-  if (btn) { btn.disabled = true; btn.textContent = hasRange ? 'Loading...' : 'Refreshing...'; }
+  if (btn) { btn.disabled = true; btn.textContent = 'Refreshing...'; }
   if (errEl) errEl.innerHTML = '';
   try {
-    if (hasRange) {
-      // Explicit date range given -- only fills that gap, video-level
-      // stats/leaderboards/correlation are left exactly as they were.
-      const result = await api('POST', '/api/youtube/analytics-trend-range',
-        { project: state.project, start: fromEl.value, end: toEl.value });
-      if (!state.analytics) state.analytics = { fetched_at: null, videos: [], correlation: {}, daily_trend: [], ai_review: null };
-      state.analytics.daily_trend = result.daily_trend;
-    } else {
-      // No range given -- normal full refresh (channel-wide video stats +
-      // this calendar year's trend data).
-      state.analytics = await api('POST', '/api/youtube/analytics-refresh', { project: state.project });
-    }
+    state.analytics = await api('POST', '/api/youtube/analytics-refresh', { project: state.project });
     renderAnalyticsTab();
   } catch (e) {
-    if (btn) { btn.disabled = false; updateAnalyticsRefreshButtonLabel(); }
+    if (btn) { btn.disabled = false; btn.textContent = 'Refresh'; }
+    if (errEl) errEl.innerHTML = `<pre>ERROR: ${esc(e.message)}</pre>`;
+  }
+}
+
+// The trend card's "Load other dates": only fills those days of the
+// trend, and leaves the per-video figures as they were.
+async function loadAnalyticsRange() {
+  const fromEl = document.getElementById('analytics-range-from');
+  const toEl = document.getElementById('analytics-range-to');
+  const btn = document.getElementById('analytics-range-btn');
+  const errEl = document.getElementById('analytics-refresh-error');
+  if (!fromEl.value || !toEl.value) { fromEl.focus(); return; }
+  if (btn) { btn.disabled = true; btn.textContent = 'Loading...'; }
+  try {
+    const result = await api('POST', '/api/youtube/analytics-trend-range',
+      { project: state.project, start: fromEl.value, end: toEl.value });
+    if (!state.analytics) state.analytics = { fetched_at: null, videos: [], correlation: {}, daily_trend: [], ai_review: null };
+    state.analytics.daily_trend = result.daily_trend;
+    renderAnalyticsTab();
+  } catch (e) {
+    if (btn) { btn.disabled = false; btn.textContent = 'Load'; }
     if (errEl) errEl.innerHTML = `<pre>ERROR: ${esc(e.message)}</pre>`;
   }
 }
