@@ -117,6 +117,20 @@ class YouTubeLinksTest(unittest.TestCase):
             ds.remove_local_video(4)
         self.assertTrue((folder / "Dream #4 Four.mp4").exists())
 
+class UploadedTalePageTest(unittest.TestCase):
+    """An uploaded Tale's page offers one delete, of the server copy only, and
+    says which copy is playing."""
+
+    def test_one_clear_delete_on_an_uploaded_tale(self):
+        page = (Path(__file__).resolve().parent.parent / "_pipeline" / "web_ui.py").read_text(encoding="utf-8")
+        self.assertIn('data-tp="remove-local"', page)
+        self.assertIn(">Delete server copy</button>", page)
+        start = page.index("function renderPlayerCard()")
+        body = page[start:start + 400]
+        self.assertIn("sel && selectedTaleUploaded()", body)
+        self.assertIn("Playing the copy on the server.", body)
+        self.assertIn("From YouTube; no copy on the server.", page)
+
 
 if __name__ == "__main__":
     unittest.main()

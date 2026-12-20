@@ -3017,7 +3017,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.7.0</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.7.1</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
@@ -5793,9 +5793,21 @@ function reserveHtml(v) {
     </section>`;
 }
 
+// An uploaded Tale's page: the player shows the server's copy. Delete there
+// would take the whole folder, script copy included, so the page offers only
+// Delete server copy (at the top), which keeps the script and the record.
+function selectedTaleUploaded() {
+  const v = selectedVideo();
+  if (!v || state.view !== 'tales' || !inNewShell() || !state.tales || !state.tales.rows) return false;
+  const row = state.tales.rows.find(r => r.number === v.number);
+  return !!row && taleStage(row) === 'published';
+}
+
 function renderPlayerCard() {
   const sel = state.selected;
-  const manage = sel ? `
+  const manage = sel && selectedTaleUploaded()
+    ? '<p class="muted text-sm mt-3 tp-source">Playing the copy on the server. The video is also on YouTube.</p>'
+    : sel ? `
     <div class="mt-5 row">
       ${sel.location === 'active'
         ? '<button data-action="move" class="btn-primary" title="Moves it to Reviewed. Nothing is uploaded.">Approve</button>'
@@ -7317,9 +7329,9 @@ async function removeLocalVideo(n) {
   if (!row || !row.youtube_id) return;
   const date = talePublishDate(n);
   const later = date && date > new Date();
-  const ok = await confirmModal(`Delete #${n}'s video files from the server? This can't be undone here; YouTube keeps the video and this Tale will play from there.`
-    + (later ? ` It goes public on ${fmtTaleDate(n, true)}; until then YouTube plays it only for you in Studio.` : '')
-    + ' The script and pictures stay.', 'Delete local video');
+  const ok = await confirmModal(`Delete #${n}'s copy on the server? YouTube keeps the video, and this page plays it from there.`
+    + (later ? ` It goes public on ${fmtTaleDate(n, true)}; until then only you can play it, in YouTube Studio.` : '')
+    + ' The script stays.', 'Delete server copy');
   if (!ok) return;
   try {
     await api('POST', '/api/videos/remove-local', { project: state.project, number: n });
@@ -7400,7 +7412,7 @@ function taleHeadHtml(row) {
     watch: '<button type="button" class="btn-primary" data-tp="approve" title="Moves the video to Reviewed. Nothing is uploaded.">Approve video</button>',
     ready: '<button type="button" class="btn-primary" data-tp="publish">Go to Publish</button>',
     published: row.youtube_id && taleVideo(n)
-      ? '<button type="button" data-tp="remove-local" title="Deletes the video files on the server. YouTube keeps the video, and this Tale plays from there.">Remove local video</button>'
+      ? '<button type="button" data-tp="remove-local" title="Deletes the copy on the server. YouTube keeps the video.">Delete server copy</button>'
       : row.youtube_id ? `<a class="tp-link-btn" href="https://youtu.be/${esc(row.youtube_id)}" target="_blank" rel="noopener">Open on YouTube</a>` : '',
   }[stage] ?? `<button type="button" class="btn-primary" data-tp="run">${stage === 'render' ? 'Render video' : 'Write the script'}</button>`;
   return `<header class="tp-head">
