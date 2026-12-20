@@ -167,6 +167,24 @@ class SummaryTest(unittest.TestCase):
         self.assertEqual(h["stay_rate"], 0.3)          # median of 0.2, 0.3, 0.5
         self.assertEqual(h["stay_rate_count"], 3)
 
+    def test_stay_rate_leaves_out_videos_with_too_few_views(self):
+        # 12 views with 9 staying reads 75%: too few people to say anything.
+        videos = [vid(1, 100, 30), vid(2, 200, 60), vid(3, 12, 9), vid(4, 20, 18)]
+        sm = self.summary(videos)
+        self.assertEqual(sm["headline"]["stay_rate"], 0.3)
+        self.assertEqual(sm["headline"]["stay_rate_count"], 2)
+        self.assertEqual(sm["headline"]["count"], 4)   # still counted for views
+        self.assertEqual(sm["stay_min_views"], 30)
+
+    def test_a_group_with_few_trustworthy_stay_rates_is_not_ranked_by_it(self):
+        # "otter": 5 videos, only one with enough views, staying 90%.
+        videos = [vid(i, 10, 9, tags=("otter",)) for i in range(4)] + [vid(4, 100, 90, tags=("otter",))]
+        videos += [vid(10 + i, 100, 30, tags=("pigeon",)) for i in range(5)]
+        tags = self.summary(videos)["by_tag"]
+        self.assertEqual([g["name"] for g in tags], ["pigeon", "otter"])
+        self.assertFalse(tags[1]["stay_enough"])
+        self.assertTrue(tags[0]["stay_enough"])
+
     def test_same_age_views_count_only_videos_that_have_them(self):
         videos = [vid(1, 100, 30, views_d7=40), vid(2, 90, 30, views_d7=60), vid(3, 5, 1)]
         h = self.summary(videos)["headline"]

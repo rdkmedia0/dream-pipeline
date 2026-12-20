@@ -3102,7 +3102,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.10.0</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.10.1</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
@@ -11075,7 +11075,9 @@ function numbersTilesHtml(sm, videos) {
   const [w1, w2] = sm.windows || [7, 30];
   const scheduled = (videos || []).filter(v => v.privacy_status && v.privacy_status !== 'public').length;
   return `<div class="nb-tiles">
-    ${numbersTile('Stay rate', nbPct(h.stay_rate), numbersOf(h.stay_rate_count, 'Refresh to fetch'), 'Viewers who stayed to watch, out of all views.')}
+    ${numbersTile('Stay rate', nbPct(h.stay_rate), h.stay_rate_count
+      ? `median of ${h.stay_rate_count} with ${sm.stay_min_views || NUMBERS_FEW_VIEWS}+ views` : 'Refresh to fetch',
+      `Viewers who stayed to watch, out of all views. Counts ${esc(videoLabel(true))} with ${sm.stay_min_views || NUMBERS_FEW_VIEWS} or more views.`)}
     ${numbersTile(`${w1}-day views`, nbNum(h[`views_d${w1}`]), numbersOf(h[`views_d${w1}_count`], 'None old enough yet'), `Views in each video's first ${w1} days.`)}
     ${numbersTile(`${w2}-day views`, nbNum(h[`views_d${w2}`]), numbersOf(h[`views_d${w2}_count`], 'None old enough yet'), `Views in each video's first ${w2} days.`)}
     ${numbersTile('Public', nbNum(h.count), scheduled ? `${scheduled} more scheduled` : 'none scheduled')}
@@ -11128,7 +11130,7 @@ function numbersGroupTable(rows, label, minSize) {
   const table = list => `<div class="nb-table-wrap"><table class="nb-table">
     <thead><tr><th scope="col">${label}</th><th scope="col">${esc(videoLabel(true))}</th><th scope="col">Stay rate</th><th scope="col">7 days</th><th scope="col">Views</th></tr></thead>
     <tbody>${list.map(g => `<tr class="${g.enough ? '' : 'is-few'}">
-      <th scope="row">${esc(g.name)}</th><td>${g.count}</td><td>${nbPct(g.stay_rate) || '&ndash;'}</td>
+      <th scope="row">${esc(g.name)}</th><td>${g.count}</td><td${g.stay_enough === false && g.stay_rate != null ? ` class="is-few" title="From ${g.stay_rate_count} with enough views: too few to trust"` : ''}>${nbPct(g.stay_rate) || '&ndash;'}</td>
       <td>${nbNum(g.views_d7) || '&ndash;'}</td><td>${nbNum(g.views)}</td></tr>`).join('')}</tbody>
   </table></div>`;
   const enough = rows.filter(g => g.enough), few = rows.filter(g => !g.enough);

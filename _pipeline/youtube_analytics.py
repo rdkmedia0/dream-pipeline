@@ -497,6 +497,10 @@ def _median_or_none(values):
 # (the channel's own rule): such groups are still listed, but marked and
 # sorted after the ones that can be compared.
 MIN_GROUP_SIZE = 5
+# Below this many views a stay rate swings on a handful of people: a Tale
+# with 12 views and 9 who stayed reads 75%. Stay-rate medians leave such
+# Tales out (the page's NUMBERS_FEW_VIEWS is the same number).
+STAY_MIN_VIEWS = 30
 # A tag on (nearly) every video, like the credit tag, cannot tell one
 # video from another, so it is left out of the tag table.
 _UBIQUITOUS_TAG_SHARE = 0.9
@@ -537,10 +541,14 @@ def build_numbers_summary(videos, video_id_to_number, video_id_to_workflow, toda
     def stats(rows):
         out = {"count": len(rows)}
         for key in ("views", "stay_rate") + tuple(f"views_d{n}" for n in EARLY_WINDOWS):
-            vals = [r[key] for r in rows if r.get(key) is not None]
+            vals = [r[key] for r in rows if r.get(key) is not None
+                    and (key != "stay_rate" or (r.get("views") or 0) >= STAY_MIN_VIEWS)]
             out[key] = _median_or_none(vals)
             out[key + "_count"] = len(vals)
         out["enough"] = len(rows) >= MIN_GROUP_SIZE
+        # A group's stay rate from fewer than MIN_GROUP_SIZE trustworthy
+        # Tales is an anecdote, whatever the group's size.
+        out["stay_enough"] = out["stay_rate_count"] >= MIN_GROUP_SIZE
         return out
 
     def groups(key_of):
@@ -551,7 +559,7 @@ def build_numbers_summary(videos, video_id_to_number, video_id_to_workflow, toda
         out = [{"name": k, **stats(rows)} for k, rows in buckets.items()]
 
         def order(g):
-            stay = g["stay_rate"]
+            stay = g["stay_rate"] if g["stay_enough"] else None
             return (not g["enough"], stay is None, -(stay or 0), -(g["views"] or 0))
         return sorted(out, key=order)
 
@@ -576,6 +584,7 @@ def build_numbers_summary(videos, video_id_to_number, video_id_to_workflow, toda
         "by_tag": groups(tags_of)[:20],
         "left_out_tags": sorted(common),
         "min_group_size": MIN_GROUP_SIZE,
+        "stay_min_views": STAY_MIN_VIEWS,
         "windows": list(EARLY_WINDOWS),
     }
 
@@ -800,7 +809,7 @@ def run_ai_review(cache_data, project_name):
         # Medians over public videos only, with the count behind each and
         # same-age views (first 7 / 30 days). Preferred over the averaged
         # correlation when the caller supplied it (web_ui does).
-        "stay_rate_and_same_age": ({k: summary[k] for k in ("headline", "by_workflow", "by_tag", "min_group_size")}
+        "stay_rate_and_same_age": ({k: summary.get(k) for k in ("headline", "by_workflow", "by_tag", "min_group_size", "stay_min_views")}
                                    if summary else None),
         "by_workflow": [] if summary else correlation.get("by_workflow", []),
         "by_tag": [] if summary else correlation.get("by_tag", []),
@@ -831,7 +840,9 @@ def run_ai_review(cache_data, project_name):
         "The channel's main measure is stay rate (engaged views / views, YouTube Studio's "
         "\"Stayed to watch\"); judge videos and groups by it first, and by views at day 7 "
         "rather than lifetime views. A group whose \"enough\" is false has fewer than "
-        "min_group_size videos: mention it only as an anecdote, never as a finding.\n\n"
+        "min_group_size videos: mention it only as an anecdote, never as a finding. Stay "
+        "rates are medians over videos with at least stay_min_views views; a group whose "
+        "\"stay_enough\" is false has too few such videos for its stay rate to count.\n\n"
         "Write a short, specific review referencing the ACTUAL style/tag names and numbers "
         "above -- not generic YouTube advice. Return ONLY a JSON object shaped exactly like:\n"
         '{"summary": "2-3 sentence overview, relative to this channel\'s own baseline only", '
