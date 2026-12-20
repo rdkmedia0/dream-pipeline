@@ -683,7 +683,31 @@ def credit_model_name(spec, template):
     return workflow_model_family(spec.get("workflow"))
 
 
+def imported_snippet(spec):
+    """The snippet for a video imported from its channel (spec source
+    "youtube", see dream_step.import_channel_videos): its own title,
+    description and tags exactly as written, with no label, footer, credit
+    or default tags, since it wasn't made here. Category and languages are
+    the ones it had: a snippet update clears a language it leaves out."""
+    yt = spec.get("youtube") or {}
+    snippet = {
+        "title": spec.get("title", ""),
+        "description": spec.get("description", ""),
+        "tags": [t.strip() for t in spec.get("tags", "").split(",") if t.strip()],
+        "categoryId": yt.get("category_id") or "22",
+    }
+    if yt.get("default_language"):
+        snippet["defaultLanguage"] = yt["default_language"]
+    if yt.get("default_audio_language"):
+        snippet["defaultAudioLanguage"] = yt["default_audio_language"]
+    return snippet
+
+
 def build_metadata(spec, template, number):
+    if spec.get("source") == "youtube":
+        # Text only: an imported video's visibility, schedule and flags
+        # stay whatever they are on YouTube (the update sends part=snippet).
+        return {"snippet": imported_snippet(spec)}
     description = spec.get("description", "")
     footer = template.get("description_footer", "")
     if footer:
@@ -784,6 +808,17 @@ def apply_reschedule(body, live_status, computed_publish_at):
     return f"rescheduled: {old} -> {computed_publish_at}"
 
 
+def _snippet_mismatches(live_snippet, exp_snippet):
+    out = []
+    for key in ("title", "description", "categoryId"):
+        if (live_snippet.get(key) or "") != (exp_snippet.get(key) or ""):
+            out.append(f"{key}: expected {exp_snippet.get(key)!r}, live {live_snippet.get(key)!r}")
+    live_tags, exp_tags = set(live_snippet.get("tags", [])), set(exp_snippet.get("tags", []))
+    if live_tags != exp_tags:
+        out.append(f"tags: missing {exp_tags - live_tags or None}, extra {live_tags - exp_tags or None}")
+    return out
+
+
 def diff_video_resource(live, expected_body):
     """Pure diff, no network -- live is a videos resource dict (the
     "snippet"/"status" parts of it, at least), expected_body is what we
@@ -806,6 +841,9 @@ def diff_video_resource(live, expected_body):
 
     mismatches = []
     exp_snippet = expected_body["snippet"]
+    if "status" not in expected_body:   # a text-only update (imported video)
+        mismatches += _snippet_mismatches(live_snippet, exp_snippet)
+        return (len(mismatches) == 0), mismatches, {"snippet": live_snippet, "status": live_status}
     exp_status = expected_body["status"]
 
     if live_snippet.get("title") != exp_snippet["title"]:
@@ -1007,10 +1045,15 @@ def main():
                                    f"nothing to update (was it deleted?)")
                 print(json.dumps(result)); sys.exit(1)
             live_status = live_items[0].get("status") or {}
-            result["visibility"] = preserve_visibility(body, live_status)
-            if args.reschedule:
-                result["visibility"] = apply_reschedule(body, live_status, compute_publish_at(spec["number"], template))
-            update_response = youtube.videos().update(part="snippet,status", body=body).execute()
+            if "status" in body:
+                result["visibility"] = preserve_visibility(body, live_status)
+                if args.reschedule:
+                    result["visibility"] = apply_reschedule(body, live_status, compute_publish_at(spec["number"], template))
+                parts = "snippet,status"
+            else:   # imported: text only, visibility and schedule untouched
+                result["visibility"] = "visibility unchanged"
+                parts = "snippet"
+            update_response = youtube.videos().update(part=parts, body=body).execute()
             # "ok" reflects whether the actual videos.update() call
             # succeeded (it did, or this line would have raised) -- NOT
             # whether a mismatch shows up in the diff below. Same
@@ -1038,6 +1081,13 @@ def main():
         except Exception as e:
             result["error"] = str(e)
             print(json.dumps(result)); sys.exit(1)
+
+    if spec.get("source") == "youtube":
+        # Imported from the channel: there is no file here to send, and
+        # --force would delete the video on YouTube before finding that out.
+        result["error"] = (f"#{args.number} was imported from the channel; only its text can be "
+                           f"updated from here (Update YouTube).")
+        print(json.dumps(result)); sys.exit(1)
 
     if entry.get("published") and not args.force:
         # "status" (not just "error") lets dream_step.py's do_upload tell

@@ -760,6 +760,11 @@ def h_status(qs, body):
     # this project's own token -- either one means a working session
     # exists somewhere.
     status["youtube_authorized"] = _youtube_test_token_path().exists() or _token_enc_path().exists()
+    # What the page calls this project's videos, and whether they are made
+    # here or only managed (see ds.do_new_project).
+    status["episode_label"] = ds.get_episode_label()
+    status["kind"] = ds.project_kind()
+    status["channel_handle"] = ds.load_json(ds.DATA_DIR / "youtube" / "upload_template.json", {}).get("channel_handle")
     return status
 
 
@@ -769,10 +774,37 @@ def h_new_project(qs, body):
         "category_id": "24", "privacy_status": "private", "made_for_kids": "false",
         "default_language": "en", "contains_synthetic_media": "false",
         "description_footer": "", "default_tags": "", "schedule_anchor_number": 1,
-        "timezone": "Europe/Zurich", "time_of_day": "00:00:00",
+        "timezone": "Europe/Zurich", "time_of_day": "00:00:00", "kind": "make",
     })
-    ds.do_new_project(name, args)
+    log = io.StringIO()
+    _STDOUT_ROUTER.set_target(log)
+    try:
+        ds.do_new_project(name, args)
+    finally:
+        _STDOUT_ROUTER.clear_target()
+    # do_new_project explains a refusal in its log instead of raising.
+    if not (ds.projects_root() / name).exists():
+        raise ValueError(log.getvalue().replace("[dream_step] >>> ", "").strip() or "The project was not created.")
     return {"ok": True}
+
+
+def h_youtube_import_preview(qs, body):
+    """What Import from channel would add: reads the channel, writes
+    nothing. Needs the project's YouTube sign-in."""
+    _project_from_qs(qs)
+    return ds.import_channel_videos(write=False)
+
+
+def h_youtube_import(qs, body):
+    """Adds the channel's videos the project doesn't have yet."""
+    _project_from_body(body)
+    log = io.StringIO()
+    _STDOUT_ROUTER.set_target(log)
+    try:
+        out = ds.import_channel_videos(write=True)
+    finally:
+        _STDOUT_ROUTER.clear_target()
+    return {**out, "log": log.getvalue()}
 
 
 def h_project_rename(qs, body):
@@ -1382,8 +1414,14 @@ def h_manage_rows(qs, body):
     rows = [ds.get_manage_row(n) for n in numbers]
     # Where an uploaded Tale can be played once its local file is gone.
     ids = ds.youtube_ids()
+    # An imported video's own date (when it went or goes out): a managed
+    # channel has no schedule to work its dates out from.
+    imported = {e["number"]: e.get("uploaded_at") for e in ds.load_json(ds.INDEX_PATH, [])
+                if isinstance(e, dict) and e.get("imported")}
     for row in rows:
         row["youtube_id"] = ids.get(row["number"])
+        if imported.get(row["number"]):
+            row["published_at"] = imported[row["number"]]
     return {"rows": rows}
 
 
@@ -2606,6 +2644,8 @@ ROUTES = {
     ("GET", "/api/projects"): h_projects,
     ("GET", "/api/status"): h_status,
     ("POST", "/api/new-project"): h_new_project,
+    ("GET", "/api/youtube/import"): h_youtube_import_preview,
+    ("POST", "/api/youtube/import"): h_youtube_import,
     ("POST", "/api/project/rename"): h_project_rename,
     ("POST", "/api/project/delete"): h_project_delete,
     ("POST", "/api/concepts"): h_concepts,
@@ -3017,7 +3057,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.8.0</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.9.0</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
@@ -6837,7 +6877,7 @@ function renderMainNav() {
   const moreCurrent = !chatShown && (state.view === 'creative' || state.view === 'help');
   nav.innerHTML = `
     <span class="nav-mark" aria-hidden="true"></span>
-    ${place('tales', 'Tales')}${place('analytics', 'Numbers')}${place('upload', 'Publish')}
+    ${place('tales', esc(videoLabel(true)))}${place('analytics', 'Numbers')}${place('upload', 'Publish')}
     <button type="button" class="nav-item" data-nav="chat" aria-pressed="${chatShown}">${navSvg('chat')}<span>Chat</span></button>
     <span class="nav-gap"></span>
     <button type="button" class="nav-item" data-nav="more" aria-haspopup="menu" aria-expanded="false"${moreCurrent ? ' aria-current="page"' : ''}>${navSvg('more')}<span>More</span></button>`;
@@ -6949,6 +6989,16 @@ const TALE_STAGES = {
 const TALE_STEPS = ['Script', 'Video', 'Watch', 'Publish'];
 const TALE_FILTERS = [['todo', 'To do'], ['render', 'To render'], ['idea', 'Ideas'], ['published', 'Uploaded'], ['all', 'All']];
 
+// What this project calls its videos (its episode label: Tale, Dream,
+// Video...), and whether it makes them or manages a channel's videos.
+function projectKind() { return (state.status && state.status.kind) || 'make'; }
+function videoLabel(plural) {
+  const one = ((state.status && state.status.episode_label) || 'Tale').trim() || 'Tale';
+  return plural ? (/s$/i.test(one) ? one : one + 's') : one;
+}
+// A managed channel has nothing to write or render: one list, newest first.
+function taleFilters() { return projectKind() === 'manage' ? [] : TALE_FILTERS; }
+
 // The newest video for a Tale: Active before Reviewed, since a re-render
 // waiting to be watched is the one that matters.
 function taleVideo(n) {
@@ -6980,6 +7030,8 @@ function taleTitle(row) {
 // upload_dream.compute_schedule_date counts it: the anchor date, then one
 // slot per number on the chosen weekdays. null without a schedule.
 function talePublishDate(n) {
+  const own = state.tales && state.tales.rows && (state.tales.rows.find(r => r.number === n) || {}).published_at;
+  if (own) { const d = new Date(own); if (!isNaN(d)) return d; }
   const sch = state.schedule;
   if (!sch || sch.enabled === false || !sch.anchor_date || n < (sch.anchor_number || 1)) return null;
   const days = new Set((sch.days_of_week || []).map(d => ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'].indexOf(String(d).trim().toLowerCase())));
@@ -7025,16 +7077,48 @@ function tableRange() {
   return to >= from ? `${from}-${to}` : String(from);
 }
 
+// Import from YouTube: shows what it would add, asks, then adds it.
+// Reading the channel writes nothing; YouTube itself is never changed.
+async function importFromChannel(btn) {
+  let h = null;
+  try { h = health; } catch (e) { h = null; }
+  if (!h || !h.youtube || h.youtube.state !== 'ok') {
+    if (await choiceModal('Connect this project to its YouTube channel first.', [{ label: 'Connect YouTube', value: true, primary: true }])) reconnectYoutube();
+    return;
+  }
+  const label = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = 'Reading the channel...';
+  try {
+    const plan = await api('GET', `/api/youtube/import?project=${encodeURIComponent(state.project)}`);
+    const n = plan.new.length;
+    if (!n) { await noticeModal(`Nothing new: all ${plan.found} videos on ${plan.channel} are here.`); return; }
+    const first = plan.new[0].number, last = plan.new[n - 1].number;
+    const ok = await confirmModal(`Add ${n} video${n === 1 ? '' : 's'} from ${plan.channel} as #${first}${n > 1 ? `-${last}` : ''}, oldest first? Nothing on YouTube changes.`, 'Import');
+    if (!ok) return;
+    btn.textContent = 'Importing...';
+    await api('POST', '/api/youtube/import', { project: state.project });
+    state.status = await api('GET', `/api/status?project=${encodeURIComponent(state.project)}`);
+    state.tales = null;
+    renderTalesView();
+  } catch (e) {
+    await noticeModal(`Not imported: ${e.message}`);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = label;
+  }
+}
+
 async function renderTalesView() {
   if (!state.tales || state.tales.project !== state.project) {
-    state.tales = { project: state.project, rows: null, filter: 'todo', query: '', open: null, details: false };
+    state.tales = { project: state.project, rows: null, filter: projectKind() === 'manage' ? 'all' : 'todo', query: '', open: null, details: false };
   }
   app.innerHTML = `
     <div class="tales" id="tales" data-open="${state.tales.open && phoneLayout.matches ? '1' : '0'}">
-      <section class="tales-list" aria-label="Tales">
-        <div class="tl-head"><h2>Tales</h2><span class="muted">${esc(state.project)}</span></div>
+      <section class="tales-list" aria-label="${esc(videoLabel(true))}">
+        <div class="tl-head"><h2>${esc(videoLabel(true))}</h2><span class="muted">${esc(state.project)}</span></div>
         <label class="tl-search"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
-          <input type="search" id="tl-search" placeholder="Find a Tale by number or title" aria-label="Find a Tale" value="${esc(state.tales.query)}"></label>
+          <input type="search" id="tl-search" placeholder="Find a ${esc(videoLabel())} by number or title" aria-label="Find a ${esc(videoLabel())}" value="${esc(state.tales.query)}"></label>
         <div class="tl-filters" id="tl-filters" role="group" aria-label="Show"></div>
         <div class="tl-body" id="tl-body"><div class="muted tl-pad">Loading the plan...</div></div>
       </section>
@@ -7136,7 +7220,8 @@ function renderTaleFilters() {
   if (!el) return;
   const rows = (state.tales && state.tales.rows) || [];
   const count = key => key === 'all' ? rows.length : key === 'todo' ? rows.filter(r => taleStage(r) !== 'published').length : rows.filter(r => taleStage(r) === key).length;
-  el.innerHTML = TALE_FILTERS.map(([key, label]) => `<button type="button" class="chip" data-tl-filter="${key}" aria-pressed="${state.tales.filter === key}">${label}${rows.length ? ` <span class="chip-n">${count(key)}</span>` : ''}</button>`).join('');
+  el.hidden = !taleFilters().length;
+  el.innerHTML = taleFilters().map(([key, label]) => `<button type="button" class="chip" data-tl-filter="${key}" aria-pressed="${state.tales.filter === key}">${label}${rows.length ? ` <span class="chip-n">${count(key)}</span>` : ''}</button>`).join('');
 }
 
 function renderTalesList() {
@@ -7150,8 +7235,9 @@ function renderTalesList() {
     if (!['todo', 'all'].includes(t.filter) && st !== t.filter) return false;
     return !q || String(r.number).includes(q.replace('#', '')) || taleTitle(r).toLowerCase().includes(q);
   });
-  if (t.filter === 'published') rows.reverse();   // newest upload first
-  const needs = q ? [] : taleNeeds();
+  const managing = projectKind() === 'manage';
+  if (t.filter === 'published' || managing) rows.reverse();   // newest upload first
+  const needs = q || managing ? [] : taleNeeds();
   const thumb = r => {
     const v = taleVideo(r.number);
     return v && v.video_file
@@ -7182,9 +7268,13 @@ function renderTalesList() {
   const planNote = nextIdea && t.filter === 'todo' && !q ? `<span class="muted">first idea without a script: #${nextIdea.number}</span>`
     : noLink && t.olderDone && !t.backfillNote ? `<button type="button" class="tl-fill" data-tl-backfill title="Copies each missing link from the YouTube numbers (Numbers tab). Links already recorded are kept.">Fill ${noLink} missing link${noLink === 1 ? '' : 's'}</button>` : '';
   const fillNote = t.filter === 'published' && t.backfillNote ? `<p class="tl-fill-note muted">${esc(t.backfillNote)}</p>` : '';
-  body.innerHTML = `${needHtml}
-    <div class="tl-section-row"><h3 class="tl-section">${t.filter === 'todo' ? 'The plan' : esc((TALE_FILTERS.find(f => f[0] === t.filter) || [, ''])[1])}</h3>${pickBtn || planNote}</div>${fillNote}
-    ${picking ? `<p class="tl-fill-note muted">${writing ? 'Tick the ideas to write scripts for.' : 'Tick the Tales to render together. You read each script on the next page before anything starts.'}</p>` : ''}
+  const importHtml = managing && !q ? `<div class="tl-import">
+      <span class="tl-need-text"><strong>${t.rows.length ? 'New on the channel?' : 'Bring in your channel'}</strong><span class="muted">${t.rows.length ? 'Adds the videos not here yet.' : `Adds every video on ${esc((state.status && state.status.channel_handle) || 'the channel')}.`}</span></span>
+      <button type="button" class="btn-primary" data-tl-import>Import from YouTube</button>
+    </div>` : '';
+  body.innerHTML = `${needHtml}${importHtml}
+    <div class="tl-section-row"><h3 class="tl-section">${managing ? 'On YouTube' : t.filter === 'todo' ? 'The plan' : esc((TALE_FILTERS.find(f => f[0] === t.filter) || [, ''])[1])}</h3>${pickBtn || planNote}</div>${fillNote}
+    ${picking ? `<p class="tl-fill-note muted">${writing ? 'Tick the ideas to write scripts for.' : `Tick the ${esc(videoLabel(true))} to render together. You read each script on the next page before anything starts.`}</p>` : ''}
     <div class="tl-rows">${rows.length ? rows.map(r => {
       const st = TALE_STAGES[taleStage(r)];
       if (picking) {
@@ -7202,12 +7292,12 @@ function renderTalesList() {
         <span class="tl-title">${esc(taleTitle(r)) || '<span class="muted">(no title)</span>'}</span>
         <span class="pill ${st.cls}">${st === TALE_STAGES.published && !r.youtube_id ? 'No link' : st.label}</span>
       </button>`;
-    }).join('') : '<div class="muted tl-pad">Nothing here.</div>'}</div>
+    }).join('') : `<div class="muted tl-pad">${managing ? 'No videos yet. Import them from YouTube.' : 'Nothing here.'}</div>`}</div>
     ${picking ? `<div class="tl-pickbar">
       <button type="button" data-tl-pick-all>${t.pick.size ? 'None' : writing ? `Next ${Math.min(WRITE_BATCH, rows.length)}` : 'All'}</button>
       <button type="button" class="btn-primary" data-tl-review${t.pick.size ? '' : ' disabled'}>${writing ? `Write ${t.pick.size || ''} script${t.pick.size === 1 ? '' : 's'}` : `Review ${t.pick.size || ''} and render`}</button>
     </div>` : ''}
-    <details class="tl-ideas">
+    <details class="tl-ideas"${managing ? ' hidden' : ''}>
       <summary>Add ideas <span class="muted">${esc(String((state.status || {}).concept_list_remaining ?? ''))} left in the concept list</span></summary>
       ${ideasCardHtml()}
       <button type="button" onclick="openConceptListModal()">Edit the concept list</button>
@@ -7220,6 +7310,8 @@ app.addEventListener('input', (ev) => {
   renderTalesList();
 });
 app.addEventListener('click', async (ev) => {
+  const imp = ev.target.closest('[data-tl-import]');
+  if (imp) { importFromChannel(imp); return; }
   const f = ev.target.closest('[data-tl-filter]');
   if (f) { state.tales.filter = f.dataset.tlFilter; state.tales.pick = null; renderTalesList(); return; }
   const t = state.tales;
@@ -7406,8 +7498,13 @@ window.addEventListener('popstate', () => {
 
 function taleHeadHtml(row) {
   const n = row.number, stage = taleStage(row), st = TALE_STAGES[stage];
-  const date = fmtTaleDate(n, true);
-  const time = state.schedule && state.schedule.time_of_day_local ? state.schedule.time_of_day_local.slice(0, 5) : '';
+  // An imported video has its own date and time, shown in this device's time zone.
+  const own = row.published_at ? new Date(row.published_at) : null;
+  const ownOk = own && !isNaN(own);
+  const date = ownOk ? own.toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' }) : fmtTaleDate(n, true);
+  const time = ownOk ? own.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })
+    : state.schedule && state.schedule.time_of_day_local ? state.schedule.time_of_day_local.slice(0, 5) : '';
+  const outWord = ownOk && own < new Date() ? 'went out' : 'goes out';
   const steps = TALE_STEPS.map((label, i) => `<li class="${i < st.step ? 'is-done' : i === st.step ? 'is-now' : ''}"${i === st.step ? ' aria-current="step"' : ''}><span class="tp-step-bar"></span><span>${label}</span></li>`).join('');
   // The one thing to do next, at the top. Script and render use the
   // editor's own button (it knows what is missing and asks first).
@@ -7418,7 +7515,7 @@ function taleHeadHtml(row) {
   }[stage] ?? `<button type="button" class="btn-primary" data-tp="run">${stage === 'render' ? 'Render video' : 'Write the script'}</button>`;
   return `<header class="tp-head">
       <div class="tp-head-main">
-        <div class="tp-meta">#${n}${date ? ` &middot; goes out ${esc(date)}${time ? `, ${esc(time)}` : ''}` : ''}</div>
+        <div class="tp-meta">#${n}${date ? ` &middot; ${outWord} ${esc(date)}${time ? `, ${esc(time)}` : ''}` : ''}</div>
         <h2 class="tp-title">${esc(taleTitle(row)) || '(no title yet)'}</h2>
         ${String(row.premise || '').trim() ? `<p class="tp-idea">${esc(row.premise.trim())}</p>` : ''}
       </div>
@@ -7477,7 +7574,7 @@ async function openRenderReview(numbers, write = false) {
   const page = document.getElementById('tale-page');
   page.classList.add('tp-show-details', 'tp-review');
   page.innerHTML = `
-    <div class="tp-top"><button type="button" class="tp-back" data-tale-back><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="m15 6-6 6 6 6"/></svg>Tales</button></div>
+    <div class="tp-top"><button type="button" class="tp-back" data-tale-back><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="m15 6-6 6 6 6"/></svg>${esc(videoLabel(true))}</button></div>
     <header class="tp-head"><div class="tp-head-main">
       <div class="tp-meta">${rows.length} Tales: ${esc(numberRanges(numbers))}</div>
       <h2 class="tp-title">${write ? 'Write scripts' : 'Review and render'}</h2>
@@ -7502,7 +7599,7 @@ function renderTalePage(row) {
   const uploaded = taleStage(row) === 'published';
   page.classList.toggle('tp-uploaded', uploaded);
   page.innerHTML = `
-    <div class="tp-top"><button type="button" class="tp-back" data-tale-back><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="m15 6-6 6 6 6"/></svg>Tales</button></div>
+    <div class="tp-top"><button type="button" class="tp-back" data-tale-back><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="m15 6-6 6 6 6"/></svg>${esc(videoLabel(true))}</button></div>
     ${taleHeadHtml(row)}
     ${taleLinkHtml(row)}
     <div class="tp-body">
@@ -10374,26 +10471,56 @@ async function metadataOnlyUpload(number, remainingStr) {
   } catch (e) { showResult(`<pre>ERROR: ${e.message}</pre>`); }
 }
 
+// Two kinds of project: one that makes its videos here (ideas, scripts,
+// rendering, on a schedule), and one that looks after a channel's videos
+// made elsewhere, starting from the channel itself.
 function showNewProject() {
-  app.innerHTML = `<div class="card"><h2>New project</h2>
+  app.innerHTML = `<div class="card np-card"><h2>New project</h2>
+    <div class="np-kind" role="radiogroup" aria-label="What the project is for">
+      <label class="np-kind-opt"><input type="radio" name="np-kind" value="make" checked>
+        <span><strong>Make videos</strong><span class="muted">Ideas, scripts and rendering, on a schedule.</span></span></label>
+      <label class="np-kind-opt"><input type="radio" name="np-kind" value="manage">
+        <span><strong>Manage a channel</strong><span class="muted">Starts from the videos already on it.</span></span></label>
+    </div>
     <label>Name <input id="np-name"></label>
-    <label>YouTube channel handle <input id="np-channel_handle"></label>
-    <label>Episode label (e.g. Tale, Dream) <input id="np-episode_label"></label>
-    <label>First scheduled upload date (YYYY-MM-DD) <input id="np-schedule_anchor_date"></label>
-    <label>Days of week it publishes on (comma-separated) <input id="np-schedule_days"></label>
-    <button class="btn-primary" onclick="submitNewProject()">Create</button>
-    <button onclick="renderProjectList()">Cancel</button></div>`;
+    <label>YouTube channel <input id="np-channel_handle" placeholder="youtube.com/@yourchannel or @yourchannel" autocapitalize="off" spellcheck="false"></label>
+    <label>What to call each video <input id="np-episode_label" placeholder="Tale, Dream, Episode..."></label>
+    <div class="np-make">
+      <label>First upload date <input id="np-schedule_anchor_date" type="date"></label>
+      <label>Days it publishes on (comma-separated) <input id="np-schedule_days" placeholder="Monday, Thursday"></label>
+    </div>
+    <div class="row gap-5">
+      <button class="btn-primary" onclick="submitNewProject()">Create</button>
+      <button onclick="renderProjectList()">Cancel</button>
+    </div></div>`;
+  const sync = () => {
+    const manage = app.querySelector('input[name="np-kind"]:checked').value === 'manage';
+    app.querySelector('.np-make').hidden = manage;
+    document.getElementById('np-episode_label').placeholder = manage ? 'Video' : 'Tale, Dream, Episode...';
+  };
+  app.querySelectorAll('input[name="np-kind"]').forEach(r => r.addEventListener('change', sync));
 }
 async function submitNewProject() {
-  const body = {};
+  const kind = app.querySelector('input[name="np-kind"]:checked').value;
+  const body = { kind };
   for (const id of ['name','channel_handle','episode_label','schedule_anchor_date','schedule_days']) {
-    body[id] = document.getElementById(`np-${id}`).value;
+    body[id] = document.getElementById(`np-${id}`).value.trim();
+  }
+  if (kind === 'manage') {
+    body.episode_label = body.episode_label || 'Video';
+    delete body.schedule_anchor_date; delete body.schedule_days;
   }
   try {
     await api('POST', '/api/new-project', body);
-    state.pendingNewProject = body.name;
-    showCreativeDraftStep();
-  } catch (e) { alert(e.message); }
+  } catch (e) { await noticeModal(e.message); return; }
+  if (kind === 'manage') {
+    // No concept or scripts to set up: straight to the list, which offers
+    // Import from YouTube once the channel is connected.
+    await selectProject(body.name);
+    return;
+  }
+  state.pendingNewProject = body.name;
+  showCreativeDraftStep();
 }
 
 // CREATIVE.md is human-approved-only everywhere else in this pipeline (no

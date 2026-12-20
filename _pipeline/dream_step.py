@@ -6745,6 +6745,31 @@ def do_update_metadata(numbers, reschedule=False):
 REQUIRED_NEW_PROJECT_FIELDS = [
     "channel_handle", "schedule_anchor_date", "schedule_days", "episode_label",
 ]
+# A project that manages a channel's existing videos publishes on no
+# schedule of its own, so it needs neither schedule field.
+REQUIRED_MANAGE_PROJECT_FIELDS = ["channel_handle", "episode_label"]
+
+PROJECT_KINDS = ("make", "manage")
+
+
+def channel_handle_from(text):
+    """'@name' from a handle or a channel link: '@name', 'name',
+    'https://www.youtube.com/@name', 'youtube.com/@name/shorts', ... The
+    sign-in check compares handles, so a /channel/UC... link (no handle in
+    it) is refused with a pointer to the @ link YouTube shows for every
+    channel, rather than stored as something that can never match."""
+    t = (text or "").strip()
+    if not t:
+        return ""
+    m = re.search(r"youtube\.com/(@[\w.\-]+)", t, re.I)
+    if m:
+        return m.group(1)
+    if re.search(r"youtube\.com/(channel|c|user)/", t, re.I):
+        raise ValueError("That link has no @handle in it. Open the channel on YouTube and "
+                         "copy the link that starts with youtube.com/@.")
+    if re.fullmatch(r"@?[\w.\-]+", t):
+        return t if t.startswith("@") else "@" + t
+    raise ValueError(f"{t!r} is not a YouTube channel link or @handle.")
 
 
 # 2026-08-12: CREATIVE.md was cut down to project-FACTS only (genre,
@@ -6864,8 +6889,18 @@ def do_new_project(name, args):
               f"existing folder yourself first.")
         return
 
-    missing = [f for f in REQUIRED_NEW_PROJECT_FIELDS
-               if getattr(args, f) is None]
+    for field in REQUIRED_NEW_PROJECT_FIELDS:   # a managed channel may send no schedule at all
+        if not hasattr(args, field):
+            setattr(args, field, None)
+    kind = getattr(args, "kind", None) or "make"
+    if kind not in PROJECT_KINDS:
+        print(f"[dream_step] >>> Unknown project kind {kind!r}: use one of {PROJECT_KINDS}.")
+        return
+    if getattr(args, "channel_handle", None):
+        args.channel_handle = channel_handle_from(args.channel_handle)
+    required = REQUIRED_MANAGE_PROJECT_FIELDS if kind == "manage" else REQUIRED_NEW_PROJECT_FIELDS
+    missing = [f for f in required
+               if not getattr(args, f, None)]
     if missing:
         print(f"[dream_step] >>> Cannot create project '{name}' yet -- missing required "
               f"details: {missing}. Ask the user for these specifically (channel handle, "
@@ -6888,6 +6923,9 @@ def do_new_project(name, args):
                     "spec_NNN.json -- do not put per-video content here.",
         "channel_handle": args.channel_handle,
         "episode_label": args.episode_label,
+        # "make": videos are written and rendered here. "manage": the
+        # project looks after a channel's videos made elsewhere.
+        "kind": kind,
         "category_id": args.category_id,
         "privacy_status": args.privacy_status,
         "privacy_status_note": "private | unlisted | public. Applies to any number NOT "
@@ -6908,7 +6946,7 @@ def do_new_project(name, args):
                                           "When in doubt, true -- the label costs nothing, a wrong "
                                           "false can cost the channel.",
         "description_footer": args.description_footer or "",
-        "credit_dream_pipeline": True,
+        "credit_dream_pipeline": kind == "make",   # a managed channel's videos weren't made here
         "credit_dream_pipeline_note": "Appends a two-line credit (wording + link to the Dream "
                                        "Pipeline project) and a tag to every upload. Set false "
                                        "to switch it off for this project. credit_model: blank "
@@ -6917,10 +6955,10 @@ def do_new_project(name, args):
         "credit_model": "",
         "default_tags": [t.strip() for t in (args.default_tags or "").split(",") if t.strip()],
         "schedule": {
-            "enabled": True,
+            "enabled": kind == "make",
             "anchor_number": args.schedule_anchor_number,
-            "anchor_date": args.schedule_anchor_date,
-            "days_of_week": [d.strip().capitalize() for d in args.schedule_days.split(",") if d.strip()],
+            "anchor_date": args.schedule_anchor_date or "",
+            "days_of_week": [d.strip().capitalize() for d in (args.schedule_days or "").split(",") if d.strip()],
             "time_of_day_local": args.time_of_day,
             "timezone": args.timezone,
         },
@@ -6969,6 +7007,107 @@ def do_new_project(name, args):
           f"will trigger a one-time "
           f"browser authorization that a HUMAN must approve. Tell the user this is next, "
           f"then run --project {name} --status.")
+
+
+def project_kind():
+    """"make" or "manage" for the selected project (see do_new_project);
+    projects from before kinds existed make videos."""
+    template = load_json(DATA_DIR / "youtube" / "upload_template.json", {})
+    return template.get("kind") if template.get("kind") in PROJECT_KINDS else "make"
+
+
+def _video_when(video):
+    """When a channel video goes or went out, for ordering: the scheduled
+    time for a scheduled one, else its publish time."""
+    status, snippet = video.get("status") or {}, video.get("snippet") or {}
+    return status.get("publishAt") or snippet.get("publishedAt") or ""
+
+
+def import_channel_videos(write=False, fetch=None):
+    """Brings the signed-in channel's videos into this project, one row
+    each, oldest first, numbered after the project's highest number. A row
+    is a spec (title, description and tags exactly as on YouTube, marked
+    source "youtube") plus an index line marked uploaded with the video's
+    id, so the row opens as an uploaded video and plays from YouTube.
+
+    Videos the project already links to are left out, so running it again
+    picks up only what is new on the channel. Nothing already here is
+    changed or renumbered. With write=False only the plan is returned.
+
+    fetch, for tests: a function returning the channel's videos as
+    videos.list items; by default they are read from YouTube (about one
+    quota unit per 50 videos)."""
+    youtube_dir = DATA_DIR / "youtube"
+    template = load_json(youtube_dir / "upload_template.json", {})
+    if fetch is None:
+        def fetch():
+            import upload_dream
+            import youtube_analytics
+            client = upload_dream.get_authenticated_service(youtube_dir, template.get("channel_handle"))
+            ids = youtube_analytics.list_all_channel_video_ids(client)
+            items = []
+            for i in range(0, len(ids), 50):
+                items += client.videos().list(part="snippet,status", id=",".join(ids[i:i + 50])).execute().get("items", [])
+            return items
+    videos = fetch()
+    index = load_json(INDEX_PATH, [])
+    known = {e.get("youtube_video_id") for e in index if isinstance(e, dict)} | set(youtube_ids().values())
+    new = sorted((v for v in videos if v.get("id") and v["id"] not in known), key=_video_when)
+
+    taken = [e["number"] for e in index if isinstance(e, dict) and isinstance(e.get("number"), int)]
+    taken += [int(p.stem.split("_")[1]) for p in DATA_DIR.glob("spec_*.json")]
+    concept_list = find_concept_list_path()
+    if concept_list.exists():   # an idea not yet written keeps its number too
+        taken += [int(m) for m in re.findall(r"(?m)^\w+ #(\d+):", concept_list.read_text(encoding="utf-8"))]
+    start = max(taken, default=0) + 1
+    label = template.get("episode_label", "Video")
+
+    plan = []
+    for offset, v in enumerate(new):
+        snippet, status = v.get("snippet") or {}, v.get("status") or {}
+        plan.append({
+            "number": start + offset, "video_id": v["id"], "title": snippet.get("title", ""),
+            "when": _video_when(v), "privacy": status.get("privacyStatus"),
+            "scheduled": bool(status.get("publishAt")) and status.get("privacyStatus") == "private",
+        })
+    out = {"channel": template.get("channel_handle"), "found": len(videos),
+           "already_here": len(videos) - len(new), "new": plan}
+    if not write or not plan:
+        return out
+
+    from generate_dream import sanitize_filename
+    by_id = {v["id"]: v for v in new}
+    for item in plan:
+        v = by_id[item["video_id"]]
+        snippet = v.get("snippet") or {}
+        n = item["number"]
+        spec_path = DATA_DIR / f"spec_{n:03d}.json"
+        if spec_path.exists():   # numbered after the highest, so this means files changed meanwhile
+            raise RuntimeError(f"spec_{n:03d}.json appeared during the import; nothing more was written.")
+        spec = {
+            "number": n, "title": snippet.get("title", ""), "premise": "",
+            "positive_prompt": "", "negative_prompt": "",
+            "description": snippet.get("description", ""),
+            "tags": ",".join(snippet.get("tags") or []),
+            # Sent back as they are by Update YouTube (see upload_dream.build_metadata):
+            # no label, footer or credit is added to a video made elsewhere.
+            "source": "youtube",
+            "youtube": {k: snippet.get(f) for k, f in (
+                ("category_id", "categoryId"), ("default_language", "defaultLanguage"),
+                ("default_audio_language", "defaultAudioLanguage")) if snippet.get(f)},
+        }
+        spec_path.write_text(json.dumps(spec, indent=2, ensure_ascii=False), encoding="utf-8")
+        index.append({
+            "number": n, "title": spec["title"],
+            "folder": sanitize_filename(f"{label} #{n} {spec['title']}"),
+            "published": True, "imported": True,
+            "youtube_video_id": v["id"], "youtube_url": f"https://youtu.be/{v['id']}",
+            "uploaded_at": item["when"],
+        })
+        INDEX_PATH.write_text(json.dumps(index, indent=2), encoding="utf-8")
+    print(f"[dream_step] Imported {len(plan)} video(s) from {out['channel']} as "
+          f"#{plan[0]['number']}-{plan[-1]['number']}.")
+    return out
 
 
 def compute_status(project_name):

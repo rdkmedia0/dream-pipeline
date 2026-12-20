@@ -1557,3 +1557,23 @@ body.new-shell:not(.chat-open) .sidebar { display: none; }
 #tale-page.tp-uploaded #tp-yt-offline { margin-top: 6px; }
 /* AI direction only steers writing, which an uploaded Tale doesn't do. */
 #tale-page.tp-uploaded .manage-table tbody tr td[data-field="note"] { display: none !important; }
+
+/* A project that manages a channel (v1.9.0): the Import from YouTube row
+   at the top of its list, and the two kinds on the New project form. */
+.tl-import { display: flex; align-items: center; gap: 12px; padding: 12px 14px; margin: 4px 0 12px;
+  border: 1px solid var(--border); border-radius: 12px; background: var(--card-bg, transparent); }
+.tl-import .tl-need-text { flex: 1; min-width: 0; }
+.tl-import button { min-height: 40px; white-space: nowrap; }
+.np-card { max-width: 560px; }
+.np-kind { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 4px 0 14px; }
+.np-kind-opt { display: flex; gap: 10px; align-items: flex-start; padding: 12px; border: 1px solid var(--border);
+  border-radius: 12px; cursor: pointer; }
+.np-kind-opt input { width: auto; margin-top: 3px; }
+.np-kind-opt > span { display: flex; flex-direction: column; gap: 2px; }
+.np-kind-opt:has(input:checked) { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent) inset; }
+.np-make[hidden] { display: none; }
+@media (max-width: 900px) {
+  .np-kind { grid-template-columns: 1fr; }
+  .tl-import { flex-wrap: wrap; }
+  .tl-import button { width: 100%; }
+}
