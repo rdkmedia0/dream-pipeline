@@ -1714,3 +1714,10 @@ body.new-shell:not(.chat-open) .sidebar { display: none; }
 @media (max-width: 900px) { .nb-charts { grid-template-columns: 1fr; } }
 /* The timeline gets the whole row: it reads left to right. */
 .nb-charts > .nb-card:last-child { grid-column: 1 / -1; }
+
+/* ---- Set-up projects (v1.10.0) ---- */
+.tl-empty-plan { display: flex; flex-direction: column; align-items: flex-start; gap: 10px; }
+.tl-empty-plan button { min-height: 40px; }
+.tp-link-edit summary { cursor: pointer; font-size: 13px; color: var(--muted-fg); padding: 6px 0; }
+.tp-link-edit { margin: -6px 0 12px; }
+.tp-link-edit .tp-link { margin: 4px 0 6px; }

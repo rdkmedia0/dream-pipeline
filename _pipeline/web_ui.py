@@ -1445,6 +1445,8 @@ def h_manage_rows(qs, body):
                 if isinstance(e, dict) and e.get("imported")}
     for row in rows:
         row["youtube_id"] = ids.get(row["number"])
+        if row["number"] in imported:
+            row["imported"] = True   # its link came from the channel itself
         if imported.get(row["number"]):
             row["published_at"] = imported[row["number"]]
     return {"rows": rows}
@@ -7152,6 +7154,20 @@ async function importFromChannel(btn) {
   }
 }
 
+// An empty list says why. A channel just set up has all its videos
+// uploaded and nothing planned: "To do" is rightly empty, so it points to
+// them and to Add ideas below instead of a bare "Nothing here".
+function taleListEmptyHtml(managing) {
+  const t = state.tales;
+  if (managing) return '<div class="muted tl-pad">No videos yet. Import them from YouTube.</div>';
+  const uploaded = (t.rows || []).filter(r => taleStage(r) === 'published').length;
+  if (t.filter === 'todo' && !t.query && uploaded) {
+    return `<div class="tl-pad tl-empty-plan"><span class="muted">Nothing planned yet. Add ideas below to plan the next ${esc(videoLabel(true))}.</span>
+      <button type="button" data-tl-filter="published">Show the ${uploaded} uploaded</button></div>`;
+  }
+  return '<div class="muted tl-pad">Nothing here.</div>';
+}
+
 async function renderTalesView() {
   if (!state.tales || state.tales.project !== state.project) {
     state.tales = { project: state.project, rows: null, filter: projectKind() === 'manage' ? 'all' : 'todo', query: '', open: null, details: false };
@@ -7352,7 +7368,7 @@ function renderTalesList() {
         <span class="tl-title">${esc(taleTitle(r)) || '<span class="muted">(no title)</span>'}</span>
         <span class="pill ${st.cls}">${st === TALE_STAGES.published && !r.youtube_id ? 'No link' : st.label}</span>
       </button>`;
-    }).join('') : `<div class="muted tl-pad">${managing ? 'No videos yet. Import them from YouTube.' : 'Nothing here.'}</div>`}</div>
+    }).join('') : taleListEmptyHtml(managing)}</div>
     ${picking ? `<div class="tl-pickbar">
       <button type="button" data-tl-pick-all>${t.pick.size ? 'None' : writing ? `Next ${Math.min(WRITE_BATCH, rows.length)}` : 'All'}</button>
       <button type="button" class="btn-primary" data-tl-review${t.pick.size ? '' : ' disabled'}>${writing ? `Write ${t.pick.size || ''} script${t.pick.size === 1 ? '' : 's'}` : `Review ${t.pick.size || ''} and render`}</button>
@@ -7436,7 +7452,7 @@ app.addEventListener('submit', async (ev) => {
     btn.disabled = false;
     return;
   }
-  form.outerHTML = taleLinkHtml(row);
+  form.closest('.tp-link-wrap').outerHTML = taleLinkHtml(row);
   refreshTaleHead(row);
   refreshTaleVideo(row);
   renderTalesList();
@@ -7602,10 +7618,12 @@ function taleVideoHtml(row) {
 }
 
 // Where an uploaded Tale is on YouTube. Uploads record it; older ones may
-// not have it, and a person can paste or correct it here.
+// not have it, and a person can paste or correct it here. A recorded link
+// folds away behind "Change link"; an imported video's link came from the
+// channel itself, so it has none to change.
 function taleLinkHtml(row) {
-  if (taleStage(row) !== 'published') return '';
-  return `<form class="tp-link" data-tale-link>
+  if (taleStage(row) !== 'published' || (row.imported && row.youtube_id)) return '';
+  const form = `<form class="tp-link" data-tale-link>
       <label for="tp-link-input">YouTube link</label>
       <div class="tp-link-row">
         <input id="tp-link-input" type="text" inputmode="url" autocomplete="off" spellcheck="false" placeholder="Paste the video's link" value="${row.youtube_id ? `https://youtu.be/${esc(row.youtube_id)}` : ''}">
@@ -7613,6 +7631,7 @@ function taleLinkHtml(row) {
       </div>
       ${row.youtube_id ? '' : '<p class="muted tp-link-hint">No link recorded. Paste it from YouTube or Studio, or fill the missing ones from the Uploaded list.</p>'}
     </form>`;
+  return `<div class="tp-link-wrap">${row.youtube_id ? `<details class="tp-link-edit"><summary>Change link</summary>${form}</details>` : form}</div>`;
 }
 
 // Several Tales to render together: each one's text in full, the tick to

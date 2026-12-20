@@ -272,6 +272,19 @@ class SetupPageTest(unittest.TestCase):
         self.assertLess(steps.index("'import'"), steps.index("'numbers'"))
         self.assertLess(steps.index("'numbers'"), steps.index("'premise'"))
 
+    def test_a_set_up_channel_with_nothing_planned_points_to_its_videos(self):
+        body = self.body("taleListEmptyHtml")
+        self.assertIn("t.filter === 'todo'", body)
+        self.assertIn('data-tl-filter="published"', body)
+
+    def test_a_recorded_link_is_folded_away_and_an_imported_one_has_no_box(self):
+        body = self.body("taleLinkHtml")
+        self.assertIn("row.imported && row.youtube_id", body)
+        self.assertIn("Change link", body)
+        self.assertIn('row["imported"] = True', PAGE)
+        # Saving replaces the whole box, not just the form inside <details>.
+        self.assertIn("form.closest('.tp-link-wrap').outerHTML", PAGE)
+
     def test_every_setting_shows_why(self):
         body = self.body("channelSetupReviewHtml")
         for key in ("why.name", "why.episode_label", "why.anchor", "why.days_of_week", "why.time_of_day"):
