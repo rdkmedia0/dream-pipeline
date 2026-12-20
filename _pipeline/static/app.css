@@ -1682,3 +1682,35 @@ body.new-shell:not(.chat-open) .sidebar { display: none; }
   .cs-actions { flex-direction: column-reverse; }
   .cs-actions button { width: 100%; }
 }
+
+/* ---- Charts (v1.10.0) ----
+   One accent for the figure that answers the chart's question (bars, the
+   median, the dots), the text colour for the one thing picked out against
+   it (the 7-day average, the newest Tale), and muted grey for context.
+   Lines are 2px; dots 9px with a ring of the card colour so overlapping
+   dots stay apart. */
+.nb-chart { width: 100%; min-height: 40px; touch-action: manipulation; }
+.nb-chart svg { display: block; overflow: visible; cursor: crosshair; -webkit-tap-highlight-color: transparent; }
+.nb-grid { stroke: var(--border-soft); stroke-width: 1; }
+.nb-axis { fill: var(--muted-fg); font-size: 11px; font-variant-numeric: tabular-nums; }
+.nb-bar { fill: var(--accent); }
+.nb-bar.is-prov { fill: var(--accent); opacity: 0.35; }
+.nb-line-fg, .nb-line-accent, .nb-line-faint { fill: none; stroke-linejoin: round; stroke-linecap: round; }
+.nb-line-fg { stroke: var(--fg); stroke-width: 2; }
+.nb-line-accent { stroke: var(--accent); stroke-width: 2.5; }
+.nb-line-faint { stroke: var(--muted-fg); stroke-width: 1; opacity: 0.22; }
+.nb-dot { fill: var(--accent); stroke: var(--card-bg); stroke-width: 2; }
+.nb-dot-faint { fill: var(--muted-fg); opacity: 0.5; }
+.nb-median { stroke: var(--muted-fg); stroke-width: 1; stroke-dasharray: 4 4; }
+.nb-label, .nb-label-accent { font-size: 12px; font-weight: 650; }
+.nb-label { fill: var(--fg); }
+.nb-label-accent { fill: var(--accent); }
+.nb-cross { stroke: var(--fg); stroke-width: 1; opacity: 0.35; }
+.nb-ring { fill: none; stroke: var(--fg); stroke-width: 2; }
+.nb-tip { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; min-height: 40px; margin-top: 6px; font-size: 13px; }
+.nb-tip-open { min-height: 32px; padding: 0 12px; margin-left: auto; }
+/* Side by side once each can be 420px wide; a phone keeps one column. */
+.nb-charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 0 16px; align-items: start; }
+@media (max-width: 900px) { .nb-charts { grid-template-columns: 1fr; } }
+/* The timeline gets the whole row: it reads left to right. */
+.nb-charts > .nb-card:last-child { grid-column: 1 / -1; }

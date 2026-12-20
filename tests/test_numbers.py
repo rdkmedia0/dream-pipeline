@@ -70,7 +70,18 @@ class EarlyWindowTest(unittest.TestCase):
         self.assertNotIn("views_d30", out)
         # Published 8 days ago: day 7 is inside the 3-day reporting lag.
         published = date(2026, 12, 12)
-        self.assertEqual(ya.early_window_figures(self.rows(published, 6), published, TODAY), {})
+        out = ya.early_window_figures(self.rows(published, 6), published, TODAY)
+        self.assertEqual([k for k in out if k != "views_curve"], [])
+
+    def test_the_curve_runs_day_by_day_and_stops_at_reported_days(self):
+        published = date(2026, 10, 1)
+        self.assertEqual(ya.early_window_figures(self.rows(published, 40), published, TODAY)["views_curve"],
+                         [10 * (i + 1) for i in range(30)])
+        # 10 days old: days 1-8 are reported (3-day lag), and a missing day adds nothing.
+        published = date(2026, 12, 10)
+        rows = [r for r in self.rows(published, 10) if r["day"] != "2026-12-12"]
+        self.assertEqual(ya.early_window_figures(rows, published, TODAY)["views_curve"],
+                         [10, 20, 20, 30, 40, 50, 60, 70])
 
     def test_no_engaged_views_means_no_stay_rate(self):
         published = date(2026, 10, 1)
@@ -123,7 +134,7 @@ class FetchTest(unittest.TestCase):
     def test_final_windows_are_reused_not_fetched_again(self):
         client = _FakeReports()
         old = {"video_id": "v1", "early_final": True, "views_d7": 70, "stay_d7": 0.3,
-               "views_d30": 300, "stay_d30": 0.31}
+               "views_d30": 300, "stay_d30": 0.31, "views_curve": [10] * 30}
         videos = [{"video_id": "v1", "privacy_status": "public", "published_at": "2026-09-01T15:00:00Z"},
                   {"video_id": "v2", "privacy_status": "public", "published_at": "2026-12-15T15:00:00Z"},
                   {"video_id": "v3", "privacy_status": "private", "published_at": "2026-12-01T15:00:00Z"}]
@@ -131,6 +142,15 @@ class FetchTest(unittest.TestCase):
         self.assertEqual(videos[0]["views_d30"], 300)
         self.assertEqual([c["filters"] for c in client.calls], ["video==v2"])   # v1 reused, v3 not public
         self.assertFalse(videos[1]["early_final"])
+
+    def test_figures_from_before_the_curve_are_fetched_once_more(self):
+        client = _FakeReports()
+        old = {"video_id": "v1", "early_final": True, "views_d7": 70, "stay_d7": 0.3,
+               "views_d30": 300, "stay_d30": 0.31}
+        videos = [{"video_id": "v1", "privacy_status": "public", "published_at": "2026-09-01T15:00:00Z"}]
+        ya.fetch_early_figures(client, videos, [old], today=TODAY)
+        self.assertEqual(len(client.calls), 1)
+        self.assertIn("views_curve", videos[0])
 
 
 @unittest.skipIf(ya is None, "google packages not installed")
@@ -186,11 +206,22 @@ class NumbersPageTest(unittest.TestCase):
 
     def test_page_leads_with_stay_rate_then_tales_then_groups(self):
         body = self.body("renderAnalyticsTab")
-        order = [body.index(k) for k in ("numbersFreshHtml", "numbersTilesHtml", "numbersTalesHtml",
-                                         "numbersGroupsHtml", "analyticsTrendHtml", "analyticsAiReviewHtml")]
+        order = [body.index(k) for k in ("numbersFreshHtml", "numbersTilesHtml", "numbersDailyHtml",
+                                         "numbersTalesHtml", "'age'", "'scatter'", "'bynumber'",
+                                         "numbersGroupsHtml", "analyticsAiReviewHtml")]
         self.assertEqual(order, sorted(order))
+        self.assertIn("drawNumbersCharts()", body)   # drawn once the cards have a width
         self.assertLess(self.body("numbersTilesHtml").index("Stay rate"),
                         self.body("numbersTilesHtml").index("-day views"))
+
+    def test_charts_leave_out_tales_with_too_few_views_to_trust(self):
+        self.assertIn("NUMBERS_FEW_VIEWS", self.body("nbStayTales"))
+        for name in ("nbDrawScatter", "nbDrawByNumber"):
+            self.assertIn("nbStayTales(", self.body(name))
+
+    def test_the_old_trend_controls_are_gone(self):
+        for old in ("analyticsTrendHtml", "Compare with another", "Period type"):
+            self.assertNotIn(old, PAGE)
 
     def test_no_averages_or_engagement_leaderboard_left(self):
         self.assertNotIn("Avg views", PAGE)
@@ -207,6 +238,7 @@ class NumbersPageTest(unittest.TestCase):
         self.assertIn("state.tales.want = n", self.body("openTaleFromNumbers"))
         self.assertNotIn("openTale(", self.body("openTaleFromNumbers"))
         self.assertIn("state.tales.want", self.body("renderTalesView"))
+        self.assertIn("const waiting = state.tales.want && !want", self.body("renderTalesView"))
         self.assertIn("t.want", self.body("loadOlderTales"))
         # A number with no row (an early upload the project never had)
         # offers YouTube instead of quietly opening another Tale.

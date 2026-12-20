@@ -167,6 +167,13 @@ class ProposalAndApplyTest(ProjectCase):
         self.assertIsNone(p["draft"])
         self.assertEqual(self.template()["kind"], "manage")   # nothing written
 
+    def test_a_name_given_on_the_form_is_kept(self):
+        self.import_daily()
+        ds.set_name_from_channel(False)
+        p = ds.channel_setup_proposal()
+        self.assertEqual(p["fields"]["name"], PROJECT)
+        self.assertEqual(p["why"]["name"], "The name you gave it")
+
     def fields(self, **kw):
         f = {"name": PROJECT, "episode_label": "Tale", "make_videos": True, "anchor_number": 1,
              "anchor_date": "2026-09-01", "days_of_week": list(ds.WEEKDAYS), "time_of_day": "15:00",
@@ -251,6 +258,8 @@ class SetupPageTest(unittest.TestCase):
         body = self.body("submitNewProject")
         self.assertIn("openChannelSetup()", body)
         self.assertIn("body.name = body.name || handle", body)
+        self.assertIn("body.name_from_channel = !body.name", body)
+        self.assertIn("Start a channel", PAGE)
 
     def test_settings_are_written_only_by_set_up_project(self):
         self.assertNotIn("channel-setup/apply", self.body("runChannelSetup"))

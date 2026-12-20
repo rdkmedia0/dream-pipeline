@@ -785,6 +785,11 @@ def h_new_project(qs, body):
     # do_new_project explains a refusal in its log instead of raising.
     if not (ds.projects_root() / name).exists():
         raise ValueError(log.getvalue().replace("[dream_step] >>> ", "").strip() or "The project was not created.")
+    if body.get("kind") == "manage":
+        # A name typed on the form is kept; a blank one is replaced by the
+        # channel's own name when the project is set up from the channel.
+        ds.resolve_project_globals(name)
+        ds.set_name_from_channel(bool(body.get("name_from_channel")))
     return {"ok": True}
 
 
@@ -7187,8 +7192,11 @@ async function renderTalesView() {
     // it is among the recent rows, else by loadOlderTales once it arrives.
     const want = state.tales.want && rows.find(r => r.number === state.tales.want);
     if (want) state.tales.want = null;
-    const pick = want || keep || taleNeeds()[0]?.row || rows.find(r => taleStage(r) !== 'published') || rows[0];
-    if (pick) openTale(pick.number, { push: false, scroll: false });
+    // Still on its way: holding the page beats flashing another Tale first.
+    const waiting = state.tales.want && !want;
+    const pick = waiting ? null : want || keep || taleNeeds()[0]?.row || rows.find(r => taleStage(r) !== 'published') || rows[0];
+    if (waiting) document.getElementById('tale-page').innerHTML = `<div class="tp-empty muted">Opening #${state.tales.want}...</div>`;
+    else if (pick) openTale(pick.number, { push: false, scroll: false });
     else document.getElementById('tale-page').innerHTML = '<div class="tp-empty muted">No Tales yet. Add ideas below the list.</div>';
   }
 }
@@ -10531,12 +10539,12 @@ function showNewProject() {
   app.innerHTML = `<div class="card np-card"><h2>New project</h2>
     <div class="np-kind" role="radiogroup" aria-label="How the project starts">
       <label class="np-kind-opt"><input type="radio" name="np-kind" value="make" checked>
-        <span><strong>Make videos</strong><span class="muted">A new series, set up from scratch.</span></span></label>
+        <span><strong>Start a channel</strong><span class="muted">A new series, set up from scratch.</span></span></label>
       <label class="np-kind-opt"><input type="radio" name="np-kind" value="manage">
         <span><strong>Start from a channel</strong><span class="muted">Brings in its videos and numbers, then suggests the settings.</span></span></label>
     </div>
     <label>YouTube channel <input id="np-channel_handle" placeholder="youtube.com/@yourchannel or @yourchannel" autocapitalize="off" spellcheck="false"></label>
-    <label>Name <input id="np-name"></label>
+    <label><span id="np-name-label">Name</span> <input id="np-name"></label>
     <div class="np-make">
       <label>What to call each video <input id="np-episode_label" placeholder="Tale, Dream, Episode..."></label>
       <label>First upload date <input id="np-schedule_anchor_date" type="date"></label>
@@ -10549,7 +10557,8 @@ function showNewProject() {
   const sync = () => {
     const channel = app.querySelector('input[name="np-kind"]:checked').value === 'manage';
     app.querySelector('.np-make').hidden = channel;
-    document.getElementById('np-name').placeholder = channel ? 'From the channel' : '';
+    document.getElementById('np-name').placeholder = channel ? "The channel's name" : '';
+    document.getElementById('np-name-label').textContent = channel ? 'Name (optional)' : 'Name';
     document.getElementById('np-create').textContent = channel ? 'Continue' : 'Create';
   };
   app.querySelectorAll('input[name="np-kind"]').forEach(r => r.addEventListener('change', sync));
@@ -10564,7 +10573,10 @@ async function submitNewProject() {
     // Only the channel is asked for: the name, the video name and the
     // schedule are worked out from the channel on the setup page, where
     // they can be changed before anything else is written.
+    // Left blank, the project takes the channel's name once setup has read
+    // it; until then the folder is called after the handle.
     const handle = (body.channel_handle.match(/@([\w.-]+)/) || [, body.channel_handle.replace(/^@/, '')])[1];
+    body.name_from_channel = !body.name;
     body.name = body.name || handle;
     body.episode_label = 'Video';
     delete body.schedule_anchor_date; delete body.schedule_days;
@@ -11129,11 +11141,17 @@ function renderAnalyticsTab() {
       <button id="analytics-refresh-btn" type="button" onclick="refreshAnalytics()">Refresh</button>
     </div>
     <div id="analytics-refresh-error"></div>
-    ${hasData ? numbersTilesHtml(sm, a.videos) + numbersTalesHtml(sm) + numbersGroupsHtml(sm) : ''}
-    ${dailyTrend.length ? analyticsTrendHtml(dailyTrend) : ''}
+    ${hasData ? numbersTilesHtml(sm, a.videos) : ''}
+    ${dailyTrend.length ? numbersDailyHtml(a) : ''}
+    ${hasData ? numbersTalesHtml(sm)
+      + '<div class="nb-charts">' + nbChartCard('age', 'First 30 days', `Views so far, by day since upload. Each gridline is ten times the one below. The newest ${esc(videoLabel())} is in bold.`)
+      + nbChartCard('scatter', 'Stay rate and views', `One dot per ${esc(videoLabel())} with ${NUMBERS_FEW_VIEWS} or more views. Dashed lines are the medians.`)
+      + nbChartCard('bynumber', 'Stay rate over time', `Dots are single ${esc(videoLabel(true))}; the line is the median of each 7 in a row.`)
+      + '</div>' + numbersGroupsHtml(sm) : ''}
     ${hasData ? analyticsAiReviewHtml(a.ai_review, hasData) : ''}
-    <p class="nb-note">Views, likes and comments are live. Stay rate, the first-days figures and the trend come from YouTube's reports, 1 to 3 days behind.
+    <p class="nb-note">Views, likes and comments are live. Stay rate, the first-days figures and the charts come from YouTube's reports, 1 to 3 days behind.
       <span class="mf-help" title="Live counts match Studio to the minute. Reports are YouTube's day-by-day figures; the last 3 days can still change. The two are never added together.">?</span></p>`;
+  drawNumbersCharts();
 }
 
 // One click handler for the page instead of an onclick per row: the list
@@ -11173,445 +11191,292 @@ async function taleWantMissing(t) {
   }
 }
 
-// Resolves whatever period the trend chart's own controls currently show
-// (falling back to "last 7 days ending today" if the trend card hasn't
-// been rendered/seeded yet, e.g. before any data exists at all) -- this
-// is the range "Get data for this period" targets. Function declarations
-// (addDaysToDate/monthWindow, defined further down) are hoisted, so the
-// forward reference here is fine.
-function currentTrendPeriodRange(letter) {
-  // Thin wrapper over analyticsPeriodWindow (defined further down, hoisted)
-  // -- that function already computes any letter's window from state, this
-  // just gives it a sensible fallback dailyTrend (only used by its unreachable
-  // 'custom' branch) and defaults to Period A.
-  return analyticsPeriodWindow(letter || 'A', (state.analytics || {}).daily_trend || []);
-}
+// ---- Charts (v1.10.0) ------------------------------------------------------
+// Four charts, each for a question the list can't answer at a glance: how
+// the channel does day by day, how a new Tale compares with the others at
+// the same age, whether views and staying go together, and whether staying
+// is going up. Plain SVG drawn at the width each chart actually gets
+// (measured once the page is written, again on resize), so the text keeps
+// its size on a phone instead of shrinking with a fixed viewBox. The
+// figures for a tap or hover show under the chart, not over it, so a
+// finger never covers them; a picked Tale has a button to open it.
+const NB_CHART_H = 220;
+const NB_PAD = { l: 42, r: 14, t: 12, b: 26 };
+const NB_PROVISIONAL_DAYS = 3;   // the feed's last days still change (youtube_analytics._TREND_REFETCH_TAIL_DAYS)
+const NB_DAY_SPANS = [[28, '28 days'], [90, '90 days'], [0, 'All']];
+const nbCharts = {};
 
-// Fetches one specific period's data on demand -- used only by the
-// comparison side's own NO DATA badge (letter='B'), which needs a way to
-// pull just that period without disturbing whatever's in the main From/To
-// range fields or Period A. The main Refresh/Load button (see
-// refreshAnalytics) has its own separate explicit-range path now.
-async function getTrendDataForPeriod(letter) {
-  const errEl = document.getElementById('analytics-refresh-error');
-  if (errEl) errEl.innerHTML = '';
-  try {
-    const { start, end } = currentTrendPeriodRange(letter);
-    const result = await api('POST', '/api/youtube/analytics-trend-range',
-      { project: state.project, start, end });
-    if (!state.analytics) state.analytics = { fetched_at: null, videos: [], correlation: {}, daily_trend: [], ai_review: null };
-    state.analytics.daily_trend = result.daily_trend;
-    renderAnalyticsTab();
-  } catch (e) {
-    if (errEl) errEl.innerHTML = `<pre>ERROR: ${esc(e.message)}</pre>`;
-  }
+function nbShort(v) {
+  if (v >= 1e6) return `${+(v / 1e6).toFixed(v < 1e7 ? 1 : 0)}M`;
+  if (v >= 1e3) return `${+(v / 1e3).toFixed(v < 1e4 ? 1 : 0)}k`;
+  return String(Math.round(v));
 }
-
-// Trend chart: daily_trend is real per-day channel-wide numbers straight
-// from the Analytics API (see youtube_analytics.fetch_daily_trend), up to
-// a year cached per Refresh -- all the period controls below only slice
-// that already-fetched array client-side, no extra network call per
-// adjustment. Plain inline SVG, no charting library (this app has no CDN
-// dependency anywhere else and shouldn't start now).
-//
-// Period A and Period B (the optional comparison) are always picked the
-// SAME way, at the SAME granularity -- a week compares against a week, a
-// month against a month, a year against a year (explicit direction
-// 2026-08-16: "if week 1 is chosen then we compare against week 2 ...
-// same for month"). Switching the period TYPE dropdown re-derives sane
-// defaults for both A and B at the new granularity.
-const ANALYTICS_MONTH_NAMES = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
-// Same window youtube_analytics._TREND_REFETCH_TAIL_DAYS re-fetches: the
-// Analytics API's per-day rows for roughly the last 3 days are partial and
-// still revise, and today never has a row at all.
-const ANALYTICS_PROVISIONAL_DAYS = 3;
-function analyticsDayIsProvisional(dateStr) {
-  return dateStr >= addDaysToDate(new Date().toISOString().slice(0, 10), -(ANALYTICS_PROVISIONAL_DAYS - 1));
-}
-
-function addDaysToDate(dateStr, n) {
+function nbDay(dateStr, weekday) {
   const d = new Date(dateStr + 'T00:00:00Z');
-  d.setUTCDate(d.getUTCDate() + n);
-  return d.toISOString().slice(0, 10);
+  return d.toLocaleDateString(undefined, { timeZone: 'UTC', day: 'numeric', month: 'short', ...(weekday ? { weekday: 'short' } : {}) });
+}
+function nbMedian(xs) {
+  const s = xs.filter(x => x != null).sort((a, b) => a - b);
+  if (!s.length) return null;
+  const m = s.length >> 1;
+  return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
+}
+// Rounds a maximum up to 1, 2 or 5 times a power of ten, for even ticks.
+function nbNice(max) {
+  const p = Math.pow(10, Math.floor(Math.log10(Math.max(max, 1e-9))));
+  return [1, 2, 5, 10].map(k => k * p).find(v => v >= max);
+}
+function nbLinear(d0, d1, r0, r1) { const k = (r1 - r0) / ((d1 - d0) || 1); return v => r0 + (v - d0) * k; }
+// Views are heavy-tailed (a few Tales hold most of them), so view axes are
+// logarithmic: every gridline is ten times the one below. The axis starts
+// at the power of ten under the smallest figure, so no room goes to values
+// nobody has.
+function nbLogFloor(values) {
+  const low = Math.min(...values.filter(v => v > 0), 1e12);
+  return low === 1e12 ? 1 : Math.pow(10, Math.floor(Math.log10(low)));
+}
+function nbLog(lo, max, r0, r1) {
+  const a = Math.log10(lo), b = Math.ceil(Math.log10(Math.max(max, lo * 10)) - 1e-9);
+  return v => r0 + ((Math.log10(Math.max(v, lo)) - a) / (b - a)) * (r1 - r0);
+}
+function nbLogTicks(lo, max) {
+  const out = [];
+  for (let v = lo; v <= Math.max(max, lo * 10) * 1.0001; v *= 10) out.push(v);
+  return out;
+}
+function nbGrid(W, ticks, y, fmt) {
+  return ticks.map(v => `<line class="nb-grid" x1="${NB_PAD.l}" x2="${W - NB_PAD.r}" y1="${y(v).toFixed(1)}" y2="${y(v).toFixed(1)}"/>
+    <text class="nb-axis" x="${NB_PAD.l - 6}" y="${(y(v) + 4).toFixed(1)}" text-anchor="end">${fmt(v)}</text>`).join('');
+}
+function nbXLabels(items) {
+  return items.map(([x, label, anchor]) => `<text class="nb-axis" x="${x.toFixed(1)}" y="${NB_CHART_H - 8}" text-anchor="${anchor || 'middle'}">${esc(label)}</text>`).join('');
+}
+function nbPath(pts) {
+  return pts.map((p, i) => `${i ? 'L' : 'M'}${p[0].toFixed(1)},${p[1].toFixed(1)}`).join('');
+}
+function nbOpenBtn(t) {
+  return t && t.number ? `<button type="button" class="nb-tip-open" data-nb-tale="${t.number}" data-nb-video="${esc(t.video_id || '')}">Open #${t.number}</button>` : '';
+}
+function nbTaleTip(t) {
+  // YouTube titles often start "Tale #17": the number is already shown.
+  const title = (t.title || '').replace(/^\s*\S+\s+#\d+\b[:.\s-]*/, '');
+  return `<span><strong>#${t.number || '?'}</strong> ${esc(title || t.title)}</span>
+    <span class="muted">${nbNum(t.views)} views${t.stay_rate != null ? ` &middot; ${nbPct(t.stay_rate)} stayed` : ''}</span>${nbOpenBtn(t)}`;
+}
+// Tales with a stay rate worth reading: under 30 views it swings on a
+// handful of people.
+function nbStayTales(sm) {
+  return (sm.tales || []).filter(t => t.stay_rate != null && (t.views || 0) >= NUMBERS_FEW_VIEWS);
 }
 
-function monthWindow(year, month) {
-  const start = `${year}-${month}-01`;
-  const lastDay = new Date(Date.UTC(parseInt(year, 10), parseInt(month, 10), 0)).getUTCDate();
-  return { start, end: `${year}-${month}-${String(lastDay).padStart(2, '0')}` };
-}
-
-// Simple (non-ISO) week-of-year: Week 1 = Jan 1-7, Week 2 = Jan 8-14, etc.
-// -- picked via a Year + Week-number dropdown pair (matching Month's own
-// Year+Month dropdown convention) rather than a raw date input, per
-// explicit direction 2026-08-16: "the old approach was better based on
-// the period type with dropdowns". The last week of a year is whatever's
-// left over (1-7 days), not padded into the next year.
-function weekWindow(year, weekNum) {
-  const start = addDaysToDate(`${year}-01-01`, (weekNum - 1) * 7);
-  return { start, end: addDaysToDate(start, 6) };
-}
-
-function weekNumberOfDate(dateStr) {
-  const jan1 = dateStr.slice(0, 4) + '-01-01';
-  const days = Math.round((new Date(dateStr + 'T00:00:00Z') - new Date(jan1 + 'T00:00:00Z')) / 86400000);
-  return Math.floor(days / 7) + 1;
-}
-
-function analyticsPeriodWindow(letter, dailyTrend) {
-  const type = state.analyticsPeriodType;
-  if (type === 'day') { const d = state[`analyticsDay${letter}`]; return { start: d, end: d }; }
-  if (type === 'week') return weekWindow(state[`analyticsWeek${letter}Year`], state[`analyticsWeek${letter}Num`]);
-  if (type === 'month') return monthWindow(state[`analyticsMonth${letter}Year`], state[`analyticsMonth${letter}Month`]);
-  if (type === 'year') { const y = state[`analyticsYear${letter}`]; return { start: `${y}-01-01`, end: `${y}-12-31` }; }
-  return { start: dailyTrend[0].date, end: dailyTrend[dailyTrend.length - 1].date };
-}
-
-// Steps a week backward one unit, handling year rollover (year/num are
-// numbers/strings as stored in state -- returns plain numbers).
-function _prevWeek(year, num) {
-  year = parseInt(year, 10);
-  num -= 1;
-  if (num < 1) { year -= 1; num = 52; }
-  return { year, num };
-}
-
-// Seeds default state for whichever period type is now active, for BOTH
-// A (most recent) and B (one unit earlier) -- only fills in values that
-// aren't already set, so switching back and forth doesn't clobber a
-// human's own picks.
-//
-// Period A defaults to the last FULLY cached week/month, not whatever
-// calendar period today happens to fall in -- "today"'s own calendar
-// week/month is very often mostly uncached (YouTube's Analytics API has
-// its own ~1-3 day processing lag for recent days on top of whatever's
-// simply in the future relative to the last Refresh), so defaulting to
-// it would land on a NO DATA view most of the time. Stepping back to the
-// last window that's fully <= maxDate means the chart actually has
-// something to show on first load.
-function seedAnalyticsPeriodDefaults(dailyTrend) {
-  // Anchor the default period on the last day that actually has data,
-  // and allow it to be a partial week/month. Stepping back to the last
-  // COMPLETE week (the old rule) opened a brand-new channel on a week
-  // before it existed -- a flat zero line -- while its only real days sat
-  // in the current, still-incomplete week just out of view.
-  const withData = dailyTrend.filter(d => (d.views || 0) + (d.likes || 0) + (d.comments || 0) + (d.subscribers_gained || 0) > 0);
-  const maxDate = (withData.length ? withData[withData.length - 1] : dailyTrend[dailyTrend.length - 1]).date;
-  const type = state.analyticsPeriodType;
-  if (type === 'day') {
-    // maxDate is by definition the last FULLY cached day already -- no
-    // stepping-back needed the way week/month need.
-    if (state.analyticsDayA === undefined) state.analyticsDayA = maxDate;
-    if (state.analyticsDayB === undefined) state.analyticsDayB = addDaysToDate(state.analyticsDayA, -1);
-  } else if (type === 'week') {
-    if (state.analyticsWeekAYear === undefined) {
-      state.analyticsWeekAYear = String(maxDate.slice(0, 4));
-      state.analyticsWeekANum = weekNumberOfDate(maxDate);
-    }
-    if (state.analyticsWeekBYear === undefined) {
-      const prev = _prevWeek(state.analyticsWeekAYear, state.analyticsWeekANum);
-      state.analyticsWeekBYear = String(prev.year);
-      state.analyticsWeekBNum = prev.num;
-    }
-  } else if (type === 'month') {
-    if (state.analyticsMonthAYear === undefined) {
-      state.analyticsMonthAYear = maxDate.slice(0, 4);
-      state.analyticsMonthAMonth = maxDate.slice(5, 7);
-    }
-    if (state.analyticsMonthBYear === undefined) {
-      let y = parseInt(state.analyticsMonthAYear, 10), m = parseInt(state.analyticsMonthAMonth, 10) - 1;
-      if (m < 1) { m = 12; y -= 1; }
-      state.analyticsMonthBYear = String(y);
-      state.analyticsMonthBMonth = String(m).padStart(2, '0');
-    }
-  } else if (type === 'year') {
-    if (state.analyticsYearA === undefined) state.analyticsYearA = maxDate.slice(0, 4);
-    if (state.analyticsYearB === undefined) state.analyticsYearB = String(parseInt(state.analyticsYearA, 10) - 1);
-  }
-}
-
-function analyticsTrendHtml(dailyTrend) {
-  dailyTrend = dailyTrend || [];
-  if (!dailyTrend.length) return '';
-  if (state.analyticsTrendMetric === undefined) state.analyticsTrendMetric = 'views';
-  if (state.analyticsPeriodType === undefined) state.analyticsPeriodType = 'week';
-  if (state.analyticsCompareEnabled === undefined) state.analyticsCompareEnabled = false;
-  if (state.analyticsChartType === undefined) state.analyticsChartType = 'line';
-  seedAnalyticsPeriodDefaults(dailyTrend);
-  const minDate = dailyTrend[0].date, maxDate = dailyTrend[dailyTrend.length - 1].date;
-  const today = new Date().toISOString().slice(0, 10);
+function nbChartCard(id, title, note, head, foot) {
   return `<section class="card nb-card">
-    <div class="nb-card-head"><h3>Trend</h3>
-      <details class="nb-range"><summary>Load other dates</summary>
-        <div class="nb-range-body">
-          <label>From <input type="date" id="analytics-range-from" min="${esc(minDate)}" max="${today}"></label>
-          <label>To <input type="date" id="analytics-range-to" min="${esc(minDate)}" max="${today}"></label>
-          <button type="button" id="analytics-range-btn" onclick="loadAnalyticsRange()">Load</button>
-        </div></details></div>
-    <div class="items-center gap-6 wrap mb-5 row">
-      <label class="w-auto">Metric
-        <select class="w-auto" onchange="state.analyticsTrendMetric=this.value; renderAnalyticsTrendChart();">
-          ${['views', 'likes', 'comments', 'subscribers_gained'].map(m =>
-            `<option value="${m}" ${m === state.analyticsTrendMetric ? 'selected' : ''}>${m.replace('_', ' ')}</option>`).join('')}
-        </select>
-      </label>
-      ${state.analyticsPeriodType !== 'day' ? `<label class="w-auto">Chart
-        <select class="w-auto" onchange="state.analyticsChartType=this.value; renderAnalyticsTrendChart();">
-          <option value="line" ${state.analyticsChartType === 'line' ? 'selected' : ''}>Line</option>
-          <option value="bar" ${state.analyticsChartType === 'bar' ? 'selected' : ''}>Bar</option>
-        </select>
-      </label>` : ''}
-      <label class="w-auto">Period type
-        <select class="w-auto" onchange="state.analyticsPeriodType=this.value; rerenderAnalyticsTrendCard();">
-          <option value="day" ${state.analyticsPeriodType === 'day' ? 'selected' : ''}>Day</option>
-          <option value="week" ${state.analyticsPeriodType === 'week' ? 'selected' : ''}>Week</option>
-          <option value="month" ${state.analyticsPeriodType === 'month' ? 'selected' : ''}>Month</option>
-          <option value="year" ${state.analyticsPeriodType === 'year' ? 'selected' : ''}>Year</option>
-        </select>
-      </label>
-      <span class="nb-note">${esc(minDate)} to ${esc(maxDate)}. The last ${ANALYTICS_PROVISIONAL_DAYS} days can still change.</span>
-    </div>
-    <div class="items-center gap-6 wrap mb-5 row">
-      ${analyticsPeriodPickerHtml('A', dailyTrend, minDate, maxDate)}
-      <label class="gap-3 w-auto row">
-        <input type="checkbox" class="w-auto" ${state.analyticsCompareEnabled ? 'checked' : ''}
-          onchange="state.analyticsCompareEnabled=this.checked; rerenderAnalyticsTrendCard();">
-        Compare with another ${esc(state.analyticsPeriodType)}
-      </label>
-      ${state.analyticsCompareEnabled ? analyticsPeriodPickerHtml('B', dailyTrend, minDate, maxDate) : ''}
-    </div>
-    <div id="analytics-trend-chart">${analyticsTrendChartSvg(dailyTrend)}</div>
-    ${analyticsSinceReportingHtml(dailyTrend)}
+    <div class="nb-card-head"><h3>${title}</h3>${head || ''}</div>
+    ${note ? `<p class="nb-note">${note}</p>` : ''}
+    <div class="nb-chart" data-nb-chart="${id}"></div>
+    <div class="nb-tip" data-nb-tip="${id}" aria-live="polite"></div>${foot || ''}
   </section>`;
 }
 
-// The chart above can only ever show YouTube's reporting feed, which has
-// no row for today and lags 1-3 days. This states exactly how much has
-// happened since the feed's last day, from the live counters: the
-// per-video live total minus the per-video reported total. Real views,
-// just not yet attributable to a day -- shown as its own figure, never
-// drawn onto the chart as if it were a day.
-function analyticsSinceReportingHtml(dailyTrend) {
+function numbersDailyHtml(a) {
+  const trend = a.daily_trend || [];
+  if (!trend.length) return '';
+  const span = state.numbersDays == null ? 28 : state.numbersDays;
+  const chips = NB_DAY_SPANS.map(([d, l]) => `<button type="button" class="chip" data-nb-days="${d}" aria-pressed="${d === span}">${l}</button>`).join('');
+  const today = new Date().toISOString().slice(0, 10);
+  const minDate = trend[0].date;
+  return nbChartCard('daily', 'Daily views', 'Bars are each day&rsquo;s views; the line is the 7-day average. Pale bars can still change.',
+    `<div class="nb-sorts" role="group" aria-label="Days shown">${chips}</div>`, `
+    ${nbSinceReportingHtml(trend)}
+    <details class="nb-range"><summary>Load other dates</summary>
+      <div class="nb-range-body">
+        <label>From <input type="date" id="analytics-range-from" min="${esc(minDate)}" max="${today}"></label>
+        <label>To <input type="date" id="analytics-range-to" min="${esc(minDate)}" max="${today}"></label>
+        <button type="button" id="analytics-range-btn" onclick="loadAnalyticsRange()">Load</button>
+      </div></details>`);
+}
+
+// The chart can only show YouTube's day-by-day feed, which ends 1 to 3
+// days back. The live counters already include what came after; that is
+// shown as its own figure, never drawn as if it were a day.
+function nbSinceReportingHtml(trend) {
   const videos = (state.analytics || {}).videos || [];
-  if (!videos.length || !dailyTrend.length) return '';
-  const sum = k => videos.reduce((t, v) => t + (v[k] || 0), 0);
-  const gap = { views: sum('views') - sum('views_reported'), likes: sum('likes') - sum('likes_reported'), comments: sum('comments') - sum('comments_reported') };
-  const reportingEnd = dailyTrend[dailyTrend.length - 1].date;
-  const liveCount = videos.filter(v => v.counts_source === 'live').length;
-  if (!liveCount) return `<div class="muted mt-4">Live counters not available yet -- Refresh to fetch them.</div>`;
-  const anyGap = gap.views || gap.likes || gap.comments;
-  return `<div class="mt-4">
-    <strong>Since reporting ended (${esc(reportingEnd)}):</strong>
-    ${anyGap ? `<strong>+${gap.views.toLocaleString()}</strong> views, <strong>+${gap.likes.toLocaleString()}</strong> likes, <strong>+${gap.comments.toLocaleString()}</strong> comments`
-             : 'nothing -- reporting has caught up with the live counters'}
-    <span class="mf-help" title="Live counts since the last reported day. YouTube hasn't put them on days yet, so the chart can't show them.">?</span>
-  </div>`;
+  if (!videos.some(v => v.counts_source === 'live')) return '';
+  const gap = videos.reduce((t, v) => t + (v.views || 0) - (v.views_reported || 0), 0);
+  if (gap <= 0) return '';
+  return `<p class="nb-note">+${nbNum(gap)} views since ${esc(nbDay(trend[trend.length - 1].date))}, not on a day yet.</p>`;
 }
 
-
-// One period's picker controls, labeled by which side it is (A/B) -- the
-// exact same control shape for both, since they must always be the same
-// granularity.
-function analyticsPeriodPickerHtml(letter, dailyTrend, minDate, maxDate) {
-  const type = state.analyticsPeriodType;
-  // "vs." instead of "Compare against" on B -- the checkbox right next to
-  // it ("Compare with another week/month/year") already says that; a
-  // second label repeating it was redundant (explicit direction
-  // 2026-08-16). Still needs SOME short label so the field isn't bare.
-  const label = letter === 'A' ? 'Period' : 'vs.';
-  if (type === 'day') {
-    return `<label class="w-auto">${label}
-      <input type="date" min="${minDate}" max="${maxDate}" value="${state[`analyticsDay${letter}`]}"
-        onchange="state.analyticsDay${letter}=this.value; renderAnalyticsTrendChart();">
-    </label>`;
-  }
-  if (type === 'week') {
-    const years = [...new Set(dailyTrend.map(d => d.date.slice(0, 4)))].sort();
-    const weekNums = Array.from({ length: 53 }, (_, i) => i + 1);
-    return `<label class="w-auto">${label}
-      <select class="w-auto" onchange="state.analyticsWeek${letter}Year=this.value; renderAnalyticsTrendChart();">
-        ${years.map(y => `<option value="${y}" ${y === state[`analyticsWeek${letter}Year`] ? 'selected' : ''}>${y}</option>`).join('')}
-      </select>
-      <select class="w-auto" onchange="state.analyticsWeek${letter}Num=parseInt(this.value,10); renderAnalyticsTrendChart();">
-        ${weekNums.map(w => `<option value="${w}" ${w === state[`analyticsWeek${letter}Num`] ? 'selected' : ''}>Week ${w}</option>`).join('')}
-      </select>
-    </label>`;
-  }
-  if (type === 'month') {
-    const years = [...new Set(dailyTrend.map(d => d.date.slice(0, 4)))].sort();
-    const months = ['01','02','03','04','05','06','07','08','09','10','11','12'];
-    return `<label class="w-auto">${label}
-      <select class="w-auto" onchange="state.analyticsMonth${letter}Year=this.value; renderAnalyticsTrendChart();">
-        ${years.map(y => `<option value="${y}" ${y === state[`analyticsMonth${letter}Year`] ? 'selected' : ''}>${y}</option>`).join('')}
-      </select>
-      <select class="w-auto" onchange="state.analyticsMonth${letter}Month=this.value; renderAnalyticsTrendChart();">
-        ${months.map((m, i) => `<option value="${m}" ${m === state[`analyticsMonth${letter}Month`] ? 'selected' : ''}>${ANALYTICS_MONTH_NAMES[i]}</option>`).join('')}
-      </select>
-    </label>`;
-  }
-  const years = [...new Set(dailyTrend.map(d => d.date.slice(0, 4)))].sort();
-  return `<label class="w-auto">${label}
-    <select class="w-auto" onchange="state.analyticsYear${letter}=this.value; renderAnalyticsTrendChart();">
-      ${years.map(y => `<option value="${y}" ${y === state[`analyticsYear${letter}`] ? 'selected' : ''}>${y}</option>`).join('')}
-    </select>
-  </label>`;
-}
-
-// Period type / compare toggle changed -- these change the whole controls
-// row's shape (different picker inputs), not just a value, so re-render
-// the entire trend card rather than a single element.
-function rerenderAnalyticsTrendCard() {
-  const dailyTrend = (state.analytics || {}).daily_trend || [];
-  const container = document.getElementById('analytics-tab-content');
-  const trendCard = container && container.querySelector('.card');
-  if (trendCard) trendCard.outerHTML = analyticsTrendHtml(dailyTrend);
-}
-
-function renderAnalyticsTrendChart() {
-  const el = document.getElementById('analytics-trend-chart');
-  if (el) el.innerHTML = analyticsTrendChartSvg((state.analytics || {}).daily_trend || []);
-}
-
-function analyticsDayChartHtml(dailyTrend, metric) {
-  const byDate = Object.fromEntries(dailyTrend.map(d => [d.date, d]));
-  const dayA = byDate[state.analyticsDayA];
-  const fmt = v => metric === 'engagement_rate' ? ((v || 0) * 100).toFixed(1) + '%' : (v || 0).toLocaleString();
-  if (!dayA) {
-    return `<div class="py-6">
-      <span class="badge badge-warn">NO DATA</span>
-      nothing cached for ${esc(state.analyticsDayA)} yet --
-      set From/To to that date above and click <strong>Load</strong>.
-    </div>`;
-  }
-  const dayB = state.analyticsCompareEnabled ? byDate[state.analyticsDayB] : null;
-  const maxV = Math.max(dayA[metric] || 0, (dayB && dayB[metric]) || 0, 1);
-  const bar = (label, day, color) => {
-    const v = day ? (day[metric] || 0) : 0;
-    const widthPct = day ? Math.max(2, (v / maxV) * 100) : 0;
-    return `<div class="my-4">
-      <div class="muted">${esc(label)}${day && analyticsDayIsProvisional(day.date) ? ' <span class="badge badge-warn" title="YouTube reporting still revises this day for up to 3 days">PROVISIONAL</span>' : ''}</div>
-      <div style="background:var(--border); border-radius:4px; height:22px; position:relative">
-        <div style="background:${color}; width:${widthPct}%; height:100%; border-radius:4px"></div>
-      </div>
-      <div>${day ? fmt(v) : 'no data cached'}</div>
-    </div>`;
-  };
-  const compareNote = state.analyticsCompareEnabled && !dayB
-    ? `<div class="mt-3">
-        <span class="badge badge-warn">NO DATA</span>
-        nothing cached for ${esc(state.analyticsDayB)} --
-        <button type="button" onclick="getTrendDataForPeriod('B')">Get data for this period</button>
-      </div>`
-    : '';
-  return `${bar(state.analyticsDayA, dayA, 'var(--accent)')}
-    ${state.analyticsCompareEnabled ? bar(state.analyticsDayB, dayB, 'var(--muted-fg, #999)') : ''}
-    ${compareNote}`;
-}
-
-function analyticsTrendChartSvg(dailyTrend) {
-  const metric = state.analyticsTrendMetric || 'views';
-  // Day is a single data point, not a line -- there's no shape to draw
-  // with one x-value, so it gets its own simple value/bar view rather
-  // than being forced through the line-chart logic below (which requires
-  // >=2 points).
-  if (state.analyticsPeriodType === 'day') return analyticsDayChartHtml(dailyTrend, metric);
-  const winA = analyticsPeriodWindow('A', dailyTrend);
-  const rawA = dailyTrend.filter(d => d.date >= winA.start && d.date <= winA.end);
-  if (rawA.length < 2) {
-    return `<div class="py-6">
-      <span class="badge badge-warn">NO DATA</span>
-      nothing cached for ${esc(winA.start)} to ${esc(winA.end)} yet --
-      set From/To to that range above and click <strong>Load</strong>.
-    </div>`;
-  }
-
-  let rawB = null, winB = null;
-  if (state.analyticsCompareEnabled) {
-    winB = analyticsPeriodWindow('B', dailyTrend);
-    rawB = dailyTrend.filter(d => d.date >= winB.start && d.date <= winB.end);
-  }
-  // Different-length calendar months (Jan=31, Feb=28) can't align 1:1 --
-  // truncate both to the shorter length so the overlay stays a clean
-  // point-for-point comparison by day-of-period rather than real date.
-  const n = rawB && rawB.length >= 2 ? Math.min(rawA.length, rawB.length) : rawA.length;
-  const pointsA = rawA.slice(0, n);
-  const valuesA = pointsA.map(p => p[metric] || 0);
-  const valuesB = (rawB && rawB.length >= 2) ? rawB.slice(0, n).map(p => p[metric] || 0) : null;
-
-  // Drawn at the phone's own width: scaled down from 720 its labels were
-  // 5px high.
-  const w = phoneLayout.matches ? Math.min(720, Math.max(280, document.documentElement.clientWidth - 82)) : 720, h = 180;
-  const maxV = Math.max(...valuesA, ...(valuesB || []), 1);
-  const axisLabels = [0, 0.5, 1].map(f => Math.round(maxV * f));
-  const padL = Math.max(28, 7 * String(maxV).length + 6);
-  const pad = 24;
-  const plotW = w - padL - pad;
-  const stepX = n > 1 ? plotW / (n - 1) : 0;
-  const yFor = v => h - pad - (v / maxV) * (h - pad * 2);
-  const toCoords = vals => vals.map((v, i) => `${(padL + i * stepX).toFixed(1)},${yFor(v).toFixed(1)}`).join(' ');
-  const totalA = valuesA.reduce((a, b) => a + b, 0);
-  const lineB = valuesB
-    ? `<polyline points="${toCoords(valuesB)}" fill="none" stroke="var(--muted-fg, #999)" stroke-width="2" stroke-dasharray="4 3"></polyline>`
-    : '';
-  // Explicit color-key legend -- without it, the solid vs. dashed lines
-  // have no on-chart explanation of which date range each one is, only a
-  // small parenthetical buried in the caption text below.
-  const legend = state.analyticsCompareEnabled
-    ? (valuesB
-        ? `<div class="gap-10 w-auto mb-3 text-sm row">
-            <span><span style="display:inline-block; width:14px; height:0; border-top:2px solid var(--accent); vertical-align:middle; margin-right:0.3rem"></span>${esc(winA.start)} to ${esc(winA.end)}</span>
-            <span class="text-muted"><span style="display:inline-block; width:14px; height:0; border-top:2px dashed var(--muted-fg,#999); vertical-align:middle; margin-right:0.3rem"></span>${esc(winB.start)} to ${esc(winB.end)}</span>
-          </div>`
-        : `<div class="mb-3">
-            <span class="badge badge-warn">NO DATA</span>
-            nothing cached for the comparison period (${esc(winB.start)} to ${esc(winB.end)}) yet --
-            <button type="button" onclick="getTrendDataForPeriod('B')">Get data for this period</button>
-          </div>`)
-    : '';
-  const compareNote = valuesB
-    ? ` <span class="text-muted">-- comparison total ${valuesB.reduce((a, b) => a + b, 0).toLocaleString()}</span>`
-    : '';
-  const gridlines = axisLabels.map(v => {
-    const y = yFor(v);
-    return `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${w - pad}" y2="${y.toFixed(1)}" stroke="var(--border)" stroke-width="1" stroke-dasharray="2 2"></line>` +
-      `<text x="${padL - 6}" y="${y.toFixed(1)}" text-anchor="end" dominant-baseline="middle" font-size="10" fill="var(--muted-fg,#888)">${v.toLocaleString()}</text>`;
+function nbDrawDaily(W) {
+  const all = ((state.analytics || {}).daily_trend || []).slice().sort((x, y) => x.date < y.date ? -1 : 1);
+  const span = state.numbersDays == null ? 28 : state.numbersDays;
+  const rows = all.map((r, i) => {
+    const win = all.slice(Math.max(0, i - 6), i + 1);
+    return { date: r.date, views: r.views || 0, avg: i >= 6 ? win.reduce((t, x) => t + (x.views || 0), 0) / 7 : null };
+  }).slice(span ? -span : 0);
+  if (!rows.length) return null;
+  const lastProv = new Date(Date.now() - (NB_PROVISIONAL_DAYS - 1) * 864e5).toISOString().slice(0, 10);
+  const top = nbNice(Math.max(...rows.map(r => Math.max(r.views, r.avg || 0)), 1));
+  const y = nbLinear(0, top, NB_CHART_H - NB_PAD.b, NB_PAD.t);
+  const band = (W - NB_PAD.l - NB_PAD.r) / rows.length;
+  const gap = band > 5 ? 2 : 0;
+  const cx = i => NB_PAD.l + band * (i + 0.5);
+  const bars = rows.map((r, i) => {
+    const h = Math.max(0, y(0) - y(r.views));
+    return `<rect class="nb-bar${r.date >= lastProv ? ' is-prov' : ''}" x="${(cx(i) - band / 2 + gap / 2).toFixed(1)}" y="${(y(0) - h).toFixed(1)}" width="${Math.max(band - gap, 1).toFixed(1)}" height="${h.toFixed(1)}" rx="${band > 8 ? 2 : 0}"/>`;
   }).join('');
-  // Full-height invisible hit-column per day (not a small circle sitting
-  // right on the line) -- hovering anywhere above/below a given day still
-  // shows that day's tooltip (both series' values when comparing).
-  const hoverCols = valuesA.map((v, i) => {
-    const x = padL + i * stepX;
-    const colW = n > 1 ? plotW / (n - 1) : plotW;
-    const bLine = valuesB ? ` | vs ${esc(rawB[i].date)}: ${valuesB[i].toLocaleString()}` : '';
-    return `<rect x="${(x - colW / 2).toFixed(1)}" y="${pad}" width="${colW.toFixed(1)}" height="${h - pad * 2}" fill="transparent" stroke="none">` +
-      `<title>${esc(pointsA[i].date)}: ${v.toLocaleString()} ${esc(metric.replace('_', ' '))}${bLine}</title></rect>`;
-  }).join('');
-  // Bar mode: grouped bars (A solid, B muted) per day instead of lines --
-  // reads better than overlapping lines when comparing two short discrete
-  // periods (e.g. week vs week) where each individual day's value matters
-  // more than the overall shape.
-  const colW = n > 1 ? plotW / (n - 1) : plotW;
-  const barW = valuesB ? colW * 0.38 : colW * 0.6;
-  const seriesShape = state.analyticsChartType === 'bar'
-    ? (valuesA.map((v, i) => {
-        const x = padL + i * stepX;
-        const barH = (v / maxV) * (h - pad * 2);
-        return `<rect x="${(x - barW - 1).toFixed(1)}" y="${(h - pad - barH).toFixed(1)}" width="${barW.toFixed(1)}" height="${barH.toFixed(1)}" fill="var(--accent)"></rect>`;
-      }).join('') +
-      (valuesB ? valuesB.map((v, i) => {
-        const x = padL + i * stepX;
-        const barH = (v / maxV) * (h - pad * 2);
-        return `<rect x="${(x + 1).toFixed(1)}" y="${(h - pad - barH).toFixed(1)}" width="${barW.toFixed(1)}" height="${barH.toFixed(1)}" fill="var(--muted-fg,#999)"></rect>`;
-      }).join('') : ''))
-    : `${lineB}<polyline points="${toCoords(valuesA)}" fill="none" stroke="var(--accent)" stroke-width="2"></polyline>`;
-  return `${legend}
-  <svg viewBox="0 0 ${w} ${h}" style="width:100%; max-width:${w}px; height:auto">
-    ${gridlines}
-    ${seriesShape}
-    ${hoverCols}
-  </svg>
-  <div class="muted">${totalA.toLocaleString()} ${esc(metric.replace('_', ' '))} in this period per YouTube's reporting feed, peak day ${Math.max(...valuesA).toLocaleString()}${compareNote} -- tap or hover a day's column for its exact value</div>`;
+  const avgPts = rows.map((r, i) => r.avg == null ? null : [cx(i), y(r.avg)]).filter(Boolean);
+  const ticks = [0, top / 2, top];
+  const svg = `${nbGrid(W, ticks, y, nbShort)}${bars}
+    ${avgPts.length > 1 ? `<path class="nb-line-fg" d="${nbPath(avgPts)}"/>` : ''}
+    ${nbXLabels([[cx(0), nbDay(rows[0].date), 'start'], [cx(rows.length - 1), nbDay(rows[rows.length - 1].date), 'end']])}`;
+  const points = rows.map((r, i) => ({ x: cx(i), y: y(r.views),
+    tip: `<span><strong>${esc(nbDay(r.date, true))}</strong> ${nbNum(r.views)} views</span><span class="muted">${r.avg != null ? `7-day average ${nbNum(r.avg)}` : ''}${r.date >= lastProv ? ' &middot; can still change' : ''}</span>` }));
+  return { svg, points, mode: 'x', label: `Daily views, ${rows.length} days`, hint: 'Tap a bar for its day.' };
 }
+
+function nbDrawAge(W) {
+  const sm = (state.analytics || {}).summary || {};
+  const tales = (sm.tales || []).filter(t => (t.views_curve || []).length);
+  if (tales.length < 2) return null;
+  const days = Math.max(...tales.map(t => t.views_curve.length));
+  const median = [];
+  for (let i = 0; i < days; i++) {
+    const vals = tales.filter(t => t.views_curve.length > i).map(t => t.views_curve[i]);
+    median.push(vals.length >= (sm.min_group_size || 5) ? { v: nbMedian(vals), n: vals.length } : null);
+  }
+  const newest = tales.filter(t => t.views_curve.length >= 2).sort((p, q) => (p.published || '') < (q.published || '') ? 1 : -1)[0];
+  const max = Math.max(...tales.map(t => t.views_curve[t.views_curve.length - 1]), 1);
+  const lo = nbLogFloor(tales.map(t => t.views_curve[0]));
+  const x = nbLinear(1, Math.max(days, 2), NB_PAD.l, W - NB_PAD.r - 34);
+  const y = nbLog(lo, max, NB_CHART_H - NB_PAD.b, NB_PAD.t);
+  const line = c => nbPath(c.map((v, i) => [x(i + 1), y(v)]));
+  const others = tales.filter(t => t !== newest).map(t => `<path class="nb-line-faint" d="${line(t.views_curve)}"/>`).join('');
+  const medPts = median.map((m, i) => m && [x(i + 1), y(m.v)]).filter(Boolean);
+  // Direct labels at each line's end, nudged apart when they would touch.
+  let labels = '';
+  const ends = [];
+  if (medPts.length > 1) ends.push({ x: medPts[medPts.length - 1][0], y: medPts[medPts.length - 1][1], text: 'Median', cls: 'nb-label-accent' });
+  if (newest) ends.push({ x: x(newest.views_curve.length), y: y(newest.views_curve[newest.views_curve.length - 1]), text: `#${newest.number || '?'}`, cls: 'nb-label' });
+  if (ends.length === 2 && Math.abs(ends[0].y - ends[1].y) < 14) {
+    const up = ends[0].y <= ends[1].y ? 0 : 1;
+    ends[up].y -= 7; ends[1 - up].y += 7;
+  }
+  ends.forEach(e => { labels += `<text class="${e.cls}" x="${(e.x + 5).toFixed(1)}" y="${(e.y + 4).toFixed(1)}">${esc(e.text)}</text>`; });
+  const dayTicks = [1, 10, 20, 30].filter(d => d <= days);
+  const svg = `${nbGrid(W, nbLogTicks(lo, max), y, nbShort)}${others}
+    ${medPts.length > 1 ? `<path class="nb-line-accent" d="${nbPath(medPts)}"/>` : ''}
+    ${newest ? `<path class="nb-line-fg" d="${line(newest.views_curve)}"/>` : ''}${labels}
+    ${nbXLabels(dayTicks.map((d, i) => [x(d), `day ${d}`, i ? 'middle' : 'start']))}`;
+  const points = Array.from({ length: days }, (_, i) => {
+    const m = median[i], nv = newest && newest.views_curve[i];
+    return { x: x(i + 1), y: m ? y(m.v) : NB_PAD.t,
+      tip: `<span><strong>Day ${i + 1}</strong>${m ? ` median ${nbNum(m.v)} views` : ''}</span>
+        <span class="muted">${newest && nv != null ? `#${newest.number || '?'}: ${nbNum(nv)}` : ''}${m ? ` &middot; ${m.n} ${esc(videoLabel(true))} this old` : ''}</span>${newest && nv != null ? nbOpenBtn(newest) : ''}` };
+  });
+  return { svg, points, mode: 'x', label: `Views by day since upload for ${tales.length} ${videoLabel(true)}`, hint: 'Tap a day for its figures.' };
+}
+
+function nbStayAxis(tales) {
+  const top = Math.min(1, nbNice(Math.max(...tales.map(t => t.stay_rate), 0.1)));
+  return { top, ticks: [0, top / 2, top], y: nbLinear(0, top, NB_CHART_H - NB_PAD.b, NB_PAD.t) };
+}
+
+function nbDrawScatter(W) {
+  const tales = nbStayTales((state.analytics || {}).summary || {});
+  if (tales.length < 3) return null;
+  const maxV = Math.max(...tales.map(t => t.views));
+  const lo = nbLogFloor(tales.map(t => t.views));
+  const x = nbLog(lo, maxV, NB_PAD.l + 6, W - NB_PAD.r - 6);
+  const { ticks, y } = nbStayAxis(tales);
+  const mv = nbMedian(tales.map(t => t.views)), ms = nbMedian(tales.map(t => t.stay_rate));
+  const xTicks = nbLogTicks(lo, maxV);
+  const dots = tales.map(t => `<circle class="nb-dot" cx="${x(t.views).toFixed(1)}" cy="${y(t.stay_rate).toFixed(1)}" r="4.5"/>`).join('');
+  const svg = `${nbGrid(W, ticks, y, v => `${Math.round(v * 100)}%`)}
+    <line class="nb-median" x1="${x(mv).toFixed(1)}" x2="${x(mv).toFixed(1)}" y1="${NB_PAD.t}" y2="${NB_CHART_H - NB_PAD.b}"/>
+    <line class="nb-median" x1="${NB_PAD.l}" x2="${W - NB_PAD.r}" y1="${y(ms).toFixed(1)}" y2="${y(ms).toFixed(1)}"/>
+    ${dots}${nbXLabels(xTicks.map(v => [x(v), `${nbShort(v)} views`, 'middle']).slice(-4))}`;
+  const points = tales.map(t => ({ x: x(t.views), y: y(t.stay_rate), tip: nbTaleTip(t) }));
+  return { svg, points, mode: 'xy', label: `Stay rate against views for ${tales.length} ${videoLabel(true)}`, hint: 'Tap a dot for its ' + esc(videoLabel()) + '.' };
+}
+
+function nbDrawByNumber(W) {
+  const tales = nbStayTales((state.analytics || {}).summary || {}).filter(t => t.number).sort((p, q) => p.number - q.number);
+  if (tales.length < 3) return null;
+  const x = nbLinear(tales[0].number, tales[tales.length - 1].number, NB_PAD.l + 4, W - NB_PAD.r - 4);
+  const { ticks, y } = nbStayAxis(tales);
+  // Median of each run of 7 in a row, drawn once a full run exists.
+  const roll = tales.map((t, i) => i >= 6 ? [x(t.number), y(nbMedian(tales.slice(i - 6, i + 1).map(r => r.stay_rate)))] : null).filter(Boolean);
+  const dots = tales.map(t => `<circle class="nb-dot-faint" cx="${x(t.number).toFixed(1)}" cy="${y(t.stay_rate).toFixed(1)}" r="3.5"/>`).join('');
+  const first = tales[0].number, last = tales[tales.length - 1].number;
+  const svg = `${nbGrid(W, ticks, y, v => `${Math.round(v * 100)}%`)}${dots}
+    ${roll.length > 1 ? `<path class="nb-line-accent" d="${nbPath(roll)}"/>` : ''}
+    ${nbXLabels([[x(first), `#${first}`, 'start'], [x(last), `#${last}`, 'end']])}`;
+  const points = tales.map(t => ({ x: x(t.number), y: y(t.stay_rate), tip: nbTaleTip(t) }));
+  return { svg, points, mode: 'xy', label: `Stay rate by number for ${tales.length} ${videoLabel(true)}`, hint: 'Tap a dot for its ' + esc(videoLabel()) + '.' };
+}
+
+const NB_DRAW = { daily: nbDrawDaily, age: nbDrawAge, scatter: nbDrawScatter, bynumber: nbDrawByNumber };
+
+function drawNumbersCharts() {
+  document.querySelectorAll('[data-nb-chart]').forEach(el => {
+    const id = el.dataset.nbChart;
+    const W = Math.max(Math.floor(el.clientWidth), 240);
+    const chart = NB_DRAW[id](W);
+    const tip = document.querySelector(`[data-nb-tip="${id}"]`);
+    if (!chart) {
+      el.innerHTML = `<p class="nb-note">Not enough ${esc(videoLabel(true))} with figures yet.</p>`;
+      if (tip) tip.innerHTML = '';
+      delete nbCharts[id];
+      return;
+    }
+    nbCharts[id] = { ...chart, W };
+    el.innerHTML = `<svg viewBox="0 0 ${W} ${NB_CHART_H}" width="${W}" height="${NB_CHART_H}" role="img" aria-label="${esc(chart.label)}">${chart.svg}<g class="nb-mark"></g></svg>`;
+    if (tip) tip.innerHTML = `<span class="muted">${chart.hint}</span>`;
+  });
+}
+
+// Nearest bar or day across (mode x), or nearest dot within reach (mode
+// xy). The reach is generous because the dot is under a finger.
+function nbPick(el, ev) {
+  const id = el.dataset.nbChart, chart = nbCharts[id];
+  if (!chart) return;
+  const box = el.querySelector('svg').getBoundingClientRect();
+  const px = (ev.clientX - box.left) * chart.W / box.width, py = (ev.clientY - box.top) * NB_CHART_H / box.height;
+  let best = null, bestD = Infinity;
+  chart.points.forEach(p => {
+    const d = chart.mode === 'x' ? Math.abs(p.x - px) : Math.hypot(p.x - px, p.y - py);
+    if (d < bestD) { best = p; bestD = d; }
+  });
+  if (chart.mode === 'xy' && bestD > 28) best = null;
+  const mark = el.querySelector('.nb-mark'), tip = document.querySelector(`[data-nb-tip="${id}"]`);
+  if (!best) { mark.innerHTML = ''; if (tip) tip.innerHTML = `<span class="muted">${chart.hint}</span>`; return; }
+  mark.innerHTML = chart.mode === 'x'
+    ? `<line class="nb-cross" x1="${best.x.toFixed(1)}" x2="${best.x.toFixed(1)}" y1="${NB_PAD.t}" y2="${NB_CHART_H - NB_PAD.b}"/>`
+    : `<circle class="nb-ring" cx="${best.x.toFixed(1)}" cy="${best.y.toFixed(1)}" r="8"/>`;
+  if (tip) tip.innerHTML = best.tip;
+}
+
+document.addEventListener('pointermove', ev => {
+  if (ev.pointerType !== 'mouse') return;
+  const el = ev.target.closest && ev.target.closest('[data-nb-chart]');
+  if (el) nbPick(el, ev);
+});
+document.addEventListener('click', ev => {
+  const el = ev.target.closest('[data-nb-chart]');
+  if (el) { nbPick(el, ev); return; }
+  const span = ev.target.closest('[data-nb-days]');
+  if (span && span.closest('#analytics-tab-content')) {
+    state.numbersDays = Number(span.dataset.nbDays);
+    span.parentElement.querySelectorAll('[data-nb-days]').forEach(c => c.setAttribute('aria-pressed', c === span));
+    drawNumbersCharts();
+  }
+});
+let nbResizeTimer = null;
+window.addEventListener('resize', () => {
+  clearTimeout(nbResizeTimer);
+  nbResizeTimer = setTimeout(() => { if (document.querySelector('[data-nb-chart]')) drawNumbersCharts(); }, 150);
+});
 
 function analyticsAiReviewHtml(review, hasData) {
   return `<section class="card nb-card">

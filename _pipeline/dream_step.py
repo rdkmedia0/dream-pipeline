@@ -7263,6 +7263,15 @@ def infer_channel_settings(entries, tz_name="Europe/Zurich", today=None, now=Non
     return {"fields": out, "why": why, "timezone": tz_name}
 
 
+def set_name_from_channel(on):
+    """Whether Set up from the channel names the project after the channel:
+    off once someone typed a name of their own."""
+    path = DATA_DIR / "youtube" / "upload_template.json"
+    template = load_json(path, {})
+    template["name_from_channel"] = bool(on)
+    path.write_text(json.dumps(template, indent=2), encoding="utf-8")
+
+
 def channel_setup_proposal():
     """What Set up from the channel would write, from what is already here:
     the imported videos, the channel's name, and a premise drafted
@@ -7276,10 +7285,14 @@ def channel_setup_proposal():
     inferred = infer_channel_settings(imported, sched.get("timezone") or "Europe/Zurich")
     channel = load_json(youtube_dir / "channel.json", {})
     draft = load_json(youtube_dir / "channel_setup.json", {})
-    name_ok = channel.get("title") and re.fullmatch(r"[\w .-]+", channel["title"]) and channel["title"] != PROJECT_DIR.name
-    inferred["fields"]["name"] = channel["title"].strip() if name_ok else PROJECT_DIR.name
+    title = (channel.get("title") or "").strip()
+    from_channel = template.get("name_from_channel", True)
+    name_ok = from_channel and title and re.fullmatch(r"[\w .-]+", title)
+    inferred["fields"]["name"] = title if name_ok else PROJECT_DIR.name
     inferred["why"]["name"] = ("The channel's name on YouTube" if name_ok
-                               else "This project's name" + (" (the channel's name can't be a folder name)" if channel.get("title") else ""))
+                               else "The name you gave it" if not from_channel
+                               else "The channel's name can't be a folder name" if title
+                               else "The channel's name comes in with the videos")
     return {**inferred, "channel": template.get("channel_handle"), "imported": len(imported),
             "kind": template.get("kind", "make"), "credit_dream_pipeline": bool(template.get("credit_dream_pipeline")),
             "draft": draft or None}

@@ -425,6 +425,20 @@ def early_window_figures(day_rows, published, today):
                 engaged += int(r.get("engagedViews") or 0)
         out[f"views_d{n}"] = views
         out[f"stay_d{n}"] = stay_rate(engaged, views) if has_engaged else None
+    # Running total of views on each day since upload, for the same-age
+    # chart: day 1 is the upload day. Only days the feed has finished with,
+    # so a curve never dips when a late day's figures come in.
+    per_day = {}
+    for r in day_rows:
+        d = _to_date(r.get("day"))
+        if d is not None and d >= published:
+            per_day[(d - published).days] = int(r.get("views") or 0)
+    days = min(max(EARLY_WINDOWS), (reported_through - published).days + 1)
+    total, curve = 0, []
+    for i in range(max(days, 0)):
+        total += per_day.get(i, 0)
+        curve.append(total)
+    out["views_curve"] = curve
     return out
 
 
@@ -463,8 +477,8 @@ def fetch_early_figures(analytics_client, videos, previous_videos, today=None):
         if not published:
             continue
         old = previous.get(v["video_id"]) or {}
-        if old.get("early_final") and all(k in old for k in keys):
-            v.update({k: old[k] for k in keys}, early_final=True)
+        if old.get("early_final") and all(k in old for k in keys + ["views_curve"]):
+            v.update({k: old[k] for k in keys + ["views_curve"]}, early_final=True)
             continue
         rows = _query_early_days(analytics_client, v["video_id"], published, today)
         v.update(early_window_figures(rows, published, today))
@@ -517,6 +531,7 @@ def build_numbers_summary(videos, video_id_to_number, video_id_to_workflow, toda
             "comments": v.get("comments") or 0,
             "stay_rate": v.get("stay_rate"),
             **{f"{k}_d{n}": v.get(f"{k}_d{n}") for n in EARLY_WINDOWS for k in ("views", "stay")},
+            "views_curve": v.get("views_curve") or [],
         })
 
     def stats(rows):
