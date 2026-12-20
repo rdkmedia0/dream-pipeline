@@ -7,7 +7,8 @@
    Served by web_ui.py's /static/ route, re-read from disk per request. */
 :root {
   color-scheme: light dark;
-  --accent: #4a90e2; --accent-fg: #ffffff; --accent-soft: #4a90e21f;
+  /* 1.6.0: darker, so white text on a blue button reads (5.2:1, was 3.3:1). */
+  --accent: #2f6db5; --accent-fg: #ffffff; --accent-soft: #2f6db51f;
   --success: #2f9e59; --danger: #d64545; --warning: #d99a2b;
   --bg: #f6f7f9; --fg: #16181d; --card-bg: #ffffff; --field-bg: #ffffff;
   --border: #d9dce2; --border-soft: #e8eaed; --muted-fg: #6b7280;
@@ -17,6 +18,7 @@
 }
 @media (prefers-color-scheme: dark) {
   :root {
+    --accent: #5b9be6; --accent-fg: #0d1420; --accent-soft: #5b9be626;
     --bg: #14161a; --fg: #e8e9ec; --card-bg: #1d2025; --field-bg: #1a1d22;
     --border: #33373f; --border-soft: #282c33; --muted-fg: #9aa0ab;
     --shadow: 0 1px 2px rgba(0,0,0,0.3), 0 1px 3px rgba(0,0,0,0.25);

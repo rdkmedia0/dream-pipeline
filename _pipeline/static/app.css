@@ -1109,3 +1109,249 @@ button, .video-item, .mf-help { -webkit-user-select: none; user-select: none; }
   .player-fs-feedback textarea { font-size: 16px; }
   .player-fs-wrap:is(:fullscreen, .is-full) .player-status-overlay { top: 5rem; }
 }
+
+/* ---- The Tales layout (v1.6.0) -----------------------------------------
+   Four places in a rail on the left (a bar at the bottom on a phone),
+   Tales as a list beside one Tale's page. Manage and the side panel are
+   the classic layout (More > Classic layout), which none of this touches:
+   every rule here is under body.new-shell or the new elements. */
+#main-nav:empty, body:not(.new-shell) #main-nav { display: none; }
+body.new-shell #sidebar-tabs { display: none !important; }
+body.new-shell .header-tools { display: none; }
+body.new-shell:not(.chat-open) .sidebar { display: none; }
+.nav-item {
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px;
+  border: 0; background: none; box-shadow: none; color: var(--muted-fg); font-size: 12px; font-weight: 500; padding: 6px 0;
+}
+.nav-item[aria-current="page"], .nav-item[aria-pressed="true"] { color: var(--accent); font-weight: 650; }
+@media (hover: hover) and (pointer: fine) { .nav-item:hover { background: var(--border-soft); color: var(--fg); } }
+.nav-gap { flex: 1 1 auto; }
+.nav-mark { width: 30px; height: 30px; border-radius: 9px; background: var(--accent); margin-bottom: 12px; flex: none; }
+@media (min-width: 901px) {
+  body.new-shell { padding-left: calc(84px + 1.5rem); }
+  body.new-shell .app-header h1::before { display: none; }
+  #main-nav {
+    position: fixed; left: 0; top: 0; bottom: 0; width: 84px; z-index: 40;
+    display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 14px 0;
+    background: var(--card-bg); border-right: 1px solid var(--border);
+  }
+  .nav-item { width: 68px; min-height: 56px; border-radius: 12px; }
+  .nav-item[aria-current="page"], .nav-item[aria-pressed="true"] { background: var(--accent-soft); }
+}
+
+/* More: a menu by its button, a sheet over the bar on a phone. */
+.more-menu {
+  position: fixed; z-index: 70; min-width: 250px; padding: 6px; display: flex; flex-direction: column;
+  background: var(--card-bg); border: 1px solid var(--border); border-radius: 12px; box-shadow: var(--shadow-md);
+  transform-origin: bottom left; animation: more-in 160ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+.more-menu button {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 1px; width: 100%; min-height: 44px; padding: 8px 12px;
+  border: 0; border-radius: 8px; background: none; box-shadow: none; color: var(--fg); text-align: left; font-size: 14px; font-weight: 600;
+}
+@media (hover: hover) and (pointer: fine) { .more-menu button:hover { background: var(--border-soft); } }
+.more-hint { font-size: 12px; font-weight: 400; color: var(--muted-fg); }
+.more-menu hr { border: 0; border-top: 1px solid var(--border-soft); margin: 4px 6px; }
+@keyframes more-in { from { opacity: 0; transform: scale(0.97); } }
+
+/* The other places (Numbers, Publish, Creative rules, Help): one card. */
+.place-card { margin-top: 0; }
+.place-title { font-size: 1.4rem; font-weight: 700; letter-spacing: -0.01em; margin: 0 0 1rem; }
+
+/* ---- Tales ---- */
+.tales { display: grid; grid-template-columns: minmax(300px, 380px) minmax(0, 1fr); gap: 1.5rem; align-items: start; }
+.tales-list {
+  position: sticky; top: 5.25rem; max-height: calc(100vh - 6rem); display: flex; flex-direction: column;
+  background: var(--card-bg); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow); overflow: hidden;
+}
+.tl-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; padding: 16px 16px 10px; }
+.tl-head h2 { margin: 0; font-size: 1.4rem; font-weight: 700; letter-spacing: -0.01em; }
+.tl-head .muted { font-size: 13px; }
+.tl-search {
+  display: flex; align-items: center; gap: 8px; margin: 0 12px; padding: 0 10px; width: auto;
+  border: 1px solid var(--border); border-radius: 10px; background: var(--field-bg); color: var(--muted-fg);
+}
+.tl-search:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.tl-search input, .tl-search input:focus { border: 0; box-shadow: none; margin: 0; padding: 0.55rem 0; background: transparent; }
+.tl-filters { display: flex; gap: 6px; padding: 10px 12px; overflow-x: auto; scrollbar-width: none; flex: none; }
+.tl-filters::-webkit-scrollbar { display: none; }
+.chip {
+  flex: none; min-height: 32px; padding: 0 12px; border-radius: 999px; box-shadow: none;
+  border: 1px solid var(--border); background: var(--card-bg); color: var(--fg); font-size: 13px; font-weight: 600;
+}
+.chip[aria-pressed="true"] { background: var(--fg); border-color: var(--fg); color: var(--bg); }
+@media (hover: hover) and (pointer: fine) { .chip[aria-pressed="false"]:hover { background: var(--border-soft); } }
+.chip-n { font-weight: 500; opacity: 0.7; font-variant-numeric: tabular-nums; }
+.tl-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 0 8px 16px; }
+.tl-pad { padding: 12px 8px; }
+.tl-section { margin: 14px 8px 6px; font-size: 12px; font-weight: 650; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted-fg); }
+.tl-section-row { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; padding-right: 8px; }
+.tl-section-row > .muted { font-size: 12px; text-align: right; }
+.tl-need, .tl-row {
+  width: 100%; display: flex; align-items: center; gap: 12px; padding: 8px; min-height: 44px;
+  border: 0; border-radius: 10px; background: none; box-shadow: none; color: var(--fg); text-align: left; font-weight: 400;
+}
+.tl-row { min-height: 44px; padding: 0 8px; }
+.tl-need[aria-current="true"], .tl-row[aria-current="true"] { background: var(--accent-soft); }
+@media (hover: hover) and (pointer: fine) { .tl-need:not([aria-current="true"]):hover, .tl-row:not([aria-current="true"]):hover { background: var(--border-soft); } }
+.tl-thumb { width: 32px; height: 52px; flex: none; object-fit: cover; border-radius: 6px; background: #101216; }
+.tl-thumb-empty { display: block; background: var(--border-soft); }
+.tl-need-icon { width: 32px; height: 32px; flex: none; display: flex; align-items: center; justify-content: center; border-radius: 8px; background: var(--accent-soft); color: var(--accent); }
+.tl-need-icon svg { width: 18px; height: 18px; }
+.tl-need-text { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.tl-need-text strong { font-size: 14px; font-weight: 650; }
+.tl-need-text .muted { font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tl-chevron { width: 8px; height: 8px; flex: none; margin-right: 6px; border-right: 2px solid var(--muted-fg); border-bottom: 2px solid var(--muted-fg); transform: rotate(-45deg); }
+.tl-num { width: 2.7rem; flex: none; font-size: 13px; font-weight: 650; font-variant-numeric: tabular-nums; }
+.tl-date { width: 3.3rem; flex: none; font-size: 12px; font-variant-numeric: tabular-nums; }
+.tl-need .tl-date { width: auto; }
+.tl-title { flex: 1 1 auto; min-width: 0; font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* Stage labels: the word says it; the tint only helps the eye. Text stays
+   the page's own color, so it reads in light and dark. */
+.pill { flex: none; padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 650; color: var(--fg); background: var(--border-soft); white-space: nowrap; }
+.st-script { background: color-mix(in srgb, #8a63d2 20%, transparent); }
+.st-render { background: color-mix(in srgb, var(--warning) 26%, transparent); }
+.st-watch { background: color-mix(in srgb, var(--accent) 22%, transparent); }
+.st-ready { background: color-mix(in srgb, var(--success) 24%, transparent); }
+.st-published { background: none; color: var(--muted-fg); font-weight: 500; }
+.tl-ideas { margin: 18px 8px 0; }
+.tl-ideas summary { cursor: pointer; font-weight: 650; padding: 8px 0; }
+.tl-ideas summary .muted { font-weight: 400; font-size: 13px; margin-left: 4px; }
+.tl-ideas .card { box-shadow: none; padding: 0.75rem 0; margin: 0 0 0.5rem; border: 0; background: none; }
+.tl-ideas .card h4 { display: none; }
+
+/* One Tale. */
+.tale-page { min-width: 0; container-type: inline-size; }
+.tp-top { display: none; }
+.tp-empty { padding: 2rem 0; }
+.tp-head { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 12px 16px; align-items: start; padding: 4px 0 18px; }
+.tp-meta { font-size: 13px; color: var(--muted-fg); font-variant-numeric: tabular-nums; }
+.tp-title { margin: 2px 0 0; font-size: 1.6rem; line-height: 1.2; font-weight: 700; letter-spacing: -0.015em; }
+.tp-main-action button { min-height: 40px; padding: 0 18px; border-radius: 10px; font-size: 14px; }
+.tp-steps { grid-column: 1 / -1; list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; }
+.tp-steps li { display: flex; flex-direction: column; gap: 6px; font-size: 13px; color: var(--muted-fg); }
+.tp-step-bar { height: 4px; border-radius: 2px; background: var(--border); }
+.tp-steps li.is-done { color: var(--fg); }
+.tp-steps li.is-done .tp-step-bar { background: var(--accent); }
+.tp-steps li.is-now { color: var(--fg); font-weight: 700; }
+.tp-steps li.is-now .tp-step-bar { background: color-mix(in srgb, var(--accent) 45%, var(--border)); }
+.tp-body { display: grid; grid-template-columns: minmax(260px, 340px) minmax(0, 1fr); gap: 20px; align-items: start; }
+.tp-video { position: sticky; top: 5.5rem; margin: 0; }
+#tale-page .sidebar-player video { max-height: min(62vh, 600px); }
+.tp-novideo { padding: 1.25rem; border: 1px dashed var(--border); border-radius: var(--radius); }
+/* No video yet: no empty column for it. Narrow page (Chat open beside it):
+   video above the fields, not squeezed next to them. */
+.tp-body:has(> .tp-novideo) { grid-template-columns: minmax(0, 1fr); }
+.tp-body:has(> .tp-novideo) .tp-novideo { position: static; }
+@container (width <= 720px) {
+  .tp-body { display: block; }
+  .tp-video { position: static; margin-bottom: 14px; }
+  .tp-video.sidebar-player { max-width: 360px; }
+}
+.tp-edit { min-width: 0; }
+.tp-edit-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; }
+.tp-edit-head h3 { margin: 0; font-size: 12px; font-weight: 650; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted-fg); }
+.tp-details-toggle { background: none; border: 0; box-shadow: none; color: var(--accent); font-weight: 600; padding: 0.35rem 0; min-height: 36px; }
+.tp-details-toggle[aria-expanded="true"]::before { content: "Hide "; }
+.tp-details-toggle[aria-expanded="false"]::before { content: "Show "; }
+
+/* The editor is Manage's own row (renderManageTable), laid out as a form:
+   each field a card with its name above it, in reading order. #tale-page
+   in every selector so these win over the table's and the phone cards'
+   rules without !important. */
+#tale-page .manage-table-scroll { overflow: visible; max-height: none; }
+#tale-page .manage-table { display: block; background: none; box-shadow: none; font-size: 0.95rem; border-radius: 0; }
+#tale-page .manage-table colgroup, #tale-page .manage-table thead { display: none; }
+#tale-page .manage-table tbody { display: block; }
+#tale-page .manage-table tbody tr { display: flex; flex-direction: column; gap: 12px; margin: 0; padding: 0; border: 0; background: none; }
+@media (hover: hover) and (pointer: fine) { #tale-page .manage-table tbody tr:hover { background: none; } }
+#tale-page .manage-table tbody tr td {
+  display: block; position: static; grid-column: auto; overflow: visible; box-shadow: none;
+  padding: 12px 14px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--card-bg);
+}
+#tale-page .manage-table tbody tr td::before { display: block; margin-bottom: 6px; font-size: 12px; font-weight: 650; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted-fg); }
+#tale-page .manage-table tbody tr td:nth-child(1) { display: none; }   /* the tick: one Tale, always ticked */
+#tale-page .manage-table tbody tr td:nth-child(2) {
+  order: 20; display: flex; justify-content: flex-end; gap: 6px; padding: 0; border: 0; background: none; font-size: 0;
+}
+#tale-page .manage-table tbody tr td:nth-child(2) > :not(.mf-revert-btn) { display: none; }
+#tale-page .manage-table tbody tr td:nth-child(2) button { font-size: 13px !important; padding: 0.35rem 0.75rem !important; }
+#tale-page td[data-field="title"] { order: 1; }
+#tale-page td[data-field="title"]::before { content: "Title"; }
+#tale-page td[data-field="premise"] { order: 2; }
+#tale-page td[data-field="premise"]::before { content: "Idea"; }
+#tale-page td.mf-images { order: 3; }
+#tale-page td.mf-images::before { content: "Pictures"; }
+#tale-page td.mf-images:not(:has(.mf-slot)) { display: none; }   /* text to video: no pictures */
+#tale-page td[data-field="positive_prompt"] { order: 4; }
+#tale-page td[data-field="positive_prompt"]::before { content: "Script: scene, action, narration"; }
+#tale-page td[data-field="description"] { order: 5; }
+#tale-page td[data-field="description"]::before { content: "YouTube description"; }
+#tale-page td[data-field="tags"] { order: 6; }
+#tale-page td[data-field="tags"]::before { content: "Tags"; }
+#tale-page td:has(> .mf-type) { order: 10; }
+#tale-page td:has(> .mf-type)::before { content: "Workflow"; }
+#tale-page td[data-field="note"] { order: 11; }
+#tale-page td[data-field="note"]::before { content: "AI direction (used when a blank field is written for you)"; }
+#tale-page td[data-field="negative_prompt"] { order: 12; }
+#tale-page td[data-field="negative_prompt"]::before { content: "Negative words"; }
+/* Every text field is written by the model; it is there for a tweak, so it
+   stays folded until asked for. The pictures are judged by eye: always shown. */
+#tale-page:not(.tp-show-details) .manage-table tbody tr td.mf-cell,
+#tale-page:not(.tp-show-details) .manage-table tbody tr td:has(> .mf-type) { display: none; }
+#tale-page .mf-cell-preview { white-space: pre-wrap; overflow: visible; overflow-wrap: anywhere; text-overflow: clip; line-height: 1.5; padding: 0.35rem 0.45rem; min-height: 44px; border: 0; background: none; }
+#tale-page td[data-field="title"] .mf-cell-preview { font-weight: 650; }
+#tale-page .mf-cell textarea { min-height: 7rem; }
+#tale-page td[data-field="positive_prompt"] textarea { min-height: 50vh; }
+#tale-page td[data-field="title"] textarea { min-height: 4rem; }
+#tale-page .mf-tags-pills { max-height: 12rem; overflow-y: auto; }
+#tale-page .mf-images .mf-slot:has(> img) { display: grid; grid-template-columns: 8rem minmax(0, 1fr); gap: 0.35rem 0.75rem; align-items: center; align-content: start; }
+#tale-page .mf-images .mf-slot:has(> img) > * { grid-column: 2; }
+#tale-page .mf-images .mf-slot:has(> img) > img { grid-column: 1; grid-row: 1 / span 10; align-self: start; width: 100% !important; height: auto !important; }
+/* Save and Render: always in reach at the foot of the window. */
+#tale-page .mf-actions {
+  position: sticky; bottom: 0; z-index: 5; margin: 12px 0 0 !important; padding: 10px 12px;
+  background: var(--card-bg); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow-md);
+}
+.tl-need:active, .tl-row:active, .chip:active, .nav-item:active, .more-menu button:active { transform: scale(0.97); }
+
+@media (max-width: 900px) {
+  #main-nav {
+    position: fixed; left: 0; right: 0; bottom: 0; z-index: 40; display: grid; grid-template-columns: repeat(5, minmax(0, 1fr));
+    background: var(--card-bg); border-top: 1px solid var(--border);
+    padding: 0 env(safe-area-inset-right, 0px) env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px);
+  }
+  .nav-mark, .nav-gap { display: none; }
+  .nav-item { min-height: 3.25rem; min-width: 0; border-radius: 0; font-size: 11px; }
+  .more-menu { left: 8px; right: 8px; bottom: calc(var(--bar) + 8px); transform-origin: bottom center; }
+
+  .tales { display: block; }
+  .tales[data-open="1"] .tales-list, .tales[data-open="0"] .tale-page { display: none; }
+  .tales-list { position: static; max-height: none; overflow: visible; background: none; border: 0; box-shadow: none; }
+  .tl-head { padding: 4px 4px 10px; }
+  .tl-head h2 { font-size: 1.6rem; }
+  .tl-search { margin: 0; }
+  .tl-filters { padding: 10px 0; }
+  .tl-body { overflow: visible; padding: 0; }
+  .tl-section { margin-left: 4px; }
+  .tl-need { background: var(--card-bg); border: 1px solid var(--border); border-radius: 14px; margin-bottom: 8px; padding: 10px; }
+  .tl-rows { background: var(--card-bg); border: 1px solid var(--border); border-radius: 14px; overflow: hidden; }
+  .tl-row { min-height: 52px; border-radius: 0; border-top: 1px solid var(--border-soft); }
+  .tl-row:first-child { border-top: 0; }
+  .tl-ideas { margin: 18px 4px 0; }
+  .tp-top { display: flex; margin: -0.25rem 0 0.25rem; }
+  .tp-back { display: flex; align-items: center; gap: 2px; min-height: 44px; padding: 0 10px 0 0; border: 0; background: none; box-shadow: none; color: var(--accent); font-size: 16px; font-weight: 500; }
+  .tp-head { grid-template-columns: minmax(0, 1fr); gap: 12px; }
+  .tp-title { font-size: 1.35rem; }
+  .tp-main-action button { width: 100%; min-height: 48px; font-size: 15px; }
+  .tp-steps { grid-row: 2; }
+  .tp-body { display: block; }
+  .tp-video { position: static; margin-bottom: 14px; }
+  #tale-page .sidebar-player video { max-height: 56vh; max-height: 56dvh; }
+  #tale-page .manage-table tbody tr td { padding: 12px; }
+  /* Not in a card here: the bar reaches the page's own edges (0.75rem), not a card's. */
+  #tale-page .mf-actions-main { margin: 12px -0.75rem 0; }
+}
+@media (prefers-reduced-motion: reduce) { .more-menu { animation: none; } }
+.tp-fold-note { margin: 0 0 12px; font-size: 13px; }
+.tp-fold-note:empty { display: none; }

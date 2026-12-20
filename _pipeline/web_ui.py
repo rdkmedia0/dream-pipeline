@@ -2994,9 +2994,9 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.5.3</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.6.0</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
-  <div class="w-auto row">
+  <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
     <button onclick="openSettings()">Settings</button>
   </div>
@@ -3027,6 +3027,7 @@ INDEX_HTML = r"""<!doctype html>
   <button id="sidebar-tab-videos" class="sidebar-toggle" onclick="selectSidebarTab('videos')">Videos</button>
   <button id="sidebar-tab-chat" class="sidebar-toggle" onclick="selectSidebarTab('chat')">Chat</button>
 </div>
+<nav id="main-nav" aria-label="Main"></nav>
 <script>
 function setTheme(name) {
   document.documentElement.setAttribute('data-theme', name);
@@ -5027,6 +5028,9 @@ async function deleteProjectFlow(name) {
 function goToProjectList() {
   localStorage.removeItem('lastProject');
   state.project = null;
+  state.view = null;
+  document.body.classList.remove('new-shell', 'chat-open');
+  renderMainNav();
   // renderProjectList() re-reads location.search's own ?project= on
   // EVERY call (so a bookmark/link can target a project directly) --
   // but this is a single-page app, nothing ever navigates the browser
@@ -5042,6 +5046,9 @@ function goToProjectList() {
 
 async function selectProject(name) {
   state.project = name;
+  state.tales = null;
+  state.schedule = undefined;
+  document.body.classList.remove('chat-open');
   localStorage.setItem('lastProject', name);
   state.status = await api('GET', `/api/status?project=${encodeURIComponent(name)}`);
   renderMenu();
@@ -5057,6 +5064,21 @@ async function selectProject(name) {
 // separate expand step.
 async function renderSidebar() {
   if (!state.project) { sidebar.innerHTML = ''; sidebar.classList.remove('collapsed'); setPhonePane('app'); return; }
+  // New layout: the videos are on each Tale's page, so the panel is Chat
+  // or nothing. Called after every move, delete or render: Tales catch up.
+  if (inNewShell()) {
+    sidebar.classList.remove('collapsed');
+    if (document.body.classList.contains('chat-open')) {
+      if (!document.getElementById('chat-card')) {
+        sidebar.innerHTML = `
+          <div class="sidebar-resize-handle" onmousedown="startSidebarResize(event)" title="Drag to resize"></div>
+          <div class="card" id="chat-card"></div>`;
+        renderChatCard();
+      }
+    } else if (sidebar.innerHTML) sidebar.innerHTML = '';
+    refreshTales();
+    return;
+  }
   if (state.sidebarCollapsed === undefined) state.sidebarCollapsed = localStorage.getItem('sidebarCollapsed') === '1';
   if (!state.sidebarActiveTab) state.sidebarActiveTab = localStorage.getItem('sidebarActiveTab') || 'videos';
   updateSidebarTabButtons();
@@ -5101,6 +5123,7 @@ function setPhonePane(pane) {
     if (phoneLayout.matches) window.scrollTo(0, phonePaneScroll[pane]);
   }
   updateSidebarTabButtons();
+  if (inNewShell()) renderMainNav();
 }
 
 function selectSidebarTab(tab) {
@@ -5256,6 +5279,7 @@ function uncoverPage() {
   if (wrap) wrap.classList.remove('is-full', 'pl-idle');
   document.body.classList.remove('player-is-full');
   syncPlayerBar();
+  if (inNewShell()) setTimeout(followPlayerToTale, 0);
 }
 function exitPlayerFull() {
   state.player.turnedFull = false;  // closed by hand: turning back leaves it closed
@@ -5836,7 +5860,9 @@ function renderListCard() {
       ${v.number_owner ? `<div class="muted text-sm">#${v.number} is now ${esc(v.number_owner)}</div>` : ''}
     </div>`;
 
-  document.getElementById('sidebar-list-card').innerHTML = `
+  const listCard = document.getElementById('sidebar-list-card');
+  if (!listCard) return;   // the new layout has no list: Tales is the list
+  listCard.innerHTML = `
     <div class="row" id="media-tabs">
       <button class="${state.mediaTab === 'active' ? 'active' : ''}" data-tab="active">Active (${counts.active || 0})</button>
       <button class="${state.mediaTab === 'reviewed' ? 'active' : ''}" data-tab="reviewed">Reviewed (${counts.reviewed || 0})</button>
@@ -6044,7 +6070,7 @@ function applyFieldToRow(tr, field, value) {
   return true;
 }
 
-sidebar.addEventListener('click', (ev) => {
+function onMediaClick(ev) {
   const tabBtn = ev.target.closest('button[data-tab]');
   if (tabBtn) { state.mediaTab = tabBtn.dataset.tab; renderListCard(); return; }
   const actionBtn = ev.target.closest('button[data-action]');
@@ -6090,14 +6116,18 @@ sidebar.addEventListener('click', (ev) => {
   else { state.playerHtml = null; state.reservePlaying = null; renderPlayerCard(); }
   // The player is above the list on a phone, so it can be off screen.
   if (phoneLayout.matches) window.scrollTo(0, 0);
-});
+}
+// The player sits in the side panel (classic layout) or on a Tale's page.
+const onTaleVideo = handler => ev => { if (ev.target.closest && ev.target.closest('#tale-page .tp-video')) handler(ev); };
+sidebar.addEventListener('click', onMediaClick);
+app.addEventListener('click', onTaleVideo(onMediaClick));
+for (const [type, handler] of [['keydown', onPlayerKeydown], ['pointerdown', onPlayerPointerDown], ['pointerup', onPlayerPointerUp],
+                                ['pointermove', (ev) => { if (ev.pointerType === 'mouse' && ev.target.closest('#player-fs-wrap.is-full, #player-fs-wrap:fullscreen')) pokePlayer(); }]]) {
+  sidebar.addEventListener(type, handler);
+  app.addEventListener(type, onTaleVideo(handler));
+}
 
-sidebar.addEventListener('keydown', onPlayerKeydown);
-sidebar.addEventListener('pointerdown', onPlayerPointerDown);
-sidebar.addEventListener('pointerup', onPlayerPointerUp);
-sidebar.addEventListener('pointermove', (ev) => { if (ev.pointerType === 'mouse' && ev.target.closest('#player-fs-wrap.is-full, #player-fs-wrap:fullscreen')) pokePlayer(); });
-
-sidebar.addEventListener('input', (ev) => {
+function onMediaInput(ev) {
   if (ev.target.id === 'pl-volume') { setPlayerVolume(Number(ev.target.value)); pokePlayer(); return; }
   if (ev.target.id === 'pl-range') {
     const video = playerVideo();
@@ -6112,10 +6142,12 @@ sidebar.addEventListener('input', (ev) => {
   const filterInput = document.getElementById('media-filter');
   filterInput.focus();
   filterInput.selectionStart = filterInput.selectionEnd = pos;
-});
+}
+sidebar.addEventListener('input', onMediaInput);
+app.addEventListener('input', onTaleVideo(onMediaInput));
 
 // reserveId: play a video kept in this one's reserve instead.
-function playVideo(folder, location, filename, reserveId = null) {
+function playVideo(folder, location, filename, reserveId = null, autoplay = true) {
   // A stale review (or an in-progress "generating...") from whatever
   // video was showing before must not carry over onto this new one --
   // same reasoning the old plain textarea had for clearing itself on
@@ -6130,7 +6162,7 @@ function playVideo(folder, location, filename, reserveId = null) {
     (reserveId ? encodeURIComponent(reserveId) : `${encodeURIComponent(filename)}?t=${encodeURIComponent((v && v.rendered_at) || '')}`);
   // No browser controls: the tool's own bar (buildFsOverlayHtml) has frame
   // steps and slow motion, and its full screen keeps Prev/Next.
-  state.playerHtml = `<video autoplay playsinline preload="auto" src="${src}"></video>`;
+  state.playerHtml = `<video ${autoplay ? 'autoplay ' : ''}playsinline preload="auto" src="${src}"></video>`;
   renderPlayerCard();
 }
 
@@ -6635,6 +6667,7 @@ const VIEWS = [
 // .card body is replaced) -- falls back to a new tab if no project is
 // loaded yet (no #app card exists to fill in that state).
 function openHelp() {
+  if (state.project && !isClassicLayout()) { goToPlace('help'); return; }
   const card = document.querySelector('#app .card');
   if (!card) {
     window.open('/help', '_blank');
@@ -6646,6 +6679,29 @@ function openHelp() {
 
 function renderMenu(activeKey) {
   const s = state.status;
+  if (!isClassicLayout()) {
+    document.body.classList.add('new-shell');
+    if (!activeKey || !NEW_PLACES.has(activeKey)) activeKey = 'tales';
+    state.view = activeKey;
+    renderMainNav();
+    if (activeKey === 'tales') { renderTalesView(); return; }
+    if (activeKey === 'help') {
+      app.innerHTML = `<div class="card place-card"><h2 class="place-title">Help</h2>
+        <iframe src="/help" title="Help" style="width:100%; height:78vh; border:none; border-radius:var(--radius-sm); background:var(--bg)"></iframe></div>`;
+      return;
+    }
+    const view = VIEWS.find(v => v.key === activeKey);
+    const title = { analytics: 'Numbers', upload: 'Publish', creative: 'Creative rules' }[activeKey];
+    const scrollY = window.scrollY;
+    app.innerHTML = `<div class="card place-card"><h2 class="place-title">${title}</h2>${view.body(s)}</div><div id="results"></div>`;
+    window.scrollTo(0, scrollY);
+    if (activeKey === 'upload') loadUploadTab(scrollY);
+    if (activeKey === 'creative') loadCreativeEditor();
+    if (activeKey === 'analytics') loadAnalyticsTab();
+    return;
+  }
+  document.body.classList.remove('new-shell', 'chat-open');
+  renderMainNav();
   const visible = VIEWS.filter(v => v.always || v.when(s));
   // Manage is the default landing tab regardless of VIEWS' display
   // order (Creative is listed first for the breadcrumb, but that's a
@@ -6654,12 +6710,14 @@ function renderMenu(activeKey) {
     activeKey = visible.some(v => v.key === 'manage') ? 'manage' : visible[0].key;
   }
   const active = visible.find(v => v.key === activeKey);
+  state.view = activeKey;
   const crumbLink = v => `<a class="${v.key === activeKey ? 'active' : ''}" onclick="renderMenu('${v.key}')">${v.label}${v.key === 'upload' && s.upload_template_error ? ' &#9888;' : ''}</a>`;
 
   const crumbs = [
     `<a onclick="goToProjectList()">Projects</a>`,
     `<span class="crumb-current">${esc(state.project)}</span>`,
     ...visible.map(crumbLink),
+    `<a class="crumb-layout" onclick="setLayout('new')" title="Tales, one page per Tale">New layout</a>`,
   ];
   // renderMenu replaces the ENTIRE #app innerHTML -- called after every
   // upload/render/save action to refresh state.status into the summary
@@ -6694,6 +6752,547 @@ function renderMenu(activeKey) {
   if (activeKey === 'creative') loadCreativeEditor();
   if (activeKey === 'analytics') loadAnalyticsTab();
 }
+
+// ---- The Tales layout (v1.6.0) ----------------------------------------
+// Manage showed every field of every loaded Tale at once (673 controls for
+// 15 Tales) and the side panel held the videos, so one Tale's script,
+// pictures and video were in three places. The new layout has four places
+// (Tales, Numbers, Publish, Chat) and More. Tales opens on what needs you,
+// then the plan; a Tale's page holds everything about it. Manage and the
+// side panel are still there as the classic layout (More > Classic
+// layout), kept until the new one has proved itself.
+const NEW_PLACES = new Set(['tales', 'analytics', 'upload', 'creative', 'help']);
+function isClassicLayout() { return localStorage.getItem('layout') === 'classic'; }
+function inNewShell() { return document.body.classList.contains('new-shell'); }
+function setLayout(mode) {
+  if (mode === 'classic') localStorage.setItem('layout', 'classic'); else localStorage.removeItem('layout');
+  closeMoreMenu();
+  document.body.classList.remove('chat-open');
+  setPhonePane('app');
+  renderMenu();
+  renderSidebar();
+  window.scrollTo(0, 0);
+}
+
+const NAV_ICON = {
+  tales: '<path d="M4 6h16M4 12h16M4 18h10"/>',
+  analytics: '<path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/>',
+  upload: '<rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4"/>',
+  chat: '<path d="M21 12a8 8 0 0 1-11.8 7L4 20l1-4.6A8 8 0 1 1 21 12z"/>',
+  more: '<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>',
+};
+const navSvg = key => `<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${NAV_ICON[key]}</svg>`;
+
+// The rail on a wide window, the bar at the bottom on a phone: the same
+// buttons, placed by app.css.
+function renderMainNav() {
+  const nav = document.getElementById('main-nav');
+  if (!state.project || isClassicLayout()) { nav.innerHTML = ''; return; }
+  const chatOpen = document.body.classList.contains('chat-open');
+  const onPhone = phoneLayout.matches;
+  const chatShown = chatOpen && (!onPhone || document.body.dataset.pane === 'panel');
+  const place = (key, label) => {
+    const current = state.view === key && !chatShown;
+    return `<button type="button" class="nav-item" data-nav="${key}"${current ? ' aria-current="page"' : ''}>${navSvg(key)}<span>${label}</span></button>`;
+  };
+  const moreCurrent = !chatShown && (state.view === 'creative' || state.view === 'help');
+  nav.innerHTML = `
+    <span class="nav-mark" aria-hidden="true"></span>
+    ${place('tales', 'Tales')}${place('analytics', 'Numbers')}${place('upload', 'Publish')}
+    <button type="button" class="nav-item" data-nav="chat" aria-pressed="${chatShown}">${navSvg('chat')}<span>Chat</span></button>
+    <span class="nav-gap"></span>
+    <button type="button" class="nav-item" data-nav="more" aria-haspopup="menu" aria-expanded="false"${moreCurrent ? ' aria-current="page"' : ''}>${navSvg('more')}<span>More</span></button>`;
+}
+
+document.getElementById('main-nav').addEventListener('click', (ev) => {
+  const btn = ev.target.closest('[data-nav]');
+  if (!btn) return;
+  const key = btn.dataset.nav;
+  if (key === 'more') { toggleMoreMenu(btn); return; }
+  closeMoreMenu();
+  if (key === 'chat') { toggleChat(); return; }
+  goToPlace(key);
+});
+
+async function goToPlace(key) {
+  if (key === 'tales' && state.view === 'tales' && !(phoneLayout.matches && document.body.dataset.pane === 'panel')) {
+    // Tales again from a Tale's page on a phone: back to the list.
+    if (phoneLayout.matches && state.tales && state.tales.open) await closeTale();
+    return;
+  }
+  if (!await leaveTaleOk()) return;
+  setPhonePane('app');
+  renderMenu(key);
+  renderMainNav();
+  window.scrollTo(0, 0);
+}
+
+// Chat: the side panel on the right of a wide window, a screen of its own
+// on a phone (the same element, see setPhonePane).
+function toggleChat() {
+  const onPhone = phoneLayout.matches;
+  const open = document.body.classList.contains('chat-open');
+  if (onPhone) {
+    if (open && document.body.dataset.pane === 'panel') { setPhonePane('app'); renderMainNav(); return; }
+    document.body.classList.add('chat-open');
+    if (!document.getElementById('chat-card')) renderSidebar();
+    setPhonePane('panel');
+  } else if (open) {
+    document.body.classList.remove('chat-open');
+    renderSidebar();
+  } else {
+    document.body.classList.add('chat-open');
+    renderSidebar();
+  }
+  renderMainNav();
+}
+
+// More: what is used now and then. A menu by the button on a wide window,
+// a sheet from the bottom on a phone (app.css).
+function toggleMoreMenu(btn) {
+  if (document.getElementById('more-menu')) { closeMoreMenu(); return; }
+  const menu = document.createElement('div');
+  menu.id = 'more-menu';
+  menu.className = 'more-menu';
+  menu.setAttribute('role', 'menu');
+  const item = (action, label, hint) => `<button type="button" role="menuitem" data-more="${action}"><span>${label}</span>${hint ? `<span class="more-hint">${hint}</span>` : ''}</button>`;
+  menu.innerHTML = `
+    ${item('creative', 'Creative rules', 'What every script follows')}
+    ${item('settings', 'Settings', 'Connections, models, theme')}
+    ${item('help', 'Help')}
+    <hr>
+    ${item('projects', 'Projects', esc(state.project))}
+    ${item('classic', 'Classic layout', 'Manage and the side panel, as before')}`;
+  document.body.appendChild(menu);
+  btn.setAttribute('aria-expanded', 'true');
+  if (!phoneLayout.matches) {
+    const at = btn.getBoundingClientRect();
+    menu.style.left = `${at.right + 8}px`;
+    menu.style.bottom = `${Math.max(8, window.innerHeight - at.bottom)}px`;
+  }
+  menu.querySelector('button').focus({ preventScroll: true });
+}
+function closeMoreMenu() {
+  const menu = document.getElementById('more-menu');
+  if (!menu) return;
+  menu.remove();
+  const btn = document.querySelector('[data-nav="more"]');
+  if (btn) btn.setAttribute('aria-expanded', 'false');
+}
+document.addEventListener('click', async (ev) => {
+  const menu = document.getElementById('more-menu');
+  if (!menu) return;
+  const item = ev.target.closest('[data-more]');
+  if (!item) { if (!ev.target.closest('#more-menu, [data-nav="more"]')) closeMoreMenu(); return; }
+  const action = item.dataset.more;
+  closeMoreMenu();
+  if (action === 'settings') { openSettings(); return; }
+  if (action === 'classic') { setLayout('classic'); return; }
+  if (!await leaveTaleOk()) return;
+  if (action === 'projects') { document.body.classList.remove('chat-open'); goToProjectList(); return; }
+  goToPlace(action);
+});
+document.addEventListener('keydown', (ev) => {
+  if (ev.key === 'Escape' && document.getElementById('more-menu')) { closeMoreMenu(); const b = document.querySelector('[data-nav="more"]'); if (b) b.focus(); }
+});
+
+// ---- Tales: what needs you, then the plan ------------------------------
+// Stages, in the order a Tale goes through them. step: how far along the
+// four-part bar on its page (Script, Video, Watch, Publish) it is.
+const TALE_STAGES = {
+  idea:      { label: 'Idea',      step: 0, cls: 'st-idea' },
+  script:    { label: 'Script',    step: 0, cls: 'st-script' },
+  render:    { label: 'To render', step: 1, cls: 'st-render' },
+  watch:     { label: 'To watch',  step: 2, cls: 'st-watch' },
+  ready:     { label: 'Approved',  step: 3, cls: 'st-ready' },
+  published: { label: 'Uploaded',  step: 4, cls: 'st-published' },
+};
+const TALE_STEPS = ['Script', 'Video', 'Watch', 'Publish'];
+const TALE_FILTERS = [['todo', 'To do'], ['render', 'To render'], ['idea', 'Ideas'], ['published', 'Uploaded'], ['all', 'All']];
+
+// The newest video for a Tale: Active before Reviewed, since a re-render
+// waiting to be watched is the one that matters.
+function taleVideo(n) {
+  const vids = (state.videos || []).filter(v => v.number === n);
+  return vids.find(v => v.location === 'active') || vids.find(v => v.location === 'reviewed') || null;
+}
+
+// What the plan row for n says about it. /api/videos, not status, decides
+// whether there is a video (status overstates what is rendered).
+function taleStage(row) {
+  const v = taleVideo(row.number);
+  const uploaded = row.uploaded || ((state.status || {}).uploaded || []).includes(row.number);
+  if (uploaded) return 'published';
+  if (v && v.location === 'reviewed') return 'ready';
+  if (v && v.location === 'active') return 'watch';
+  if (!row.exists) return 'idea';
+  const fields = ['title', 'premise', 'positive_prompt', 'description', 'tags'];
+  if (fields.some(f => !String(row[f] || '').trim())) return 'script';
+  return 'render';
+}
+
+// A concept-list idea carries "Tale #198: Title -- premise" as its title.
+function taleTitle(row) {
+  const t = String(row.title || '').replace(/^Tale #\d+:\s*/, '');
+  return row.exists ? t : t.split(/\s+[\u2014-]\s+/)[0];
+}
+
+// Publish date of number n from the upload template's schedule, as
+// upload_dream.compute_schedule_date counts it: the anchor date, then one
+// slot per number on the chosen weekdays. null without a schedule.
+function talePublishDate(n) {
+  const sch = state.schedule;
+  if (!sch || sch.enabled === false || !sch.anchor_date || n < (sch.anchor_number || 1)) return null;
+  const days = new Set((sch.days_of_week || []).map(d => ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'].indexOf(String(d).trim().toLowerCase())));
+  if (!days.size || days.has(-1)) return null;
+  const cache = state.scheduleCache || (state.scheduleCache = {});
+  if (cache[n]) return cache[n];
+  const [y, m, dd] = sch.anchor_date.split('-').map(Number);
+  const d = new Date(Date.UTC(y, m - 1, dd));
+  let count = 0, index = n - (sch.anchor_number || 1);
+  for (let guard = 0; guard < 4000; guard++) {
+    if (days.has(d.getUTCDay())) { if (count === index) return (cache[n] = new Date(d)); count++; }
+    d.setUTCDate(d.getUTCDate() + 1);
+  }
+  return null;
+}
+function fmtTaleDate(n, long) {
+  const d = talePublishDate(n);
+  if (!d) return '';
+  const opts = long ? { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' } : { day: 'numeric', month: 'short', timeZone: 'UTC' };
+  return d.toLocaleDateString('en-GB', opts);
+}
+
+async function loadSchedule() {
+  try {
+    const data = await api('GET', `/api/upload-template?project=${encodeURIComponent(state.project)}`);
+    const t = data.template || {};
+    state.schedule = t.schedule || null;
+  } catch (e) { state.schedule = null; }
+  state.scheduleCache = {};
+}
+
+// The plan: every Tale from a week before the first one not yet uploaded,
+// to the last script, then the next ten ideas from the concept list.
+function tableRange() {
+  const s = state.status || {};
+  const uploaded = new Set(s.uploaded || []);
+  const specced = (s.specced || []).slice().sort((a, b) => a - b);
+  const open = specced.filter(n => !uploaded.has(n));
+  const last = specced.length ? specced[specced.length - 1] : 0;
+  const first = open.length ? open[0] : last + 1;
+  const from = Math.max(1, first - 7);
+  const to = Math.max(last, from) + Math.min(s.concept_list_remaining || 0, 10);
+  return to >= from ? `${from}-${to}` : String(from);
+}
+
+async function renderTalesView() {
+  if (!state.tales || state.tales.project !== state.project) {
+    state.tales = { project: state.project, rows: null, filter: 'todo', query: '', open: null, details: false };
+  }
+  app.innerHTML = `
+    <div class="tales" id="tales" data-open="${state.tales.open && phoneLayout.matches ? '1' : '0'}">
+      <section class="tales-list" aria-label="Tales">
+        <div class="tl-head"><h2>Tales</h2><span class="muted">${esc(state.project)}</span></div>
+        <label class="tl-search"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+          <input type="search" id="tl-search" placeholder="Find a Tale by number or title" aria-label="Find a Tale" value="${esc(state.tales.query)}"></label>
+        <div class="tl-filters" id="tl-filters" role="group" aria-label="Show"></div>
+        <div class="tl-body" id="tl-body"><div class="muted tl-pad">Loading the plan...</div></div>
+      </section>
+      <section class="tale-page" id="tale-page" aria-label="Tale"></section>
+    </div>`;
+  renderTaleFilters();
+  try {
+    const [rows] = await Promise.all([
+      api('GET', `/api/manage-rows?project=${encodeURIComponent(state.project)}&numbers=${encodeURIComponent(tableRange())}`),
+      reloadVideos(),
+      state.schedule === undefined ? loadSchedule() : null,
+    ]);
+    if (state.view !== 'tales' || !document.getElementById('tales')) return;
+    state.tales.rows = rows.rows.filter(r => r.exists || r.from_concept_list);
+  } catch (e) {
+    document.getElementById('tl-body').innerHTML = `<pre>ERROR: ${esc(e.message)}</pre>`;
+    return;
+  }
+  renderTalesList();
+  // A wide window always shows a Tale beside the list: the one you had
+  // open, else the first that needs you, else the first still to do.
+  if (!phoneLayout.matches || state.tales.open) {
+    const rows = state.tales.rows;
+    const keep = state.tales.open && rows.find(r => r.number === state.tales.open);
+    const pick = keep || taleNeeds()[0]?.row || rows.find(r => taleStage(r) !== 'published') || rows[0];
+    if (pick) openTale(pick.number, { push: false, scroll: false });
+    else document.getElementById('tale-page').innerHTML = '<div class="tp-empty muted">No Tales yet. Add ideas below the list.</div>';
+  }
+}
+
+// What needs you, most urgent first. Tales to render are one line, not
+// fifteen: they go as a batch.
+function taleNeeds() {
+  const rows = (state.tales && state.tales.rows) || [];
+  const out = [];
+  for (const r of rows) {
+    const st = taleStage(r);
+    if (st === 'watch') out.push({ row: r, text: 'Watch the new video', order: 0 });
+    else if (st === 'script') out.push({ row: r, text: 'Finish the script', order: 1 });
+  }
+  out.sort((a, b) => a.order - b.order || a.row.number - b.row.number);
+  const toRender = rows.filter(r => taleStage(r) === 'render');
+  if (toRender.length) out.push({ group: 'render', text: `${toRender.length} Tale${toRender.length === 1 ? '' : 's'} ready to render`, sub: fmtRanges(toRender.map(r => r.number)), order: 2 });
+  const approved = rows.filter(r => taleStage(r) === 'ready');
+  if (approved.length) out.push({ group: 'upload', text: `${approved.length} approved, ready to upload`, sub: fmtRanges(approved.map(r => r.number)), order: 3 });
+  return out;
+}
+
+function renderTaleFilters() {
+  const el = document.getElementById('tl-filters');
+  if (!el) return;
+  const rows = (state.tales && state.tales.rows) || [];
+  const count = key => key === 'all' ? rows.length : key === 'todo' ? rows.filter(r => taleStage(r) !== 'published').length : rows.filter(r => taleStage(r) === key).length;
+  el.innerHTML = TALE_FILTERS.map(([key, label]) => `<button type="button" class="chip" data-tl-filter="${key}" aria-pressed="${state.tales.filter === key}">${label}${rows.length ? ` <span class="chip-n">${count(key)}</span>` : ''}</button>`).join('');
+}
+
+function renderTalesList() {
+  const body = document.getElementById('tl-body');
+  if (!body || !state.tales || !state.tales.rows) return;
+  renderTaleFilters();
+  const t = state.tales, q = t.query.trim().toLowerCase();
+  const rows = t.rows.filter(r => {
+    const st = taleStage(r);
+    if (t.filter === 'todo' && st === 'published') return false;
+    if (!['todo', 'all'].includes(t.filter) && st !== t.filter) return false;
+    return !q || String(r.number).includes(q.replace('#', '')) || taleTitle(r).toLowerCase().includes(q);
+  });
+  const needs = q ? [] : taleNeeds();
+  const thumb = r => {
+    const v = taleVideo(r.number);
+    return v && v.video_file
+      ? `<video class="tl-thumb" muted playsinline preload="metadata" src="/media/${encodeURIComponent(state.project)}/${v.location}/${encodeURIComponent(v.folder)}/${encodeURIComponent(v.video_file)}?t=${encodeURIComponent(v.rendered_at || '')}#t=2" aria-hidden="true"></video>`
+      : '<span class="tl-thumb tl-thumb-empty" aria-hidden="true"></span>';
+  };
+  const needHtml = needs.length && t.filter !== 'published' ? `
+    <h3 class="tl-section">Needs you <span class="chip-n">${needs.length}</span></h3>
+    <div class="tl-needs">${needs.map(nd => nd.group ? `
+      <button type="button" class="tl-need" data-tl-group="${nd.group}">
+        <span class="tl-need-icon" aria-hidden="true">${navSvg(nd.group === 'upload' ? 'upload' : 'tales')}</span>
+        <span class="tl-need-text"><strong>${esc(nd.text)}</strong><span class="muted">#${esc(nd.sub)}</span></span>
+        <span class="tl-chevron" aria-hidden="true"></span>
+      </button>` : `
+      <button type="button" class="tl-need" data-tale="${nd.row.number}"${t.open === nd.row.number ? ' aria-current="true"' : ''}>
+        ${thumb(nd.row)}
+        <span class="tl-need-text"><strong>${esc(nd.text)}</strong><span class="muted">#${nd.row.number} ${esc(taleTitle(nd.row))}</span></span>
+        <span class="tl-date muted">${esc(fmtTaleDate(nd.row.number))}</span>
+      </button>`).join('')}</div>` : '';
+  const nextIdea = t.rows.find(r => taleStage(r) === 'idea');
+  const planNote = nextIdea && t.filter === 'todo' && !q ? `<span class="muted">first idea without a script: #${nextIdea.number}</span>` : '';
+  body.innerHTML = `${needHtml}
+    <div class="tl-section-row"><h3 class="tl-section">${t.filter === 'todo' ? 'The plan' : esc((TALE_FILTERS.find(f => f[0] === t.filter) || [, ''])[1])}</h3>${planNote}</div>
+    <div class="tl-rows">${rows.length ? rows.map(r => {
+      const st = TALE_STAGES[taleStage(r)];
+      return `<button type="button" class="tl-row" data-tale="${r.number}"${t.open === r.number ? ' aria-current="true"' : ''}>
+        <span class="tl-num">#${r.number}</span>
+        <span class="tl-date muted">${esc(fmtTaleDate(r.number))}</span>
+        <span class="tl-title">${esc(taleTitle(r)) || '<span class="muted">(no title)</span>'}</span>
+        <span class="pill ${st.cls}">${st.label}</span>
+      </button>`;
+    }).join('') : '<div class="muted tl-pad">Nothing here.</div>'}</div>
+    <details class="tl-ideas">
+      <summary>Add ideas <span class="muted">${esc(String((state.status || {}).concept_list_remaining ?? ''))} left in the concept list</span></summary>
+      ${ideasCardHtml()}
+      <button type="button" onclick="openConceptListModal()">Edit the concept list</button>
+    </details>`;
+}
+
+app.addEventListener('input', (ev) => {
+  if (ev.target.id !== 'tl-search') return;
+  state.tales.query = ev.target.value;
+  renderTalesList();
+});
+app.addEventListener('click', async (ev) => {
+  const f = ev.target.closest('[data-tl-filter]');
+  if (f) { state.tales.filter = f.dataset.tlFilter; renderTalesList(); return; }
+  const g = ev.target.closest('[data-tl-group]');
+  if (g) {
+    if (g.dataset.tlGroup === 'upload') goToPlace('upload');
+    else { state.tales.filter = 'render'; renderTalesList(); document.getElementById('tl-body').scrollTop = 0; }
+    return;
+  }
+  const row = ev.target.closest('[data-tale]');
+  if (row) { openTale(Number(row.dataset.tale)); return; }
+  if (ev.target.closest('[data-tale-back]')) { closeTale(); return; }
+  if (ev.target.closest('[data-tale-details]')) {
+    state.tales.details = !state.tales.details;
+    const page = document.getElementById('tale-page');
+    page.classList.toggle('tp-show-details', state.tales.details);
+    ev.target.closest('[data-tale-details]').setAttribute('aria-expanded', state.tales.details);
+    const note = page.querySelector('.tp-fold-note');
+    if (note) note.hidden = state.tales.details;
+    return;
+  }
+  const tp = ev.target.closest('[data-tp]');
+  if (tp) {
+    const v = taleVideo(state.tales.open);
+    if (tp.dataset.tp === 'approve' && v) moveVideo(v.folder, v.location);
+    else if (tp.dataset.tp === 'publish') goToPlace('upload');
+    else if (tp.dataset.tp === 'run') document.getElementById('manage-run-video-btn')?.click();
+  }
+});
+
+// Unsaved edits on the open Tale: ask before they are thrown away.
+async function leaveTaleOk() {
+  if (state.view !== 'tales' || !state.tales || !state.tales.open) return true;
+  const row = (state.manageRows || [])[0];
+  const tr = row && document.querySelector(`#manage-table-wrap tr[data-number="${row.number}"]`);
+  if (!tr || !rowHasUnsavedChanges(row, tr)) return true;
+  return confirmModal(`#${row.number} has changes that are not saved. Leave without saving them?`, 'Leave without saving');
+}
+
+// opts.push: on a phone the page replaces the list, so it gets a history
+// entry and the phone's back gesture returns to the list.
+async function openTale(n, { push = true, scroll = true } = {}) {
+  const t = state.tales;
+  if (!t || !t.rows) return;
+  if (t.open !== n && !await leaveTaleOk()) return;
+  const row = t.rows.find(r => r.number === n);
+  if (!row) return;
+  const onPhone = phoneLayout.matches;
+  if (onPhone && push && !(history.state && history.state.tale)) history.pushState({ tale: n }, '');
+  else if (onPhone && push) history.replaceState({ tale: n }, '');
+  t.open = n;
+  document.getElementById('tales').dataset.open = onPhone ? '1' : '0';
+  document.querySelectorAll('#tl-body [data-tale]').forEach(b => {
+    if (Number(b.dataset.tale) === n) b.setAttribute('aria-current', 'true'); else b.removeAttribute('aria-current');
+  });
+  renderTalePage(row);
+  if (scroll) { if (onPhone) window.scrollTo(0, 0); else document.getElementById('tale-page').scrollIntoView({ block: 'nearest' }); }
+}
+
+async function closeTale() {
+  if (!state.tales || !state.tales.open) return;
+  if (!await leaveTaleOk()) return;
+  if (history.state && history.state.tale) { history.back(); return; }   // popstate below does the rest
+  showTalesList();
+}
+function showTalesList() {
+  const el = document.getElementById('tales');
+  if (!el || !phoneLayout.matches) return;
+  const video = document.querySelector('#tale-page video');
+  if (video) video.pause();
+  state.tales.open = null;
+  el.dataset.open = '0';
+  document.getElementById('tale-page').innerHTML = '';
+  state.manageRows = [];
+  window.scrollTo(0, 0);
+}
+window.addEventListener('popstate', () => {
+  if (document.body.classList.contains('player-is-full')) return;
+  if (state.view === 'tales' && state.tales && state.tales.open && phoneLayout.matches && !(history.state && history.state.tale)) showTalesList();
+});
+
+function taleHeadHtml(row) {
+  const n = row.number, stage = taleStage(row), st = TALE_STAGES[stage];
+  const date = fmtTaleDate(n, true);
+  const time = state.schedule && state.schedule.time_of_day_local ? state.schedule.time_of_day_local.slice(0, 5) : '';
+  const steps = TALE_STEPS.map((label, i) => `<li class="${i < st.step ? 'is-done' : i === st.step ? 'is-now' : ''}"${i === st.step ? ' aria-current="step"' : ''}><span class="tp-step-bar"></span><span>${label}</span></li>`).join('');
+  // The one thing to do next, at the top. Script and render use the
+  // editor's own button (it knows what is missing and asks first).
+  const main = {
+    watch: '<button type="button" class="btn-primary" data-tp="approve" title="Moves the video to Reviewed. Nothing is uploaded.">Approve video</button>',
+    ready: '<button type="button" class="btn-primary" data-tp="publish">Go to Publish</button>',
+    published: '',
+  }[stage] ?? `<button type="button" class="btn-primary" data-tp="run">${stage === 'render' ? 'Render video' : 'Write the script'}</button>`;
+  return `<header class="tp-head">
+      <div class="tp-head-main">
+        <div class="tp-meta">#${n}${date ? ` &middot; goes out ${esc(date)}${time ? `, ${esc(time)}` : ''}` : ''}</div>
+        <h2 class="tp-title">${esc(taleTitle(row)) || '(no title yet)'}</h2>
+      </div>
+      <div class="tp-main-action">${main}</div>
+      <ol class="tp-steps" aria-label="Stage: ${st.label}">${steps}</ol>
+    </header>`;
+}
+
+function taleVideoHtml(row) {
+  const stage = taleStage(row);
+  return taleVideo(row.number)
+    ? '<section class="tp-video card sidebar-player" id="sidebar-player-card" aria-label="Video"></section>'
+    : `<section class="tp-video tp-novideo" aria-label="Video"><p class="muted m-0">${stage === 'idea' ? 'No script yet. Write the script, then render.' : 'No video yet. It appears here once rendered.'}</p></section>`;
+}
+
+function renderTalePage(row) {
+  const page = document.getElementById('tale-page');
+  const n = row.number;
+  page.classList.toggle('tp-show-details', !!state.tales.details);
+  page.innerHTML = `
+    <div class="tp-top"><button type="button" class="tp-back" data-tale-back><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="m15 6-6 6 6 6"/></svg>Tales</button></div>
+    ${taleHeadHtml(row)}
+    <div class="tp-body">
+      ${taleVideoHtml(row)}
+      <div class="tp-edit">
+        <div class="tp-edit-head"><h3>${workflowToType(row.workflow) === 't2v' ? 'Text' : 'Pictures and text'}</h3>
+          <button type="button" class="tp-details-toggle" data-tale-details aria-expanded="${!!state.tales.details}">the generated text</button></div>
+        <p class="tp-fold-note muted"${state.tales.details ? ' hidden' : ''}>Title, idea, script, description, tags, workflow and negative words are written by the model. Open them only to tweak.</p>
+        <div id="manage-table-wrap"></div>
+      </div>
+    </div>`;
+  // The editor is Manage's own row, so saving, pictures and rendering work
+  // exactly as they do there; app.css lays it out as a form.
+  manageOpenRows.add(n);
+  state.manageRows = [row];
+  renderManageTable();
+  resumeActiveVideoGenJob();
+  showTaleVideo();
+}
+
+// Header and video again, the editor left alone: it may hold unsaved edits.
+function refreshTaleHead(row) {
+  const head = document.querySelector('#tale-page .tp-head');
+  if (head) head.outerHTML = taleHeadHtml(row);
+}
+function refreshTaleVideo(row) {
+  const old = document.querySelector('#tale-page .tp-video');
+  if (!old) return;
+  old.outerHTML = taleVideoHtml(row);
+  showTaleVideo();
+}
+
+// The Tale's video in the player (Manage's side panel player, moved here).
+// Prev/Next in full screen step through the same list as the panel did.
+function showTaleVideo() {
+  const t = state.tales;
+  if (!t || !t.open || !document.getElementById('sidebar-player-card')) return;
+  const v = taleVideo(t.open);
+  if (!v) return;
+  state.mediaTab = v.location;
+  state.mediaFilter = '';
+  state.selected = { folder: v.folder, location: v.location, video_file: v.video_file };
+  if (v.video_file) playVideo(v.folder, v.location, v.video_file, null, false);
+  else { state.playerHtml = null; renderPlayerCard(); }
+}
+
+// After a move, delete, restore or render: the list's stages and the open
+// Tale catch up. Called by renderSidebar in the new layout.
+async function refreshTales() {
+  if (state.view !== 'tales' || !state.tales || !document.getElementById('tales')) return;
+  const wrap = document.getElementById('player-fs-wrap');
+  if (isPlayerFull(wrap)) return;   // a review pass in full screen: catch up on leaving it
+  await reloadVideos();
+  renderTalesList();
+  const row = state.tales.open && state.tales.rows.find(r => r.number === state.tales.open);
+  if (row) { refreshTaleHead(row); refreshTaleVideo(row); }
+}
+
+// Prev/Next in full screen may have moved on to another Tale: on leaving
+// full screen, show that Tale's page.
+function followPlayerToTale() {
+  if (state.view !== 'tales' || !state.tales || !state.tales.rows || !state.selected) return;
+  if (isPlayerFull(document.getElementById('player-fs-wrap'))) return;
+  const v = selectedVideo();
+  if (v && v.number != null && v.number !== state.tales.open && state.tales.rows.some(r => r.number === v.number)) { openTale(v.number, { push: false }); return; }
+  renderTalesList();
+  const row = state.tales.rows.find(r => r.number === state.tales.open);
+  if (row) refreshTaleHead(row);
+}
+document.addEventListener('fullscreenchange', () => { if (!document.fullscreenElement && inNewShell()) setTimeout(followPlayerToTale, 300); });
 
 function uploadForm() {
   return `<div id="upload-tab-content"><div class="muted">loading upload template...</div></div>`;
@@ -6974,16 +7573,10 @@ function workflowToType(workflow) {
   return { fp8_t2v: 't2v', i2v: 'i2v', fml2v: 'fml' }[workflow] || 't2v';
 }
 
-function manageNumbersKey() { return `manageNumbers:${state.project}`; }
-
-function manageForm() {
-  const savedNumbers = localStorage.getItem(manageNumbersKey()) || '';
+// "Need new ideas?": under Manage in the classic layout, under the plan in
+// Tales.
+function ideasCardHtml() {
   return `
-    <div class="row">
-      <label class="flex-1">Number(s) <span class="mf-help" title="'all' loads every row with a spec EXCEPT ones already moved to Reviewed -- those are done, and reloading them just brings back an old spec with nothing left to act on. A specific number or range (e.g. 83 or 1-5) always loads exactly what you typed, reviewed or not.">?</span> <input id="manage-numbers" placeholder="e.g. 83 or 1-5 or all" value="${esc(savedNumbers)}" onkeydown="if (event.key === 'Enter') loadManageTable()"></label>
-      <button onclick="loadManageTable()" class="mt-9">Load</button>
-    </div>
-    <div id="manage-table-wrap"></div>
     <div class="card">
       <h4>Need new ideas?</h4>
       <p class="mt-0 muted">
@@ -7002,6 +7595,18 @@ function manageForm() {
       <div id="concepts-trend-panel"></div>
       <div id="concepts-result"></div>
     </div>`;
+}
+function manageNumbersKey() { return `manageNumbers:${state.project}`; }
+
+function manageForm() {
+  const savedNumbers = localStorage.getItem(manageNumbersKey()) || '';
+  return `
+    <div class="row">
+      <label class="flex-1">Number(s) <span class="mf-help" title="'all' loads every row with a spec EXCEPT ones already moved to Reviewed -- those are done, and reloading them just brings back an old spec with nothing left to act on. A specific number or range (e.g. 83 or 1-5) always loads exactly what you typed, reviewed or not.">?</span> <input id="manage-numbers" placeholder="e.g. 83 or 1-5 or all" value="${esc(savedNumbers)}" onkeydown="if (event.key === 'Enter') loadManageTable()"></label>
+      <button onclick="loadManageTable()" class="mt-9">Load</button>
+    </div>
+    <div id="manage-table-wrap"></div>
+    ${ideasCardHtml()}`;
 }
 
 // Lazy -- only hits the network the first time the checkbox is actually
@@ -7075,8 +7680,11 @@ async function requestMoreConcepts() {
 // restarting the server doesn't drop back to an empty Manage tab every
 // time, same as the last-selected-project persistence.
 async function loadManageTable() {
-  const numbersStr = document.getElementById('manage-numbers').value;
-  localStorage.setItem(manageNumbersKey(), numbersStr);
+  // On a Tale's page there is no numbers box: the editor holds that Tale.
+  const numbersInput = document.getElementById('manage-numbers');
+  const taleMode = !numbersInput && state.view === 'tales' && !!(state.tales && state.tales.open);
+  const numbersStr = numbersInput ? numbersInput.value : taleMode ? String(state.tales.open) : '';
+  if (numbersInput) localStorage.setItem(manageNumbersKey(), numbersStr);
   const wrap = document.getElementById('manage-table-wrap');
   if (!numbersStr.trim()) { wrap.innerHTML = ''; return; }
   // The "loading..." placeholder below collapses this (often very tall)
@@ -7115,8 +7723,14 @@ async function loadManageTable() {
     } catch (e) { state.kfBackend = 'all_local'; }
     const data = await api('GET', `/api/manage-rows?project=${encodeURIComponent(state.project)}&numbers=${encodeURIComponent(numbersStr)}`);
     state.manageRows = data.rows;
+    if (taleMode && data.rows[0]) {
+      const i = state.tales.rows.findIndex(r => r.number === data.rows[0].number);
+      if (i !== -1) state.tales.rows[i] = data.rows[0];
+      manageOpenRows.add(data.rows[0].number);
+    }
     renderManageTable();
     resumeActiveVideoGenJob();
+    if (taleMode && data.rows[0]) { refreshTaleHead(data.rows[0]); renderTalesList(); }
     window.scrollTo(0, scrollY);
   } catch (e) { wrap.innerHTML = `<pre>ERROR: ${e.message}</pre>`; }
 }
@@ -7172,7 +7786,8 @@ function manageCellHtml(field, value) {
 function manageCellPreviewHtml(value) {
   const v = value || '';
   const hasContent = !!v.trim();
-  const preview = hasContent ? esc(v.length > 70 ? v.slice(0, 70) + '…' : v) : '<span class="muted">(empty)</span>';
+  const full = state.view === 'tales' && inNewShell();
+  const preview = hasContent ? esc(!full && v.length > 70 ? v.slice(0, 70) + '…' : v) : '<span class="muted">(empty)</span>';
   return `<div class="mf-cell-row">
     <div class="mf-cell-preview" onclick="expandManageCell(this)">${preview}</div>
     ${hasContent ? `<button type="button" class="mf-cell-clear" onclick="clearManageCell(this, event)" title="Clear this field">&times;</button>` : ''}
