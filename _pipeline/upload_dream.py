@@ -63,6 +63,7 @@ Prints one JSON line to stdout:
 import argparse
 import json
 import os
+import re
 import sys
 import time
 from datetime import datetime, timedelta, timezone
@@ -703,6 +704,15 @@ def imported_snippet(spec):
     return snippet
 
 
+def numbered_title(label, number, title):
+    """"<label> #N <title>", the title every made video goes out with. A
+    title that already starts with "<label> #<digits>" (one written before
+    titles were kept bare) loses that part first, so it is never doubled."""
+    title = re.sub(rf"^\s*{re.escape(label)}\s*#\s*\d+\s*[:.\-\u2013\u2014]?\s*", "", title or "",
+                   flags=re.I).strip() or title
+    return f"{label} #{number} {title}"
+
+
 def build_metadata(spec, template, number):
     if spec.get("source") == "youtube":
         # Text only: an imported video's visibility, schedule and flags
@@ -746,7 +756,7 @@ def build_metadata(spec, template, number):
             # mismatch every project using a different label, even
             # though the FILE was found under the right "Tale #N ..."
             # name -- the two must always agree.
-            "title": f"{template.get('episode_label', 'Dream')} #{number} {spec['title']}",
+            "title": numbered_title(template.get('episode_label', 'Dream'), number, spec['title']),
             "description": description,
             "tags": all_tags,
             "categoryId": template.get("category_id", "24"),

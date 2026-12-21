@@ -3199,7 +3199,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.10.10</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.10.11</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
@@ -7169,7 +7169,12 @@ function taleStage(row) {
 function taleTitle(row) {
   if (row.empty_slot) return 'Needs an idea';
   const t = String(row.title || '').replace(/^Tale #\d+:\s*/, '');
-  return row.exists ? t : t.split(/\s+[\u2014-]\s+/)[0];
+  // Every title the same way, without "Dream #91 " in front: the list
+  // shows the number already, and YouTube gets it added on upload.
+  const label = videoLabel().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const shown = (row.exists ? t : t.split(/\s+[\u2014-]\s+/)[0])
+    .replace(new RegExp('^\\s*' + label + '\\s*#\\s*\\d+\\s*[:.\\-\u2013\u2014]?\\s*', 'i'), '');
+  return shown || t;
 }
 
 // Publish date of number n from the upload template's schedule, as
@@ -7394,7 +7399,7 @@ function taleNeeds() {
   }
   out.sort((a, b) => a.order - b.order || a.row.number - b.row.number);
   const toRender = rows.filter(r => taleStage(r) === 'render');
-  if (toRender.length) out.push({ group: 'render', text: `${toRender.length} Tale${toRender.length === 1 ? '' : 's'} ready to render`, sub: fmtRanges(toRender.map(r => r.number)), order: 2 });
+  if (toRender.length) out.push({ group: 'render', text: `${toRender.length} ${videoLabel(toRender.length !== 1)} ready to render`, sub: fmtRanges(toRender.map(r => r.number)), order: 2 });
   const due = ideasDueSoon();
   if (due.length) out.push({ group: 'write', text: `${due.length} idea${due.length === 1 ? '' : 's'} due within ${IDEA_DUE_DAYS} days, no script`, sub: fmtRanges(due), order: 1.5 });
   const empty = rows.filter(r => taleStage(r) === 'empty');

@@ -902,7 +902,7 @@ def recent_titles_for_dedup(limit=15):
     index = load_json(INDEX_PATH, [])
     entries = [e for e in index if isinstance(e, dict)]
     entries.sort(key=lambda e: e.get("number", 0))
-    return [{"number": e.get("number"), "title": e.get("title"),
+    return [{"number": e.get("number"), "title": bare_title(e.get("title")),
               "premise": e.get("premise")} for e in entries[-limit:]]
 
 
@@ -1218,7 +1218,7 @@ def _simple_prompt_title_and_style(existing_spec, master_list_entry, style_optio
     if master_list_entry:
         # "Tale #12: The Title Here -- A premise sentence..."
         after_colon = master_list_entry.split(":", 1)[-1].strip()
-        title = after_colon.split("—")[0].strip() or after_colon
+        title = bare_title(after_colon.split("—")[0].strip() or after_colon) or after_colon
     else:
         # No title anywhere: let the model invent one from this project's
         # own CREATIVE.md rather than handing it another channel's subject.
@@ -2487,6 +2487,7 @@ def set_concept_idea(number, title, idea, line=""):
     same place (an empty slot is filled). Refused once the number has a
     script, a video or went out: from then on the script is what counts."""
     title, idea, line = (str(v or "").strip() for v in (title, idea, line))
+    title = bare_title(title)
     if not title or not idea:
         raise SystemExit("[dream_step] an idea needs a title and the idea itself.")
     if "—" in title or '"' in title:
@@ -3346,7 +3347,7 @@ def build_concepts_request_payload(project_name, count, web_search_available,
         numbers = sorted(int(n) for n in numbers)
         count = len(numbers)
         old = {e["number"]: e for e in list_concept_entries()}
-        replacing = [f'#{n} {old[n]["title"]}' for n in numbers if n in old and not old[n]["empty"]] or None
+        replacing = [f'#{n} {bare_title(old[n]["title"])}' for n in numbers if n in old and not old[n]["empty"]] or None
     else:
         numbers = _numbers_for_new_ideas(count)
     start_at = numbers[0]
@@ -3354,7 +3355,7 @@ def build_concepts_request_payload(project_name, count, web_search_available,
     # channel these are the only record of what it has already made.
     made = sorted((e for e in _index_lines() if isinstance(e.get("number"), int) and e.get("title")),
                   key=lambda e: e["number"])
-    recent_titles = [f'#{e["number"]} {e["title"]}' for e in made[-40:]]
+    recent_titles = [f'#{e["number"]} {bare_title(e["title"])}' for e in made[-40:]]
 
     research_clause = (
         "Use web search to research what performs well in this content genre, then "
@@ -3469,7 +3470,7 @@ def commit_concepts_response(project_name, count, response, numbers=None):
         idea = str(entry.get("idea") or "").strip()
         if not idea and entry.get("animal"):   # the older animal/role shape
             idea = f"A {entry['animal']} {entry.get('role', '')}".strip()
-        title = str(entry.get("title") or "").strip()
+        title = bare_title(entry.get("title"))
         if not title or not idea:
             raise SystemExit(
                 f"[dream_step] concepts response entry {offset + 1} has no title or idea.\n"
@@ -3613,6 +3614,9 @@ def _validate_and_normalize_spec(number, spec, allow_custom_beats=False, positiv
     default negative_prompt) -- raises SystemExit on any failure,
     same as do_write_spec always has."""
     spec["number"] = number
+    # An imported video's title is its YouTube title and goes back as it is.
+    if spec.get("source") != "youtube" and isinstance(spec.get("title"), str):
+        spec["title"] = bare_title(spec["title"]) or spec["title"]
 
     if not spec.get("negative_prompt"):
         spec["negative_prompt"] = DEFAULT_NEGATIVE_PROMPT
@@ -4878,6 +4882,17 @@ def get_episode_label():
         except Exception:
             pass
     return "Dream"
+
+
+def bare_title(title, label=None):
+    """A title without the "<label> #N " in front. The upload puts that in
+    front of every title it sends (upload_dream.build_metadata), so a made
+    Tale keeps only its own words. Videos imported from a channel keep
+    their whole YouTube title, and a model shown those titles copies the
+    "Dream #91 " part, which would go out as "Dream #92 Dream #92 ..."."""
+    label = (label or get_episode_label()).strip()
+    pattern = rf"^\s*{re.escape(label)}\s*#\s*\d+\s*[:.\-\u2013\u2014]?\s*"
+    return re.sub(pattern, "", str(title or ""), flags=re.I).strip()
 
 
 def render_folder_name(label, number, title):
