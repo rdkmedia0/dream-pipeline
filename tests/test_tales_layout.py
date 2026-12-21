@@ -206,5 +206,16 @@ class RenderingFromTalesTest(unittest.TestCase):
 
 
 
+
+class ProjectMarkTest(unittest.TestCase):
+    """The rail's top square shows the project and opens Projects."""
+
+    def test_it_is_a_button_to_projects(self):
+        page = PAGE
+        self.assertIn('class="nav-mark" data-nav="projects"', page)
+        self.assertIn("if (key === 'projects')", page)
+        self.assertIn("projectInitials(state.project)", page)
+
+
 if __name__ == "__main__":
     unittest.main()

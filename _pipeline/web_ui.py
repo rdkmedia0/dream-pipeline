@@ -3199,7 +3199,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.10.11</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.10.12</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
@@ -7018,7 +7018,7 @@ function renderMainNav() {
   };
   const moreCurrent = !chatShown && (state.view === 'creative' || state.view === 'help');
   nav.innerHTML = `
-    <span class="nav-mark" aria-hidden="true"></span>
+    <button type="button" class="nav-mark" data-nav="projects" title="Switch project" aria-label="Project: ${esc(state.project || '')}. Switch project">${esc(projectInitials(state.project))}</button>
     ${place('tales', esc(videoLabel(true)))}${place('analytics', 'Numbers')}${place('upload', 'Publish')}
     <button type="button" class="nav-item" data-nav="chat" aria-pressed="${chatShown}">${navSvg('chat')}<span>Chat</span></button>
     <span class="nav-gap"></span>
@@ -7032,8 +7032,22 @@ document.getElementById('main-nav').addEventListener('click', (ev) => {
   if (key === 'more') { toggleMoreMenu(btn); return; }
   closeMoreMenu();
   if (key === 'chat') { toggleChat(); return; }
+  if (key === 'projects') {
+    leaveTaleOk().then(ok => { if (ok) { document.body.classList.remove('chat-open'); goToProjectList(); } });
+    return;
+  }
   goToPlace(key);
 });
+
+// The rail's top button: which project this is, at a glance, and the way
+// to another one. "DreamCatchAi" -> "DC", "Animal Talk Demo" -> "AT".
+function projectInitials(name) {
+  const s = String(name || '').trim();
+  const caps = s.match(/[A-Z0-9]/g) || [];
+  const words = s.split(/[\s_-]+/).filter(Boolean);
+  const pick = words.length > 1 ? words.map(w => w[0]) : (caps.length > 1 ? caps : [s[0] || '?']);
+  return pick.slice(0, 2).join('').toUpperCase();
+}
 
 async function goToPlace(key) {
   if (key === 'tales' && state.view === 'tales' && !(phoneLayout.matches && document.body.dataset.pane === 'panel')) {
