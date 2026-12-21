@@ -1744,3 +1744,18 @@ body.new-shell:not(.chat-open) .sidebar { display: none; }
 .tl-pickbar.is-ideas .btn-primary { flex-basis: 100%; }
 .tl-pickbar .tl-danger:not(:disabled) { color: var(--danger); }
 @media (max-width: 900px) { .tl-body:has(.tl-pickbar.is-ideas) { padding-bottom: 136px; } }
+/* The status bar for background work (v1.10.10): over every page, above
+   the bottom bar on a phone, top right on a wide screen. */
+#job-bars { position: fixed; z-index: 60; right: 16px; top: 16px; width: min(380px, calc(100vw - 32px)); display: grid; gap: 8px; pointer-events: none; }
+.job-bar { pointer-events: auto; display: flex; align-items: flex-start; gap: 10px; padding: 12px 14px; border-radius: 12px; border: 1px solid var(--border); background: var(--card-bg); color: var(--fg); box-shadow: 0 6px 24px rgb(0 0 0 / 0.18); font-size: 14px; }
+.job-bar-spin { flex: none; margin-top: 2px; }
+.job-bar-text { display: grid; gap: 2px; flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.job-bar-text span { color: var(--muted-fg); }
+.job-bar-icon { flex: none; display: grid; place-items: center; width: 20px; height: 20px; border-radius: 50%; font-size: 12px; font-weight: 700; color: #fff; background: var(--warning); }
+.job-bar.is-done .job-bar-icon { background: color-mix(in srgb, #2e9d57 90%, black); }
+.job-bar.is-failed .job-bar-icon { background: var(--danger); }
+.job-bar.is-partial, .job-bar.is-failed { border-color: color-mix(in srgb, var(--warning) 60%, var(--border)); }
+.job-bar-close { flex: none; min-height: 0; padding: 0 4px; border: 0; background: none; box-shadow: none; color: var(--muted-fg); font-size: 20px; line-height: 1; }
+@media (max-width: 900px) {
+  #job-bars { top: auto; left: 12px; right: 12px; width: auto; bottom: calc(72px + env(safe-area-inset-bottom)); }
+}

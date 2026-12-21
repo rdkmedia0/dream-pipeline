@@ -1531,6 +1531,62 @@ def h_spec_row_save(qs, body):
     return {"ok": ok, "log": log}
 
 
+def _write_scripts_job(job_id, rows, verbose):
+    """Writes several Tales' scripts one after another, as Auto-generate
+    does row by row, but on the server: it keeps going when the page is
+    closed or the phone sleeps, and the page can show how far it is and
+    which ones failed (JOBS[job_id]["results"]). One failure doesn't stop
+    the rest."""
+    with JOBS_LOCK:
+        JOBS[job_id].setdefault("results", [])
+    for row in rows:
+        number = int(row["number"])
+        with JOBS_LOCK:
+            JOBS[job_id]["current_number"] = number
+            if JOBS[job_id].get("cancelled"):
+                break
+        workflow = ds.TYPE_TO_WORKFLOW.get((row.get("type") or "t2v").strip().lower(), "fp8_t2v")
+        print(f"#{number}: writing...")
+        error = None
+        try:
+            if row.get("spec", True):
+                ds.write_row_spec(number, workflow, row.get("fields") or {},
+                                  (row.get("note") or "").strip() or None, verbose=verbose)
+            if row.get("keyframes"):
+                ds.write_row_keyframes(number, workflow, row.get("kf_fields") or {}, verbose=verbose,
+                                       keep_pictures=row.get("keep_pictures") or ())
+        except (Exception, SystemExit) as e:
+            error = str(e).replace("[dream_step] ", "").strip() or type(e).__name__
+            print(f"#{number}: FAILED - {error}")
+        else:
+            print(f"#{number}: done")
+        with JOBS_LOCK:
+            JOBS[job_id]["results"].append({"number": number, "ok": error is None, "error": error})
+    with JOBS_LOCK:
+        JOBS[job_id]["current_number"] = None
+
+
+def h_write_scripts(qs, body):
+    """Starts writing the given rows' scripts as a background job and
+    returns its id at once. rows: what each row's form holds now
+    (number, type, fields, note; spec/keyframes say which to write).
+    Refused while another write for one of these numbers is running."""
+    project = _project_from_body(body)
+    rows = [r for r in (body.get("rows") or []) if r.get("number") is not None]
+    if not rows:
+        raise ValueError("no rows to write")
+    numbers = [int(r["number"]) for r in rows]
+    with JOBS_LOCK:
+        busy = sorted({n for j in JOBS.values() if j["project"] == project and j["kind"] == "write"
+                       and j["status"] in ("queued", "running") for n in j["numbers"]} & set(numbers))
+    if busy:
+        raise ValueError(f"#{', '.join(map(str, busy))} {'is' if len(busy) == 1 else 'are'} already being written.")
+    job_id = uuid.uuid4().hex[:12]
+    _start_job(project, "write", numbers, _write_scripts_job, job_id, rows, bool(body.get("verbose")),
+               job_id=job_id)
+    return {"ok": True, "job_id": job_id, "numbers": numbers}
+
+
 def h_manage_clear_content(qs, body):
     """Wipes spec content for every given row number -- see
     clear_spec_content's own docstring for exactly what that touches
@@ -2784,6 +2840,7 @@ ROUTES = {
     ("POST", "/api/youtube/judge-best-by"): h_judge_best_by,
     ("GET", "/api/manage-rows"): h_manage_rows,
     ("POST", "/api/manage/spec"): h_spec_row_save,
+    ("POST", "/api/manage/write-scripts"): h_write_scripts,
     ("POST", "/api/manage/clear-content"): h_manage_clear_content,
     ("POST", "/api/manage/keyframes"): h_keyframes_row_save,
     ("POST", "/api/manage/image"): h_image_upload,
@@ -3142,7 +3199,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.10.9</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.10.10</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
@@ -7237,6 +7294,7 @@ async function renderTalesView() {
     if (state.view !== 'tales' || !document.getElementById('tales')) return;
     state.tales.rows = rows.rows.filter(r => r.exists || r.from_concept_list || r.uploaded);
     state.tales.olderLoaded = state.tales.olderDone = false;   // the recent rows only: fetch the older ones again
+    resumeWriteJobs();
   } catch (e) {
     document.getElementById('tl-body').innerHTML = `<pre>ERROR: ${esc(e.message)}</pre>`;
     return;
@@ -7707,6 +7765,7 @@ function taleIdeaHtml(row) {
 // After an idea changes: its row again from the server, then the list
 // and its page.
 async function reloadTaleRow(n) {
+  if (!state.tales || !state.tales.rows) return;
   const numbers = [].concat(n);
   const res = await api('GET', `/api/manage-rows?project=${encodeURIComponent(state.project)}&numbers=${numbers.join(',')}`);
   const rows = state.tales.rows;
@@ -9900,11 +9959,37 @@ async function runManageSave(selected) {
   if (!keep) return;
   const btn = document.getElementById('manage-run-video-btn');
   const verbose = document.getElementById('manage-verbose').checked;
+  // Several rows: one job on the server, followed by the status bar
+  // (trackWriteJob), so it keeps going if the page closes and shows how
+  // far it is. One row stays a plain request, as before.
+  if (selected.length > 1) {
+    const rows = [];
+    for (const row of selected) {
+      const current = readManageRow(document.querySelector(`tr[data-number="${row.number}"]`));
+      const spec = specNeedsSave(row, current);
+      const keyframes = current.type !== 't2v' && kfNeedsSave(row, current);
+      if (!spec && !keyframes) continue;
+      state.manageRowSnapshots[row.number] = row;
+      rows.push({ number: current.number, type: current.type, fields: current.fields, note: current.note,
+        spec, keyframes, kf_fields: current.kfFields, keep_pictures: keep[row.number] || [] });
+    }
+    if (!rows.length) {
+      document.getElementById('manage-results').innerHTML = '<div class="card"><pre>Nothing changed -- no rows needed a save.</pre></div>';
+      return;
+    }
+    try {
+      const job = await api('POST', '/api/manage/write-scripts', { project: state.project, rows, verbose });
+      trackWriteJob(job.job_id, job.numbers, state.project);
+    } catch (e) {
+      showJobBar({ state: 'failed', title: 'Scripts not started', detail: e.message });
+    }
+    return;
+  }
   btn.disabled = true;
   const originalLabel = btn.textContent;
   btn.textContent = 'Generating...';
   document.getElementById('manage-results').innerHTML =
-    `<div class="card"><span class="mf-spinner"></span><span class="badge">working</span> saving ${selected.length} row(s)...</div>`;
+    `<div class="card"><span class="mf-spinner"></span><span class="badge">working</span> writing #${selected[0].number}...</div>`;
   const results = [];
   try {
     for (const row of selected) {
@@ -9925,6 +10010,80 @@ async function runManageSave(selected) {
   if (resultsEl) resultsEl.innerHTML =
     `<div class="card"><pre>${esc(results.length ? results.join('\n\n') : 'Nothing changed -- no rows needed a save.')}</pre></div>`;
   state.status = await api('GET', `/api/status?project=${encodeURIComponent(state.project)}`);
+}
+
+// The status bar: what is running in the background, then how it ended.
+// On every page (it sits above the bottom bar on a phone), so leaving the
+// page that started it doesn't hide it. One bar per job, newest on top.
+function showJobBar({ id = 'job-bar', state: st, title, detail = '', closable = st !== 'running' }) {
+  let wrap = document.getElementById('job-bars');
+  if (!wrap) { wrap = document.createElement('div'); wrap.id = 'job-bars'; document.body.appendChild(wrap); }
+  let bar = document.getElementById(id);
+  if (!bar) { bar = document.createElement('div'); bar.id = id; wrap.prepend(bar); }
+  bar.className = `job-bar is-${st}`;
+  bar.setAttribute('role', 'status');
+  bar.innerHTML = `${st === 'running' ? '<span class="mf-spinner job-bar-spin" aria-hidden="true"></span>' : `<span class="job-bar-icon" aria-hidden="true">${st === 'done' ? '&#10003;' : '!'}</span>`}
+    <span class="job-bar-text"><strong>${esc(title)}</strong>${detail ? `<span>${esc(detail)}</span>` : ''}</span>
+    ${closable ? '<button type="button" class="job-bar-close" aria-label="Close">&times;</button>' : ''}`;
+  const close = bar.querySelector('.job-bar-close');
+  if (close) close.onclick = () => bar.remove();
+}
+
+const trackedWriteJobs = new Set();
+// Follows a script-writing job to the end: "2 of 5 done, now #94", then
+// which were written and which failed, and why. The Tales list and the
+// open page reload as each one lands.
+async function trackWriteJob(jobId, numbers, project) {
+  if (trackedWriteJobs.has(jobId)) return;
+  trackedWriteJobs.add(jobId);
+  const id = `job-bar-${jobId}`, total = numbers.length;
+  let seen = 0;
+  for (;;) {
+    let job;
+    try { job = await api('GET', `/api/job/${jobId}`); } catch (e) { await new Promise(r => setTimeout(r, 4000)); continue; }
+    const results = job.results || [];
+    if (results.length > seen && state.project === project && state.tales && state.tales.rows) {
+      seen = results.length;
+      try { await reloadTaleRow(numbers); } catch (e) { /* the next one catches up */ }
+    }
+    if (job.status === 'queued' || job.status === 'running') {
+      showJobBar({ id, state: 'running', title: `Writing scripts: ${results.length} of ${total} done`,
+        detail: `${job.current_number ? `Now #${job.current_number}. ` : ''}Runs on the server, so you can leave this page.` });
+      await new Promise(r => setTimeout(r, 2000));
+      continue;
+    }
+    const ok = results.filter(r => r.ok).map(r => r.number);
+    const bad = results.filter(r => !r.ok);
+    const left = numbers.filter(n => !results.some(r => r.number === n));
+    // The same reason once, for all the numbers it hit, first sentence only.
+    const reasons = new Map();
+    for (const r of bad) {
+      const text = String(r.error || 'failed').replace(/^#\d+:\s*/, '').split('\n')[0].split(' -- ')[0].split(/(?<=[.!?])\s/)[0];
+      reasons.set(text, (reasons.get(text) || []).concat(r.number));
+    }
+    const why = [...reasons].map(([text, ns]) => `#${fmtRanges(ns)}: ${text}`)
+      .concat(left.length ? [`#${fmtRanges(left)} not written (${job.error || 'stopped'}).`] : []).join(' ');
+    showJobBar({ id, state: bad.length || left.length ? (ok.length ? 'partial' : 'failed') : 'done',
+      title: ok.length === total ? `Scripts written for #${fmtRanges(ok)}`
+        : `${ok.length} of ${total} scripts written${ok.length ? ` (#${fmtRanges(ok)})` : ''}`,
+      detail: why });
+    if (state.project === project) {
+      try { await reloadTaleRow(numbers); } catch (e) { /* shown on the next visit */ }
+      if (state.tales && state.tales.open === 'review' && document.getElementById('manage-table-wrap')) loadManageTable();
+    }
+    trackedWriteJobs.delete(jobId);
+    return;
+  }
+}
+
+// A write started earlier (another page load, another device) is followed
+// again: the bar comes back with where it is.
+async function resumeWriteJobs() {
+  if (!state.project) return;
+  try {
+    const active = (await api('GET', `/api/active-jobs?project=${encodeURIComponent(state.project)}`)).jobs;
+    active.filter(j => j.kind === 'write').forEach(j => trackWriteJob(j.job_id, j.numbers, state.project));
+  } catch (e) { /* tried again on the next load */ }
 }
 
 // Whether ANY row in the selection has a genuinely blank required field
