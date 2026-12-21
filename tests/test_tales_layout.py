@@ -117,7 +117,7 @@ class WriteSeveralTest(unittest.TestCase):
         self.assertIn("writing ? 'Select'", PAGE)
         self.assertIn("data-tl-idea-remove", PAGE)
         self.assertIn("replace: numbers", PAGE)
-        self.assertIn("openRenderReview([...t.pick].sort((a, b) => a - b), t.filter === 'idea')", PAGE)
+        self.assertIn("openRenderReview(t.filter === 'idea' ? writableNumbers() : [...t.pick].sort((a, b) => a - b), t.filter === 'idea')", PAGE)
         start = PAGE.index("async function openRenderReview(numbers, write = false)")
         body = PAGE[start:PAGE.index("\n}", start)]
         self.assertIn("if (write) handleManagePrimaryClick();", body)   # goes through the billing confirm

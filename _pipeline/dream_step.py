@@ -2653,6 +2653,7 @@ def remove_concept_entries(numbers):
     lines = path.read_text(encoding="utf-8").splitlines()
     if any(not entries[n]["empty"] for n in numbers):
         _keep_copy(path, "concepts")
+    _remember_turned_down([entries[n] for n in numbers if not entries[n]["empty"] and not entries[n]["taken_by"]])
     emptied = []
     for number in numbers:
         index = next(i for i, line in enumerate(lines) if re.match(rf"^Tale #{number}:", line))
@@ -2665,6 +2666,32 @@ def remove_concept_entries(numbers):
         emptied.append(number)
     path.write_text("\n".join(line for line in lines if line.strip()) + "\n", encoding="utf-8")
     return emptied
+
+
+TURNED_DOWN_KEEP = 30
+
+
+def _turned_down_path():
+    return DATA_DIR / "turned_down_ideas.json"
+
+
+def _remember_turned_down(entries):
+    """Keeps the ideas a person removed or rewrote (newest last, the last
+    TURNED_DOWN_KEEP), so the next ideas request can tell the model not to
+    bring them back: a slot emptied and filled again came back with the
+    same gag in new words."""
+    gone = [f'{bare_title(e.get("title"))}: {e.get("description") or ""}'.strip(": ")
+            for e in entries if e.get("title")]
+    if not gone:
+        return
+    kept = load_json(_turned_down_path(), [])
+    kept = [t for t in kept if isinstance(t, str) and t not in gone] + gone
+    _turned_down_path().write_text(json.dumps(kept[-TURNED_DOWN_KEEP:], indent=2, ensure_ascii=False),
+                                   encoding="utf-8")
+
+
+def turned_down_ideas():
+    return [t for t in load_json(_turned_down_path(), []) if isinstance(t, str)]
 
 
 def remove_concept_entry(number):
@@ -3350,6 +3377,9 @@ def build_concepts_request_payload(project_name, count, web_search_available,
         replacing = [f'#{n} {bare_title(old[n]["title"])}' for n in numbers if n in old and not old[n]["empty"]] or None
     else:
         numbers = _numbers_for_new_ideas(count)
+    # Ideas removed or rewritten before: a slot emptied and filled again
+    # must not get the same idea back in other words.
+    replacing = (replacing or []) + [t for t in turned_down_ideas() if t not in (replacing or [])] or None
     start_at = numbers[0]
     # The channel's own titles, newest last: for a project set up from a
     # channel these are the only record of what it has already made.
@@ -3477,10 +3507,11 @@ def commit_concepts_response(project_name, count, response, numbers=None):
                 f"EXPECTED: every entry has title, idea and line.\n"
                 f"TO FIX: ask again; nothing was written.")
         lines.append(f"Tale #{numbers[offset]}: {title} — "
-                     f"{idea.rstrip('.')}. \"{str(entry.get('line') or '').strip()}\"")
+                     f"{idea.rstrip('.')}. \"{_spoken_line(entry.get('line'))}\"")
     existing = concept_list_path.read_text(encoding="utf-8").splitlines() if concept_list_path.exists() else []
     if old and any(not old[n]["empty"] for n in numbers):
         _keep_copy(concept_list_path, "concepts")   # ideas are being rewritten
+        _remember_turned_down([old[n] for n in numbers if not old[n]["empty"]])
     for n in numbers:
         if old.get(n, {}).get("has_spec"):
             clear_spec_content(n)   # its script was for the old idea
@@ -3493,6 +3524,13 @@ def commit_concepts_response(project_name, count, response, numbers=None):
             existing[slot] = line
     concept_list_path.write_text("\n".join(old for old in existing if old.strip()) + "\n", encoding="utf-8")
     print(f"[dream_step] wrote {len(response)} concept entries to {concept_list_path}")
+
+
+def _spoken_line(line):
+    """The line as it sits between the entry's own quotation marks: the
+    model sometimes quotes it itself, which gave ""Line."" on #97."""
+    line = str(line or "").strip().strip('"\u201c\u201d').strip()
+    return line.replace('"', "'")
 
 
 def clear_spec_content(number):

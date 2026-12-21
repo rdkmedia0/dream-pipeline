@@ -1407,7 +1407,7 @@ body.new-shell:not(.chat-open) .sidebar { display: none; }
 /* The review page: one block per Tale, its tick shown so one can be left out. */
 #tale-page.tp-review .manage-table tbody tr { align-items: stretch; text-align: left; padding: 18px 0 26px; border-top: 2px solid var(--border); }
 #tale-page.tp-review .manage-table tbody tr > td { width: auto; max-width: none; }
-#tale-page.tp-review .manage-table tbody tr::before { content: "Tale #" attr(data-number); order: 0; font-size: 1.1rem; font-weight: 700; }
+#tale-page.tp-review .manage-table tbody tr::before { content: var(--unit-label, "Tale #") attr(data-number); order: 0; font-size: 1.1rem; font-weight: 700; }
 #tale-page.tp-review .manage-table tbody tr td:nth-child(1) { display: flex; order: 0; align-items: center; gap: 10px; padding: 10px 14px; }
 #tale-page.tp-review .manage-table tbody tr td:nth-child(1)::before { content: "Include this one"; order: 2; margin: 0; font-size: 14px; font-weight: 600; text-transform: none; letter-spacing: 0; color: var(--fg); }
 #tale-page.tp-review .manage-table tbody tr td:nth-child(1) input { width: 22px; height: 22px; margin: 0; }
@@ -1769,3 +1769,8 @@ body.new-shell:not(.chat-open) .sidebar { display: none; }
 @media (max-width: 900px) {
   #job-bars { top: auto; left: 12px; right: 12px; width: auto; bottom: calc(72px + env(safe-area-inset-bottom)); }
 }
+
+/* An empty slot: the idea form is the only next step (v1.10.12). */
+/* The phone rules make .mf-actions display: contents !important, so its
+   children are hidden instead. */
+#tale-page.tp-empty-slot .mf-actions, #tale-page.tp-empty-slot .mf-actions > * { display: none; }

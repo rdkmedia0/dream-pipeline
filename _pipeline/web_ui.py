@@ -327,7 +327,7 @@ def _run_job(job_id, fn, *args, **kwargs):
                 JOBS[job_id]["error"] = "Cancelled by user"
             elif result is False:
                 JOBS[job_id]["status"] = "failed"
-                JOBS[job_id]["error"] = "See log above for what failed."
+                JOBS[job_id]["error"] = JOBS[job_id].get("error") or "See log above for what failed."
             else:
                 JOBS[job_id]["status"] = "done"
     except (Exception, SystemExit) as e:
@@ -1564,6 +1564,11 @@ def _write_scripts_job(job_id, rows, verbose):
             JOBS[job_id]["results"].append({"number": number, "ok": error is None, "error": error})
     with JOBS_LOCK:
         JOBS[job_id]["current_number"] = None
+        results = JOBS[job_id]["results"]
+        if results and not any(r["ok"] for r in results):
+            # Nothing written: the job failed, whatever the reasons were.
+            JOBS[job_id]["error"] = "No script was written."
+            return False
 
 
 def h_write_scripts(qs, body):
@@ -5129,10 +5134,11 @@ async function renderProjectList() {
     <div class="card"><h2>Projects</h2>
     <label>Choose a project
       <select id="project-select" onchange="this.value && selectProject(this.value)">
-        <option value="">-- select --</option>
-        ${projects.map(p => `<option value="${esc(p)}">${esc(p)}</option>`).join('')}
+        <option value="">Choose...</option>
+        ${projects.map(p => `<option value="${esc(p)}"${p === state.cameFrom ? ' selected' : ''}>${esc(p)}</option>`).join('')}
       </select>
     </label>
+    ${state.cameFrom && projects.includes(state.cameFrom) ? `<button class="btn-primary" id="project-back" data-project="${esc(state.cameFrom)}">Back to ${esc(state.cameFrom)}</button>` : ''}
     <button onclick="showNewProject()">+ New project</button>
     ${projects.length ? `
     <h3 class="mt-15">Manage projects</h3>
@@ -5146,6 +5152,8 @@ async function renderProjectList() {
 }
 
 app.addEventListener('click', (ev) => {
+  const back = ev.target.closest('#project-back');
+  if (back) { selectProject(back.dataset.project); return; }
   const btn = ev.target.closest('button[data-project-action]');
   if (!btn) return;
   const name = btn.dataset.projectName;
@@ -5232,6 +5240,8 @@ async function deleteProjectFlow(name) {
 
 function goToProjectList() {
   localStorage.removeItem('lastProject');
+  // Shown as the choice on the picker, with a way straight back to it.
+  state.cameFrom = state.project || state.cameFrom || null;
   state.project = null;
   state.view = null;
   document.body.classList.remove('new-shell', 'chat-open');
@@ -7301,8 +7311,10 @@ async function renderTalesView() {
         <div class="tl-filters" id="tl-filters" role="group" aria-label="Show"></div>
         <div class="tl-body" id="tl-body"><div class="muted tl-pad">Loading the plan...</div></div>
       </section>
-      <section class="tale-page" id="tale-page" aria-label="Tale"></section>
+      <section class="tale-page" id="tale-page" aria-label="${esc(videoLabel())}"></section>
     </div>`;
+  // The review page heads each block "<label> #N" in CSS (app.css).
+  document.getElementById('tales').style.setProperty('--unit-label', `"${videoLabel().replace(/["\\]/g, '')} #"`);
   renderTaleFilters();
   try {
     const [rows] = await Promise.all([
@@ -7334,7 +7346,7 @@ async function renderTalesView() {
     const pick = waiting ? null : want || keep || taleNeeds()[0]?.row || rows.find(r => taleStage(r) !== 'published') || rows[0];
     if (waiting) document.getElementById('tale-page').innerHTML = `<div class="tp-empty muted">Opening #${state.tales.want}...</div>`;
     else if (pick) openTale(pick.number, { push: false, scroll: false });
-    else document.getElementById('tale-page').innerHTML = '<div class="tp-empty muted">No Tales yet. Add ideas below the list.</div>';
+    else document.getElementById('tale-page').innerHTML = `<div class="tp-empty muted">No ${esc(videoLabel(true))} yet. Add ideas below the list.</div>`;
   }
 }
 
@@ -7395,6 +7407,17 @@ function pickableNumbers() {
   const t = state.tales;
   const stages = t.filter === 'idea' ? ['idea', 'empty'] : [t.filter];
   return t.rows.filter(r => stages.includes(taleStage(r))).map(r => r.number);
+}
+// Add ideas stays open or closed as the person left it, across redraws.
+document.addEventListener('toggle', (e) => {
+  if (e.target.classList && e.target.classList.contains('tl-ideas') && state.tales) state.tales.ideasOpen = e.target.open;
+}, true);
+
+// The ticked ideas that have one: an empty slot has nothing to write from.
+function writableNumbers() {
+  const t = state.tales;
+  return [...(t.pick || [])].filter(n => { const r = t.rows.find(x => x.number === n); return r && !r.empty_slot; })
+    .sort((a, b) => a - b);
 }
 function ideasDueSoon() {
   const soon = Date.now() + IDEA_DUE_DAYS * 864e5;
@@ -7471,10 +7494,10 @@ function renderTalesList() {
   const pickable = ['render', 'idea'].includes(t.filter);
   const writing = t.filter === 'idea';
   const picking = pickable && t.pick;
-  const pickBtn = pickable && rows.length > 1 && !q
+  const pickBtn = pickable && rows.length > (writing ? 0 : 1) && !q
     ? `<button type="button" class="tl-fill" data-tl-pick>${picking ? 'Cancel' : writing ? 'Select' : 'Render several'}</button>` : '';
   const noLink = t.filter === 'published' ? t.rows.filter(r => taleStage(r) === 'published' && !r.youtube_id).length : 0;
-  const planNote = nextIdea && t.filter === 'todo' && !q ? `<span class="muted">first idea without a script: #${nextIdea.number}</span>`
+  const planNote = nextIdea && t.filter === 'todo' && !q ? `<span class="muted">next to write: #${nextIdea.number}</span>`
     : noLink && t.olderDone && !t.backfillNote ? `<button type="button" class="tl-fill" data-tl-backfill title="Copies each missing link from the YouTube numbers (Numbers tab). Links already recorded are kept.">Fill ${noLink} missing link${noLink === 1 ? '' : 's'}</button>` : '';
   const fillNote = t.filter === 'published' && t.backfillNote ? `<p class="tl-fill-note muted">${esc(t.backfillNote)}</p>` : '';
   const importHtml = managing && !q ? (t.rows.length ? `<div class="tl-import">
@@ -7510,9 +7533,10 @@ function renderTalesList() {
       <button type="button" data-tl-pick-all>${t.pick.size ? 'None' : `All ${pickableNumbers().length}`}</button>
       ${writing ? `<button type="button" data-tl-idea-new${t.pick.size ? '' : ' disabled'}>New ideas</button>
       <button type="button" class="tl-danger" data-tl-idea-remove${t.pick.size ? '' : ' disabled'}>Remove</button>` : ''}
-      <button type="button" class="btn-primary" data-tl-review${t.pick.size ? '' : ' disabled'}>${writing ? `Write ${t.pick.size || ''} script${t.pick.size === 1 ? '' : 's'}` : `Review ${t.pick.size || ''} and render`}</button>
+      ${writing ? `<button type="button" class="btn-primary" data-tl-review${writableNumbers().length ? '' : ' disabled'}>Write ${writableNumbers().length || ''} script${writableNumbers().length === 1 ? '' : 's'}</button>`
+        : `<button type="button" class="btn-primary" data-tl-review${t.pick.size ? '' : ' disabled'}>Review ${t.pick.size || ''} and render</button>`}
     </div>` : ''}
-    <details class="tl-ideas"${managing ? ' hidden' : ''}>
+    <details class="tl-ideas"${managing ? ' hidden' : ''}${t.ideasOpen ? ' open' : ''}>
       <summary>Add ideas <span class="muted">${conceptListLeftText()}</span></summary>
       ${ideasCardHtml()}
       <button type="button" onclick="openConceptListModal()">Edit the concept list</button>
@@ -7546,7 +7570,7 @@ app.addEventListener('click', async (ev) => {
   }
   if (ev.target.closest('[data-tl-idea-remove]')) { removeIdeas([...t.pick].sort((a, b) => a - b)); return; }
   if (ev.target.closest('[data-tl-idea-new]')) { replaceIdeas([...t.pick].sort((a, b) => a - b)); return; }
-  if (ev.target.closest('[data-tl-review]')) { openRenderReview([...t.pick].sort((a, b) => a - b), t.filter === 'idea'); return; }
+  if (ev.target.closest('[data-tl-review]')) { openRenderReview(t.filter === 'idea' ? writableNumbers() : [...t.pick].sort((a, b) => a - b), t.filter === 'idea'); return; }
   const g = ev.target.closest('[data-tl-group]');
   if (g) {
     if (g.dataset.tlGroup === 'upload') goToPlace('upload');
@@ -7732,6 +7756,7 @@ function taleHeadHtml(row) {
   const main = {
     watch: '<button type="button" class="btn-primary" data-tp="approve" title="Moves the video to Reviewed. Nothing is uploaded.">Approve video</button>',
     ready: '<button type="button" class="btn-primary" data-tp="publish">Go to Publish</button>',
+    empty: '',   // the idea form below is the next step: nothing to write from yet
     published: row.youtube_id ? `<a class="tp-link-btn" href="https://youtu.be/${esc(row.youtube_id)}" target="_blank" rel="noopener">Open on YouTube</a>` : '',
   }[stage] ?? `<button type="button" class="btn-primary" data-tp="run">${stage === 'render' ? 'Render video' : 'Write the script'}</button>`;
   return `<header class="tp-head">
@@ -7752,7 +7777,7 @@ function taleVideoHtml(row) {
     // youtube-nocookie: no YouTube cookies until the video is played.
     return `<section class="tp-video tp-yt" aria-label="Video">${navigator.onLine
       ? `<div class="tp-yt-frame"><iframe src="https://www.youtube-nocookie.com/embed/${yt}?playsinline=1&rel=0" title="#${row.number} on YouTube" allow="encrypted-media; picture-in-picture; fullscreen" allowfullscreen loading="lazy" referrerpolicy="strict-origin-when-cross-origin"></iframe></div>`
-      : '<p class="muted m-0">Offline. This Tale plays from YouTube once the tool can reach the internet.</p>'}
+      : `<p class="muted m-0">Offline. This ${esc(videoLabel())} plays from YouTube once the tool can reach the internet.</p>`}
       <p class="muted tp-yt-note">From YouTube; no copy on the server.${talePublishDate(row.number) > new Date() ? ` Scheduled: plays here once public on ${esc(fmtTaleDate(row.number, true))}.` : ''} <a href="https://youtu.be/${yt}" target="_blank" rel="noopener">Open on YouTube</a></p>
     </section>`;
   }
@@ -7905,10 +7930,10 @@ async function openRenderReview(numbers, write = false) {
   page.innerHTML = `
     <div class="tp-top"><button type="button" class="tp-back" data-tale-back><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="m15 6-6 6 6 6"/></svg>${esc(videoLabel(true))}</button></div>
     <header class="tp-head"><div class="tp-head-main">
-      <div class="tp-meta">${rows.length} Tales: ${esc(numberRanges(numbers))}</div>
+      <div class="tp-meta">${rows.length} ${esc(videoLabel(rows.length !== 1))}: ${esc(numberRanges(numbers))}</div>
       <h2 class="tp-title">${write ? 'Write scripts' : 'Review and render'}</h2>
     </div></header>
-    <p class="tp-fold-note muted">${write ? 'Once the scripts are written, read them here, then render.' : 'Read each script before rendering. Untick a Tale to leave it out. Edits are saved when you render.'}</p>
+    <p class="tp-fold-note muted">${write ? 'Once the scripts are written, read them here, then render.' : `Read each script before rendering. Untick one to leave it out. Edits are saved when you render.`}</p>
     <div id="manage-table-wrap"></div>`;
   rows.forEach(r => manageOpenRows.add(r.number));
   state.manageRows = rows;
@@ -7927,6 +7952,8 @@ function renderTalePage(row) {
   // and the workflow and script fold away.
   const uploaded = taleStage(row) === 'published';
   page.classList.toggle('tp-uploaded', uploaded);
+  // An empty slot has nothing to write or render from until it has an idea.
+  page.classList.toggle('tp-empty-slot', taleStage(row) === 'empty');
   page.innerHTML = `
     <div class="tp-top"><button type="button" class="tp-back" data-tale-back><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="m15 6-6 6 6 6"/></svg>${esc(videoLabel(true))}</button></div>
     ${taleHeadHtml(row)}
@@ -8327,24 +8354,26 @@ function workflowToType(workflow) {
 // "Need new ideas?": under Manage in the classic layout, under the plan in
 // Tales.
 function ideasCardHtml() {
+  // Empty slots first: coming from "1 empty slot", 1 is the number wanted.
+  const empty = (state.tales && state.tales.rows || []).filter(r => r.empty_slot).length;
+  const note = state.tales && state.tales.ideasNote;
   return `
     <div class="card">
       <h4>Need new ideas?</h4>
       <p class="mt-0 muted">
-        Dispatches a real request to a web-search-capable agent -- it researches what
-        performs well in this genre, then follows this project's own CREATIVE.md for tone
-        and format, and appends the results to the master concept list. Can take a while.
+        Searches the web for what works in this genre and writes ideas in this project's style.
+        They fill empty slots first, then go at the end of the plan. Takes a minute or two.
       </p>
       <div class="row">
-        <label class="flex-1">How many <input id="concepts-count" type="number" min="1" value="5" class="w-6r"></label>
-        <button class="btn-primary" onclick="requestMoreConcepts()">Research &amp; add ideas</button>
+        <label class="flex-1">How many <input id="concepts-count" type="number" min="1" value="${empty || 5}" class="w-6r"></label>
+        <button class="btn-primary" id="concepts-go" onclick="requestMoreConcepts()">Research &amp; add ideas</button>
       </div>
-      <label class="w-auto gap-4 mt-4 row" title="Feeds this channel's own top-performing video titles/tags (real YouTube Analytics data) into idea generation, and lets the AI merge two well-performing concepts into one new idea when it genuinely fits. Requires at least one project's Analytics tab to have been refreshed at least once.">
+      <label class="w-auto gap-4 mt-4 row" title="Uses the titles and tags of this channel's best videos to guide the ideas. Needs Numbers refreshed once.">
         <input type="checkbox" id="concepts-use-trends" class="w-auto" onchange="onConceptsTrendToggle(this)">
         Use performance trends (optional)
       </label>
       <div id="concepts-trend-panel"></div>
-      <div id="concepts-result"></div>
+      <div id="concepts-result">${note ? `<p class="m-0">${esc(note)}</p>` : ''}</div>
     </div>`;
 }
 function manageNumbersKey() { return `manageNumbers:${state.project}`; }
@@ -8414,16 +8443,44 @@ async function requestMoreConcepts() {
   const useTrends = document.getElementById('concepts-use-trends')?.checked || false;
   const trendProjects = [...document.querySelectorAll('.concepts-trend-project:checked')].map(cb => cb.value);
   const result = document.getElementById('concepts-result');
-  result.innerHTML = '<div class="muted">researching (real web search, this can take a minute or two)...</div>';
+  const go = document.getElementById('concepts-go');
+  // One request at a time: a second tap would pay for a second batch.
+  if (go) { go.disabled = true; go.textContent = 'Researching...'; }
+  if (state.tales) state.tales.ideasNote = '';
+  result.innerHTML = `<p class="m-0 muted" role="status"><span class="mf-spinner"></span> Finding ${count} idea${count === 1 ? '' : 's'}. This takes a minute or two.</p>`;
   try {
     const data = await api('POST', '/api/concepts', {
       project: state.project, count, use_trends: useTrends, trend_projects: trendProjects
     });
-    result.innerHTML = `<pre>Added ${data.count} new concept(s) to the master list.</pre>`;
+    const done = `Added ${data.count} idea${data.count === 1 ? '' : 's'}.`;
     state.status = await api('GET', `/api/status?project=${encodeURIComponent(state.project)}`);
+    if (state.view === 'tales' && state.tales) {
+      // The plan shows them at once, with the card still open on the result.
+      state.tales.ideasNote = done;
+      state.tales.ideasOpen = true;
+      await reloadTalesRows();
+    } else {
+      result.innerHTML = `<p class="m-0">${done}</p>`;
+    }
   } catch (e) {
-    result.innerHTML = `<pre>ERROR: ${e.message}</pre>`;
+    result.innerHTML = `<pre>ERROR: ${esc(e.message)}</pre>`;
+  } finally {
+    const again = document.getElementById('concepts-go');
+    if (again) { again.disabled = false; again.textContent = 'Research & add ideas'; }
   }
+}
+
+// The plan's rows again, as renderTalesView loads them, without redrawing
+// the page around them: new ideas show where they landed.
+async function reloadTalesRows() {
+  const t = state.tales;
+  if (!t || state.view !== 'tales' || !document.getElementById('tl-body')) return;
+  const rows = await api('GET', `/api/manage-rows?project=${encodeURIComponent(state.project)}&numbers=${encodeURIComponent(tableRange())}`);
+  if (state.tales !== t) return;
+  t.rows = rows.rows.filter(r => r.exists || r.from_concept_list || r.uploaded);
+  t.olderLoaded = t.olderDone = false;
+  renderTalesList();
+  loadOlderTales();
 }
 
 // Remembers the last-loaded range (per project) and the table/single view
@@ -8921,8 +8978,8 @@ function renderManageTable() {
               title="Sends the title, description and tags to YouTube.">Update YouTube</button>
       </div>
       <p id="tp-yt-offline" class="muted text-sm m-0" hidden>Reconnect YouTube to change the video there.</p>
-      <button id="manage-clear-btn" class="btn-danger" onclick="runManageClearContent()">Clear content</button>
-      <span class="mf-help" title="Empties the title, idea, script and tags.">?</span>
+      <button id="manage-clear-btn" class="btn-danger" onclick="runManageClearContent()">Clear script</button>
+      <span class="mf-help" title="Deletes the script. The idea stays.">?</span>
       <label class="w-auto gap-3 ml-auto row" title="Shows every step in the results.">
         <input type="checkbox" id="manage-verbose" class="w-auto">Detailed log
       </label>
@@ -10102,7 +10159,67 @@ async function resumeWriteJobs() {
   try {
     const active = (await api('GET', `/api/active-jobs?project=${encodeURIComponent(state.project)}`)).jobs;
     active.filter(j => j.kind === 'write').forEach(j => trackWriteJob(j.job_id, j.numbers, state.project));
+    const renders = active.filter(j => j.kind === 'generate' || j.kind === 'rework').map(j => j.job_id);
+    if (renders.length) followRenderJobs(renders);
   } catch (e) { /* tried again on the next load */ }
+}
+
+// A render's own status bar, like the one for writing: which number, how
+// long, how far the current stage is, and how it ended. Built from the
+// render jobs' status (Render video starts a generate and a rework job).
+function renderBarFrom(jobs) {
+  const isActive = j => j.status === 'queued' || j.status === 'running';
+  const active = jobs.filter(isActive);
+  const failed = jobs.filter(j => j.status === 'failed');
+  const nums = [...new Set(jobs.flatMap(j => j.numbers || []))].sort((a, b) => a - b);
+  const which = nums.length ? `#${fmtRanges(nums)}` : 'the video';
+  if (active.length) {
+    const cur = jobs.map(j => j.current_number).find(n => n !== undefined && n !== null);
+    const el = jobs.find(j => j.elapsed_s !== undefined && j.elapsed_s !== null);
+    const time = el ? `, ${Math.floor(el.elapsed_s / 60)}:${String(el.elapsed_s % 60).padStart(2, '0')}` : '';
+    const pj = jobs.find(j => j.comfyui === 'rendering' && j.percent !== undefined && j.percent !== null);
+    const step = active.some(j => j.stage === 'waiting for ComfyUI') ? 'Waiting for the video server. '
+      : pj ? `This stage ${pj.percent}% done. ` : active.every(j => j.status === 'queued') ? 'Queued. ' : 'Starting. ';
+    showJobBar({ id: 'render-bar', state: 'running', title: `Rendering ${cur !== undefined ? `#${cur}` : which}${time}`,
+      detail: `${step}Runs on the server, so you can leave this page.` });
+  } else if (failed.some(j => j.error === 'Cancelled by user')) {
+    showJobBar({ id: 'render-bar', state: 'failed', title: `Render of ${which} cancelled` });
+  } else if (failed.length) {
+    const why = failed.map(j => j.error).filter(Boolean).join(' ').split('\n')[0];
+    showJobBar({ id: 'render-bar', state: 'failed', title: `Render of ${which} failed`, detail: why || 'Its page shows the log.' });
+  } else {
+    showJobBar({ id: 'render-bar', state: 'done', title: `${which} rendered`, detail: 'Watch it on its page, then approve it.' });
+  }
+}
+
+// After a reload: follows renders started earlier, for the bar only.
+const followedRenders = new Set();
+async function followRenderJobs(ids) {
+  const key = ids.join(',');
+  if (followedRenders.has(key)) return;
+  followedRenders.add(key);
+  for (;;) {
+    let jobs;
+    try { jobs = await Promise.all(ids.map(id => api('GET', `/api/job/${id}`))); }
+    catch (e) { await new Promise(r => setTimeout(r, 4000)); continue; }
+    renderBarFrom(jobs);
+    if (!jobs.some(j => j.status === 'queued' || j.status === 'running')) break;
+    await new Promise(r => setTimeout(r, 3000));
+  }
+  if (state.view === 'tales') { try { await reloadTalesRows(); } catch (e) { /* the next load shows it */ } }
+}
+
+// While a render runs, the buttons that would start another one or wipe
+// its script are off. The top Render video button would have cancelled it.
+function setRenderBusy(on) {
+  const clear = document.getElementById('manage-clear-btn');
+  if (clear) clear.disabled = on;
+  document.querySelectorAll('[data-tp="run"]').forEach(b => {
+    if (on && !b.dataset.label) b.dataset.label = b.textContent;
+    b.disabled = on;
+    b.textContent = on ? 'Rendering...' : (b.dataset.label || b.textContent);
+    if (!on) delete b.dataset.label;
+  });
 }
 
 // Whether ANY row in the selection has a genuinely blank required field
@@ -10428,9 +10545,8 @@ async function runManageClearContent() {
   if (!selected.length) { alert('No rows selected (untick the header checkbox to deselect all, or tick at least one row).'); return; }
   const numbers = selected.map(r => r.number);
   if (!await confirmModal(
-    `Clear the script of #${fmtRanges(numbers)}? Title, premise, prompts and tags go back to blank. ` +
-    `Finished videos are not affected. The tool keeps a copy of the old script on its disk ` +
-    `(_data/replaced) and the pictures under Earlier, but there is no undo button.`)) return;
+    `Delete the script of #${fmtRanges(numbers)}? The idea stays, so the script can be written again. ` +
+    `Videos are not touched. A copy of the old script is kept, and the pictures stay under Earlier.`)) return;
   const btn = document.getElementById('manage-clear-btn');
   btn.disabled = true;
   const originalLabel = btn.textContent;
@@ -10599,6 +10715,8 @@ async function pollManageJobs(jobIds, btn, originalLabel) {
   // While ComfyUI is down its own status is "unknown", which shows nothing.
   const waiting = active.some(j => j.stage === 'waiting for ComfyUI')
     ? 'ComfyUI is not answering. Waiting for it, then this carries on.' : '';
+  const rendering = jobs.some(j => j.kind === 'generate' || j.kind === 'rework');
+  if (rendering) { renderBarFrom(jobs); setRenderBusy(active.length > 0); }
   const combinedLog = jobs.map(j => j.log).filter(Boolean).join('\n');
   const combinedError = jobs.map(j => j.error).filter(Boolean).join('\n');
   const spinner = active.length ? '<span class="mf-spinner"></span>' : '';
@@ -10618,13 +10736,18 @@ async function pollManageJobs(jobIds, btn, originalLabel) {
   const statusBadgeClass = overallStatus === 'done' ? 'badge-ok'
     : overallStatus === 'failed' ? 'badge-danger' : 'badge-warn';
   const failureCallout = overallStatus === 'failed' ? renderFailureCallout(combinedLog, combinedError) : '';
+  // The raw log is for Detailed log; otherwise it sits closed under "Log".
+  const resultsEl = document.getElementById('manage-results');
+  const pre = `<pre>${esc(combinedLog)}${combinedError ? '\n\nERROR:\n' + esc(combinedError) : ''}</pre>`;
+  const logOpen = !!(resultsEl && resultsEl.querySelector('details.mf-log[open]'));
+  const logBlock = document.getElementById('manage-verbose')?.checked ? pre
+    : `<details class="mf-log"${logOpen ? ' open' : ''}><summary>Log</summary>${pre}</details>`;
   const html = `<div class="card">
     <div class="row">${spinner}<span class="badge ${statusBadgeClass}">${esc(overallStatus)}</span>${waiting || comfy ? `<span class="muted">${esc(waiting || comfy)}</span>` : ''}${elapsedText ? `<span class="muted">${esc(elapsedText)}</span>` : ''}</div>
     ${progressBar}
     ${failureCallout}
-    <pre>${esc(combinedLog)}${combinedError ? '\n\nERROR:\n' + esc(combinedError) : ''}</pre>
+    ${logBlock}
   </div>`;
-  const resultsEl = document.getElementById('manage-results');
   // Every 2s poll rebuilds this <pre> as a BRAND NEW element (innerHTML
   // replace), which resets its scroll position to the top every time --
   // reading the growing tail of a multi-minute render meant fighting the

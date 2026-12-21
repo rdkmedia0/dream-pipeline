@@ -77,6 +77,13 @@ class WriteJobTest(unittest.TestCase):
         self.assertIn("#96: FAILED", job["log"])
         self.assertIsNone(job["current_number"])
 
+    def test_a_job_that_wrote_nothing_failed(self):
+        # Review 2026-12-21: both ChatAiMals scripts failed, the job said "done".
+        job = self.wait(self.start([96])["job_id"])
+        self.assertEqual(job["status"], "failed")
+        self.assertEqual(job["error"], "No script was written.")
+        self.assertEqual([r["ok"] for r in job["results"]], [False])
+
     def test_it_shows_as_active_and_the_same_numbers_cant_start_twice(self):
         self.gate.clear()
         out = self.start([92, 93])
