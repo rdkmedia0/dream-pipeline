@@ -192,6 +192,7 @@ class NumbersPageTest(unittest.TestCase):
     def test_the_review_card_says_whether_it_matches_the_numbers(self):
         self.assertIn("analyticsAiReviewHtml(a.ai_review, hasData, a.ai_review_current, a.judge_best_by)", PAGE)
         self.assertIn("The numbers were refreshed after it.", PAGE)
+        self.assertIn("before the choice below existed", PAGE)   # a review saved before v1.10.4
         self.assertIn('"ai_review_current": youtube_analytics.review_is_current(cache, judge_by)', PAGE)
         self.assertIn('data-nb-judge="${v}"', PAGE)
         self.assertIn("('POST', '/api/youtube/judge-best-by'", PAGE)
