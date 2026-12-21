@@ -7,7 +7,7 @@
   {
     "key": "variety_exclusions",
     "label": "Variety & exclusions",
-    "hint": "Rules against repeating species/roles/tropes/closing lines across scripts, and any specific banned cliches."
+    "hint": "Rules against repeating characters/settings/tropes/closing lines across scripts, and any specific banned cliches."
   },
   {
     "key": "dialogue_audio",
@@ -22,7 +22,7 @@
   {
     "key": "anatomy",
     "label": "Anatomy accuracy",
-    "hint": "Rules keeping each animal's real anatomy correct through every pose."
+    "hint": "Rules keeping each character's anatomy or form correct through every pose."
   },
   {
     "key": "fml2v_prompts",

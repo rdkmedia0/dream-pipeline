@@ -164,8 +164,8 @@ def default_spec_prompt_template():
         return SPEC_PROMPT_TEMPLATE_PATH.read_text(encoding="utf-8")
     return ('# TASK\nGenerate an original $genre script titled "$title" '
             '($duration seconds, $style).$direction\n\n$rules\n\n'
-            '# TOPIC EXCLUSIONS\nDo not repeat concepts, roles, or animal '
-            'species from:\n$exclusions\n\n# OUTPUT FORMAT REQUIREMENTS\n'
+            '# TOPIC EXCLUSIONS\nDo not repeat concepts, characters, or '
+            'settings from:\n$exclusions\n\n# OUTPUT FORMAT REQUIREMENTS\n'
             'Return ONLY a valid JSON object with keys: title, premise, '
             'positive_prompt, negative_prompt (CSV, starting with '
             '"$negative_baseline"), description, tags (CSV), '
@@ -1210,7 +1210,7 @@ def _simple_prompt_title_and_style(existing_spec, master_list_entry, style_optio
     if not title_locked:
         return _INVENT_NEW_TITLE_PLACEHOLDER, random.choice(style_options)
     if existing_spec:
-        title = existing_spec.get("title") or "an animal doing something unexpected"
+        title = existing_spec.get("title") or _INVENT_NEW_TITLE_PLACEHOLDER
         positive = existing_spec.get("positive_prompt") or ""
         style = next((s for s in style_options if s in positive), None) \
             or random.choice(style_options)
@@ -1220,7 +1220,9 @@ def _simple_prompt_title_and_style(existing_spec, master_list_entry, style_optio
         after_colon = master_list_entry.split(":", 1)[-1].strip()
         title = after_colon.split("—")[0].strip() or after_colon
     else:
-        title = "an animal doing something unexpected"
+        # No title anywhere: let the model invent one from this project's
+        # own CREATIVE.md rather than handing it another channel's subject.
+        title = _INVENT_NEW_TITLE_PLACEHOLDER
     return title, random.choice(style_options)
 
 
@@ -1321,12 +1323,14 @@ def lean_spec_instructions(note, concept_entry, reviewed_examples, locked_fields
                       "them, just stay consistent with them, and only write the keys "
                       "listed in schema_hint.")
     if concept_entry and not note:
-        parts.append("Use master_list_entry's animal/role, don't invent a different one.")
+        parts.append("Use master_list_entry's idea and characters, don't invent a different one.")
     parts.append("Check recent_titles_for_dedup so this doesn't repeat a recent one.")
     if reviewed_examples:
-        parts.append("reviewed_examples are real Tales from this channel that already "
+        parts.append("reviewed_examples are real videos from this channel that already "
                       "shipped -- use them as your style/tone/format reference.")
-    parts.append("Write a genuinely funny, well-paced Tale filling the schema_hint format, "
+    # The tone (funny, eerie, calm...) is each project's own, set by its
+    # CREATIVE.md and approved examples -- never assumed here.
+    parts.append("Write a well-paced script in the tone creative_guidance asks for, filling the schema_hint format, "
                   f"with the final timestamp landing at EXACTLY {_target_duration_timestamp()} "
                   "(the rendered clip is this fixed length -- anything shorter renders as "
                   "dead air at the end -- do not stop early).")
@@ -1791,15 +1795,14 @@ def build_spec_request_payload(number, note=None, workflow=None):
            "If existing_spec is set, this is a REGEN -- keep whatever's still "
            "good, fix what was wrong.\n\n") +
         "If master_list_entry is set and there's no human direction above, use "
-        "its exact animal/role -- don't invent a different concept. If neither "
+        "its exact idea and characters -- don't invent a different concept. If neither "
         "is set, originate one following creative_guidance, checking "
         "recent_titles_for_dedup for near-duplicates. "
-        + ("reviewed_examples are Tales a human actually approved -- the real bar, "
+        + ("reviewed_examples are videos a human actually approved -- the real bar, "
            "not just what's been drafted recently. Use them for two things: don't "
-           "repeat an animal+role pairing or joke-type that already shipped there, "
-           "and match their comedic tightness (short, quotable punchline lines; a "
-           "specific voice played with real commitment, not flat/hedging "
-           "exposition)." if reviewed_examples else
+           "repeat a character, setup or idea that already shipped there, "
+           "and match their tone and tightness (a specific voice played with "
+           "real commitment, not flat/hedging exposition)." if reviewed_examples else
            "reviewed_examples is empty -- nothing approved yet for this channel, so "
            "rely on creative_guidance alone.")
         + trend_clause
@@ -1980,12 +1983,11 @@ def build_row_spec_payload(number, locked_fields, note, workflow, show_existing_
         "(e.g. if locked_fields has a title, your positive_prompt must match that "
         "story, not a different one). "
         + ("If master_list_entry is set and there's no human direction above, use "
-           "its exact animal/role -- don't invent a different concept. " if concept_entry else "") +
+           "its exact idea and characters -- don't invent a different concept. " if concept_entry else "") +
         "Check recent_titles_for_dedup for near-duplicates. "
-        + ("reviewed_examples are the human-approved bar (Tales actually accepted, "
-           "not just drafted) -- avoid repeating their animal+role pairings/joke-"
-           "types, and match their comedic tightness (short, quotable punchlines; a "
-           "committed specific voice). " if reviewed_examples else
+        + ("reviewed_examples are the human-approved bar (videos actually accepted, "
+           "not just drafted) -- avoid repeating their characters, setups or ideas, "
+           "and match their tone and tightness (a committed specific voice). " if reviewed_examples else
            "reviewed_examples is empty -- nothing approved yet for this channel. ") +
         "Follow creative_guidance."
         + trend_clause
@@ -2153,8 +2155,8 @@ def generate_feedback_revision(number, workflow, fields, note, verbose=False, ma
             "bark?\", \"what should change here?\", \"what would you suggest?\" are ALL "
             "\"advice\" -- the human is asking to be TOLD how, not asking you to already "
             "do it. \"revision\" is reserved for an actual IMPERATIVE COMMAND with no "
-            "question mark: \"fix it\", \"the joke didn't land, rewrite it\", \"make the "
-            "porcupine react to the impact\". If human_direction contains a \"?\" or "
+            "question mark: \"fix it\", \"the ending fell flat, rewrite it\", \"make the "
+            "character react to the impact\". If human_direction contains a \"?\" or "
             "starts with how/what/should/could/would/why, default to \"advice\" -- only "
             "override that default if the rest of the sentence is unambiguously also a "
             "command (e.g. \"why not just remove it?\" is still borderline -- prefer "
@@ -2175,8 +2177,8 @@ def generate_feedback_revision(number, workflow, fields, note, verbose=False, ma
             "REQUIRED when response_type is \"revision\", otherwise an empty "
             "string. 1-3 sentences, plain human-readable prose (NOT spec/story "
             "content) explaining what you changed and why, written directly to "
-            "the human -- e.g. \"Since you mentioned the melon joke didn't land, "
-            "I rewrote the second beat's dialogue and removed the melon prop "
+            "the human -- e.g. \"Since you mentioned the ending fell flat, "
+            "I rewrote the last beat's dialogue and removed the extra prop "
             "entirely.\" Address the feedback note's actual complaint "
             "specifically, don't just restate that you made changes."),
     }
@@ -2978,6 +2980,9 @@ def guess_animal_query(title):
     which is still a better search term than nothing."""
     if not title:
         return ""
+    # "Dream #01 Corridors" -> "Corridors": the episode label and number
+    # are never what the picture is of.
+    title = re.sub(r"^\s*\S+\s+#\d+\s*", "", title) or title
     m = re.match(r"^(?:The\s+)?(.+?)'s\b", title.strip(), re.IGNORECASE)
     if m:
         return m.group(1).strip()
@@ -3956,9 +3961,9 @@ def do_review_images(number):
                           f"trajectory/side), and end with PASS or FAIL.")
             else:
                 prompt = ("Review this reference image for a video generation pipeline. "
-                          "Describe the animal/subject and whether its anatomy looks "
-                          "natural and correct for whatever art style is used (not "
-                          "deformed or a hybrid of multiple animals). Do not judge "
+                          "Describe the main subject (person, animal, creature or object) and whether "
+                          "its anatomy or form looks natural and correct for whatever art style is "
+                          "used (not deformed, not a hybrid of several things). Do not judge "
                           "whether the style itself is photorealistic or animated/CGI -- "
                           "either is acceptable, only judge internal consistency and "
                           "anatomical correctness. End with PASS or FAIL.")
@@ -3995,11 +4000,11 @@ def do_review_images(number):
             # the checklist structure, not a holistic question.
             b64_all = [base64.b64encode(p.read_bytes()).decode("utf-8") for p in images]
             prompt = (f"These {len(images)} keyframes ({', '.join(p.stem for p in images)}) "
-                      f"are meant to be the SAME continuous physical scene -- same animal, "
+                      f"are meant to be the SAME continuous physical scene -- same main subject, "
                       f"same setting, same objects -- at different moments of one action.\n"
                       f"Answer each question with YES or NO, then a final verdict:\n"
-                      f"1. Is it the same animal/species throughout, with natural "
-                      f"(not deformed/hybrid) anatomy in every image?\n"
+                      f"1. Is it the same main subject (person, animal, creature or object) "
+                      f"throughout, with natural (not deformed/hybrid) anatomy or form in every image?\n"
                       f"2. Is every fixed object (fence, gap/hole, furniture, background "
                       f"structures) identical in position, size, and shape across all images?\n"
                       f"3. Is the background/setting identical across all images?\n"
