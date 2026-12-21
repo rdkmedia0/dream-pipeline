@@ -92,6 +92,46 @@ class ImportedChannelTest(unittest.TestCase):
         self.assertIn("Being Chased", seen["prompt"])
         self.assertEqual([e["number"] for e in ds.list_concept_entries()], [4])
 
+    def stray_ideas(self):
+        """The ideas DreamCatchAi got before v1.10.2: on imported #1 and #2,
+        plus #4, a real idea that owns its number."""
+        (self.data / "concepts.md").write_text(
+            'Tale #1: The Archivist\'s Echo — A barn owl archivist. "Breathe."\n'
+            'Tale #2: Pressure Depth — A manta ray diver. "Deeper."\n'
+            'Tale #4: The Endless Staircase — A sleeper climbs. "Up."\n', encoding="utf-8")
+
+    def test_ideas_on_imported_numbers_are_marked_taken(self):
+        self.stray_ideas()
+        taken = {e["number"]: e["taken_by"] for e in ds.list_concept_entries()}
+        self.assertEqual(taken, {1: "Corridors", 2: "Falling", 4: None})
+
+    def test_moving_puts_them_at_the_end_of_the_plan_where_ideas_show(self):
+        self.stray_ideas()
+        moved = web_ui.h_concept_list_move({}, {"project": PROJECT, "numbers": [2, 1]})["moved"]
+        self.assertEqual(moved, {1: 5, 2: 6})                       # after #4, in their own order
+        entries = {e["number"]: e for e in ds.list_concept_entries()}
+        self.assertEqual(sorted(entries), [4, 5, 6])
+        self.assertEqual(entries[5]["title"], "The Archivist's Echo")
+        self.assertFalse(entries[5]["has_spec"] or entries[5]["taken_by"])
+        [kept] = list((self.data / "replaced").glob("concepts_*.md"))   # the list before the move
+        self.assertIn("Tale #1: The Archivist", kept.read_text(encoding="utf-8"))
+
+    def test_removing_leaves_no_gap(self):
+        self.stray_ideas()
+        web_ui.h_concept_list_remove({}, {"project": PROJECT, "number": 1})
+        self.assertEqual([e["number"] for e in ds.list_concept_entries()], [2, 4])
+        self.assertEqual(ds.plan_end_number(), 5)
+
+    def test_an_idea_that_owns_its_number_is_never_moved_or_removed(self):
+        self.stray_ideas()
+        with self.assertRaises(SystemExit):
+            ds.remove_concept_entry(4)
+        with self.assertRaises(SystemExit):
+            ds.move_concept_entry_to_end(4)
+        with self.assertRaises(SystemExit):                          # nothing moves if one is refused
+            ds.move_concept_entries_to_end([1, 4])
+        self.assertIn(4, [e["number"] for e in ds.list_concept_entries()])
+
     def test_the_older_animal_shape_is_still_written(self):
         ds.commit_concepts_response(PROJECT, 1, [
             {"number": 4, "title": "The Pigeon's Critique", "animal": "Pigeon", "role": "Fashion Critic",

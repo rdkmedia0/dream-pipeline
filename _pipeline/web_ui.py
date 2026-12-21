@@ -874,6 +874,17 @@ def h_concept_list_get(qs, body):
     return {"entries": ds.list_concept_entries()}
 
 
+def h_concept_list_move(qs, body):
+    _project_from_body(body)
+    return {"moved": ds.move_concept_entries_to_end(int(n) for n in (body.get("numbers") or [body.get("number")]))}
+
+
+def h_concept_list_remove(qs, body):
+    _project_from_body(body)
+    ds.remove_concept_entry(int(body["number"]))
+    return {"ok": True}
+
+
 def h_concept_list_replace(qs, body):
     _project_from_body(body)
     ds.replace_concept_entry(int(body["number"]), body.get("text") or "")
@@ -2774,6 +2785,8 @@ ROUTES = {
     ("POST", "/api/creative-fields"): h_creative_fields_save,
     ("GET", "/api/concept-list"): h_concept_list_get,
     ("POST", "/api/concept-list/replace"): h_concept_list_replace,
+    ("POST", "/api/concept-list/move"): h_concept_list_move,
+    ("POST", "/api/concept-list/remove"): h_concept_list_remove,
     ("GET", "/api/golden-rules"): h_golden_rules_get,
     ("POST", "/api/golden-rules"): h_golden_rules_save,
     ("POST", "/api/golden-rules/generate"): h_golden_rules_generate,
@@ -11991,15 +12004,35 @@ async function reviewGoldenRules() {
 // entries (a toggle shows them) since editing concepts.md text has no
 // effect on a spec/video that already exists -- see
 // replace_concept_entry's own docstring for why that's safe.
+// The one exception: an idea on a number a video imported from the
+// channel holds (DreamCatchAi's first ideas landed on #1-#5) can never
+// be made there, so it can be moved to the end of the plan or removed;
+// neither leaves a gap. Those always show, with their own buttons.
 async function openConceptListModal() {
   const overlay = document.createElement('div');
   overlay.className = 'mf-confirm-overlay';
   document.body.appendChild(overlay);
   let entries = [];
   let showUsed = false;
+  let conceptListChanged = false;
+  // Moved ideas belong in the Tales list's Ideas: reload it on close.
+  const close = async () => {
+    overlay.remove();
+    if (!conceptListChanged) return;
+    // The Tales list's range and "left in the concept list" come from status.
+    await refreshStatusCounts();
+    if (state.view === 'tales') renderTalesView();
+  };
   const render = (loading) => {
-    const visible = entries.filter(e => showUsed || !e.has_spec);
-    const rows = visible.map(e => `
+    const stray = entries.filter(e => e.taken_by);
+    const visible = entries.filter(e => e.taken_by || showUsed || !e.has_spec);
+    const rows = visible.map(e => e.taken_by ? `
+      <tr class="cl-stray">
+        <td>#${e.number} <span class="badge badge-warn" title="${esc(e.taken_by)} already went out as #${e.number}">taken</span></td>
+        <td>${esc(e.raw)}</td>
+        <td class="cl-actions"><button type="button" class="cl-move" data-number="${e.number}">Move to end</button>
+          <button type="button" class="cl-remove" data-number="${e.number}">Remove</button></td>
+      </tr>` : `
       <tr>
         <td>#${e.number}${e.has_spec ? ' <span class="badge badge-ok" title="A spec already exists for this number -- editing this list entry has no effect on it.">used</span>' : ''}</td>
         <td>
@@ -12010,10 +12043,12 @@ async function openConceptListModal() {
     overlay.innerHTML = `
       <div class="max-w-44r card mf-confirm-card">
         <p class="mf-confirm-message">Manage concept list</p>
-        <p class="text-sm muted">Raw ideas from this project's concepts.md, one row
-          per number. To drop an idea you don't want, type a different one over it -- there's no
-          delete here (these numbers become the actual upload order once specced, so removing one
-          would leave a permanent gap instead of just being reused).</p>
+        <p class="text-sm muted">Ideas from concepts.md, one per number. Numbers are publish
+          dates, so an idea can't be deleted: type a new one over it.</p>
+        ${stray.length ? `<div class="cl-stray-note"><p class="text-sm">${stray.length === 1 ? '1 idea sits' : `${stray.length} ideas sit`}
+          on numbers your channel's videos already use, so ${stray.length === 1 ? 'it' : 'they'} can't be made there.
+          Move ${stray.length === 1 ? 'it' : 'them'} to the end of the plan, or remove ${stray.length === 1 ? 'it' : 'them'}.</p>
+          ${stray.length > 1 ? `<button type="button" id="cl-move-all">Move all ${stray.length} to the end</button>` : ''}</div>` : ''}
         <label class="items-center gap-4 row"><input type="checkbox" id="cl-show-used" ${showUsed ? 'checked' : ''}> Show already-specced entries too</label>
         ${loading ? '<p class="muted"><span class="mf-spinner"></span>Loading...</p>' : (visible.length ? `
         <div style="max-height:50vh;overflow-y:auto;margin-top:0.4rem">
@@ -12026,9 +12061,33 @@ async function openConceptListModal() {
           <button type="button" id="cl-close" class="btn-primary">Close</button>
         </div>
       </div>`;
-    overlay.querySelector('#cl-close').onclick = () => overlay.remove();
+    overlay.querySelector('#cl-close').onclick = close;
     overlay.querySelector('#cl-show-used').onchange = (ev) => { showUsed = ev.target.checked; render(false); };
     if (loading) return;
+    const act = async (btn, path, body) => {
+      btn.disabled = true;
+      try {
+        await api('POST', path, { project: state.project, ...body });
+        await load();
+        conceptListChanged = true;
+      } catch (e) {
+        btn.disabled = false;
+        alert(e.message);
+      }
+    };
+    const moveAll = overlay.querySelector('#cl-move-all');
+    if (moveAll) moveAll.onclick = () => act(moveAll, '/api/concept-list/move', { numbers: stray.map(e => e.number) });
+    overlay.querySelectorAll('.cl-move').forEach(btn => {
+      btn.onclick = () => act(btn, '/api/concept-list/move', { numbers: [Number(btn.dataset.number)] });
+    });
+    overlay.querySelectorAll('.cl-remove').forEach(btn => {
+      btn.onclick = () => {
+        const e = entries.find(x => x.number === Number(btn.dataset.number));
+        if (confirm(`Remove idea #${e.number}, "${e.title}"? A copy of the list is kept.`)) {
+          act(btn, '/api/concept-list/remove', { number: e.number });
+        }
+      };
+    });
     overlay.querySelectorAll('.cl-save').forEach(btn => {
       btn.onclick = async () => {
         const number = parseInt(btn.dataset.number, 10);
@@ -12056,7 +12115,7 @@ async function openConceptListModal() {
     }
     render(false);
   };
-  overlay.onclick = (ev) => { if (ev.target === overlay) overlay.remove(); };
+  overlay.onclick = (ev) => { if (ev.target === overlay) close(); };
   await load();
 }
 

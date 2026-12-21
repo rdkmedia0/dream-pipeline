@@ -1725,3 +1725,9 @@ body.new-shell:not(.chat-open) .sidebar { display: none; }
 .nb-review-when.is-stale { color: var(--warning); }
 .nb-judge { display: flex; align-items: center; gap: 8px 10px; flex-wrap: wrap; margin-bottom: 10px; }
 .nb-judge-label { font-size: 13px; color: var(--muted-fg); }
+.cl-stray-note { margin: 8px 0; padding: 10px 12px; border-radius: 10px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px;
+  background: color-mix(in srgb, var(--warning) 12%, var(--card-bg)); border: 1px solid color-mix(in srgb, var(--warning) 40%, transparent); }
+.cl-stray-note p { margin: 0; flex: 1 1 220px; }
+.cl-stray td { vertical-align: top; font-size: 13px; }
+.cl-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.cl-actions button { white-space: nowrap; }

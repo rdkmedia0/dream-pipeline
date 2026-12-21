@@ -2479,15 +2479,91 @@ def list_concept_entries():
         return []
     text = path.read_text(encoding="utf-8")
     specced = {int(p.stem.split("_")[1]) for p in DATA_DIR.glob("spec_*.json")}
+    holders = _imported_titles()
     entries = []
     for m in re.finditer(r"(?m)^Tale #(\d+):.*$", text):
         number = int(m.group(1))
         title, description = parse_concept_entry(m.group(0))
+        holder = holders.get(number)
+        stray = holder is not None and _same_title_key(holder) != _same_title_key(title)
         entries.append({"number": number, "title": title, "description": description,
                          "raw": m.group(0).split(":", 1)[1].strip(),
-                         "has_spec": number in specced})
+                         "has_spec": number in specced,
+                         # On a number a video imported from the channel
+                         # holds: it can never be made there, so it may be
+                         # moved or removed. (An idea replaced by another
+                         # script on its own number is history, not this.)
+                         "taken_by": (holder or f"#{number}") if stray else None})
     entries.sort(key=lambda e: e["number"])
     return entries
+
+
+def _same_title_key(title):
+    """A title as compared for "is this the same video": the episode label
+    and number ("Dream #01 ") and case are left out."""
+    return re.sub(r"^\s*\S+\s+#\d+\s*", "", title or "").strip().casefold()
+
+
+def _imported_titles():
+    """{number: title} of the videos imported from the channel (Set up from
+    the channel, Import from YouTube). No idea can ever be made on one of
+    their numbers."""
+    return {e["number"]: e.get("title") or "" for e in _index_lines()
+            if e.get("imported") and isinstance(e.get("number"), int)}
+
+
+def _stray_concept_line(number):
+    """(lines, index, path) of concept-list entry #number, which must sit
+    on a number an imported video holds. Anything else is refused: removing
+    or moving an idea that owns its number would leave a gap in numbers
+    that are publish dates."""
+    entry = next((e for e in list_concept_entries() if e["number"] == number), None)
+    if entry is None:
+        raise SystemExit(f"[dream_step] no concept-list entry #{number}.")
+    if not entry["taken_by"]:
+        raise SystemExit(
+            f"[dream_step] idea #{number} isn't on an imported video's number, so it can't be moved or removed: "
+            f"that would leave a gap. Type a different idea over it instead.")
+    path = find_concept_list_path()
+    lines = path.read_text(encoding="utf-8").splitlines()
+    index = next(i for i, line in enumerate(lines) if re.match(rf"^Tale #{number}:", line))
+    return lines, index, path
+
+
+def move_concept_entries_to_end(numbers):
+    """Moves ideas that sit on imported videos' numbers (say, a channel's
+    #1) to the first free numbers at the end of the plan, in their own
+    order, where they show in Ideas and can be made. Returns {old: new}.
+    Every number is checked before anything changes, and the old list is
+    kept once in _data/replaced/ (copies made in the same second would
+    overwrite each other)."""
+    numbers = sorted(set(numbers))
+    for number in numbers:
+        _stray_concept_line(number)
+    path = find_concept_list_path()
+    _keep_copy(path, "concepts")
+    moved = {}
+    for number in numbers:
+        lines, index, path = _stray_concept_line(number)
+        moved[number] = new_number = plan_end_number()
+        line = lines.pop(index)
+        lines.append(re.sub(r"^Tale #\d+:", f"Tale #{new_number}:", line))
+        path.write_text("\n".join(line for line in lines if line.strip()) + "\n", encoding="utf-8")
+    return moved
+
+
+def move_concept_entry_to_end(number):
+    return move_concept_entries_to_end([number])[number]
+
+
+def remove_concept_entry(number):
+    """Removes an idea that sits on an imported video's number. No gap
+    is left: the number stays that video's. The old list is kept in
+    _data/replaced/ first."""
+    lines, index, path = _stray_concept_line(number)
+    _keep_copy(path, "concepts")
+    lines.pop(index)
+    path.write_text("\n".join(line for line in lines if line.strip()) + "\n", encoding="utf-8")
 
 
 def replace_concept_entry(number, raw_text):
