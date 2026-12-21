@@ -3643,6 +3643,46 @@ def sync_master_list_entry(number, title, premise):
     concept_list_path.write_text(text, encoding="utf-8")
 
 
+# What counts as "the mouth" for the lip-sync rule: ChatAiMals' own rule
+# says "beak/mouth", and a dung beetle's script that kept saying
+# "mandibles" failed the check three times in a row (review 2026-12-21).
+MOUTH_WORDS = re.compile(r"\b(mouth\w*|beaks?|bills?|jaws?|mandibles?|snouts?|muzzles?|lips|maw)\b", re.I)
+
+_HEADER_VARIANTS = (
+    ("[Scene Setup]:", r"^[ \t*#]*\[?[ \t]*scene[ \t]+setup[ \t]*\]?[ \t]*:?[ \t*]*(?=\S|$)"),
+    ("[Timeline & Audio Sync]:", r"^[ \t*#]*\[?[ \t]*timeline[ \t]*(?:&|and|\+)[ \t]*audio[ \t]+sync[ \t]*\]?[ \t]*:?[ \t*]*(?=\S|$)"),
+)
+
+
+def normalize_prompt_headers(text):
+    """The two section headers written exactly as the checks and the render
+    expect, when the model wrote them a little differently ("Timeline and
+    Audio Sync", no colon, bold). #202 failed three times for that alone."""
+    for canonical, pattern in _HEADER_VARIANTS:
+        if canonical in text:
+            continue
+        text = re.sub(pattern, canonical + " ", text, count=1, flags=re.I | re.M)
+        text = text.replace(canonical + " \n", canonical + "\n").replace(canonical + " \r\n", canonical + "\r\n")
+    return text
+
+
+# Every script has spoken lines, and the video model draws its own
+# subtitles for them unless told not to: DreamCatchAi #96 came out with
+# garbled burned-in captions, its AI-written negative prompt having none
+# of these (review 2026-12-21). Added to the saved script, where they can
+# be seen, never injected at render time (see generate_dream.py).
+# Only when the negative says nothing about text at all: one that already
+# has "text" or "subtitles" (ChatAiMals' do) is kept exactly as written.
+NEGATIVE_TEXT_TERMS = ("text overlay", "subtitles")
+_TEXT_WORDS = re.compile(r"\b(text|subtitles?|captions?|lettering|words)\b", re.I)
+
+
+def ensure_negative_terms(negative):
+    if _TEXT_WORDS.search(negative):
+        return negative
+    return ", ".join(NEGATIVE_TEXT_TERMS + (negative.strip(),)) if negative.strip() else ", ".join(NEGATIVE_TEXT_TERMS)
+
+
 def _validate_and_normalize_spec(number, spec, allow_custom_beats=False, positive_prompt_is_human=False):
     """The validation core of do_write_spec, split out so AI-composed
     content can be validated the exact same way as anything else written
@@ -3660,6 +3700,8 @@ def _validate_and_normalize_spec(number, spec, allow_custom_beats=False, positiv
         spec["negative_prompt"] = DEFAULT_NEGATIVE_PROMPT
         print(f"[dream_step] no negative_prompt given -- applied the confirmed "
               f"default: {DEFAULT_NEGATIVE_PROMPT!r}", flush=True)
+    elif isinstance(spec["negative_prompt"], str) and spec.get("source") != "youtube":
+        spec["negative_prompt"] = ensure_negative_terms(spec["negative_prompt"])
 
     missing = [f for f in REQUIRED_SPEC_FIELDS if f not in spec]
     if missing:
@@ -3688,6 +3730,9 @@ def _validate_and_normalize_spec(number, spec, allow_custom_beats=False, positiv
                 f"[dream_step] \"fml2v_keyframe_prompts\" must be a JSON object with "
                 f"exactly the keys \"first\", \"middle\", \"last\", each a non-empty "
                 f"string -- got: {kf!r}")
+
+    if isinstance(spec.get("positive_prompt"), str):
+        spec["positive_prompt"] = normalize_prompt_headers(spec["positive_prompt"])
 
     if not allow_custom_beats:
         positive_prompt = spec.get("positive_prompt", "")
@@ -3760,7 +3805,7 @@ def _validate_and_normalize_spec(number, spec, allow_custom_beats=False, positiv
         beats_with_dialogue_missing_mouth = [
             i + 1 for i, seg in enumerate(segments)
             if re.search(r'(?<![A-Za-z])[\'"‘’“”].{3,}[\'"‘’“”](?![A-Za-z])', seg)
-            and "mouth" not in seg.lower()
+            and not MOUTH_WORDS.search(seg)
         ] if project_requires_mouth_rule else []
 
         if missing_headers or len(segments) < 2:
@@ -3844,7 +3889,8 @@ def _validate_and_normalize_spec(number, spec, allow_custom_beats=False, positiv
             message = (
                 f"positive_prompt has real dialogue in beat(s) "
                 f"{beats_with_dialogue_missing_mouth} (counting from 1, in order), "
-                f"but the word \"mouth\" doesn't appear anywhere in those beats -- "
+                f"but no mouth (or beak, bill, jaws, mandibles, snout, muzzle, lips) "
+                f"is mentioned anywhere in those beats -- "
                 f"golden_rules.md requires every beat with spoken dialogue to "
                 f"explicitly describe the mouth moving in the Video: line (or, for "
                 f"voiceover, explicitly keep the mouth closed/still) -- never mixed "
@@ -8277,8 +8323,10 @@ def _generate_spec_content(number, prompt, code_owned, max_validation_retries=3,
         positive_prompt_is_human = bool(extra_locked_fields and "positive_prompt" in extra_locked_fields)
         try:
             content = _validate_and_normalize_spec(number, content, positive_prompt_is_human=positive_prompt_is_human)
+            record_script_check(number, attempt, None)
             return content
         except SystemExit as e:
+            record_script_check(number, attempt, e)
             if attempt == max_validation_retries:
                 print(f"[dream_step] >>> #{number}: model's answer failed validation "
                       f"even after {max_validation_retries} attempts:\n{e}")
@@ -8288,6 +8336,44 @@ def _generate_spec_content(number, prompt, code_owned, max_validation_retries=3,
             attempt_prompt = (f"{prompt}\n\nYour previous answer failed validation "
                                f"with this exact error -- fix it and answer again, "
                                f"full JSON object, same schema:\n{e}")
+
+
+SCRIPT_CHECKS_KEEP = 200
+
+
+def _script_checks_path():
+    return DATA_DIR / "logs" / "script_checks.jsonl"
+
+
+def record_script_check(number, attempt, error):
+    """One line per script attempt: passed, or the check it failed. Job logs
+    live in memory and go with every restart, so the reasons ChatAiMals'
+    scripts kept failing (review 2026-12-21) were gone by the time anyone
+    looked. Read back with GET /api/script-checks."""
+    try:
+        path = _script_checks_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+        why = str(error).replace("[dream_step] ", "").strip()[:600] if error else None
+        lines.append(json.dumps({"at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                                 "number": number, "attempt": attempt, "ok": error is None, "error": why},
+                                ensure_ascii=False))
+        path.write_text("\n".join(lines[-SCRIPT_CHECKS_KEEP:]) + "\n", encoding="utf-8")
+    except OSError:
+        pass   # a record is nice to have; it never stops a script being written
+
+
+def script_checks(limit=50):
+    path = _script_checks_path()
+    if not path.exists():
+        return []
+    out = []
+    for line in path.read_text(encoding="utf-8").splitlines()[-limit:]:
+        try:
+            out.append(json.loads(line))
+        except ValueError:
+            continue
+    return out
 
 
 def _generate_and_write_spec(number, prompt, code_owned, max_validation_retries=3,

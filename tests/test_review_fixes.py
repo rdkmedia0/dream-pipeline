@@ -91,5 +91,72 @@ class PageTest(unittest.TestCase):
         self.assertIn('id="project-back"', PAGE)
 
 
+class ScriptChecksTest(unittest.TestCase):
+    """ChatAiMals scripts failed every try (review 2026-12-21): a dung
+    beetle's "mandibles" weren't a mouth, and a near-miss header was
+    'missing'."""
+
+    BEATS = ("[Scene Setup]: A dung beetle on a dune at dusk.\n\n"
+             "{timeline}\n"
+             "00:00-00:04:\n- Video: The beetle's mandibles click open as it shouts.\n"
+             "- Audio: Voice A [Beetle]: \"Star map loaded, baby!\"\n"
+             "00:04-00:08:\n- Video: Its jaws snap shut as the ball rolls away.\n"
+             "- Audio: Voice A [Beetle]: \"Wait. Wrong galaxy.\"\n")
+
+    def setUp(self):
+        shutil.rmtree(_ROOT, ignore_errors=True)
+        (_ROOT / "config").mkdir(parents=True)
+        self.data = _ROOT / "projects" / PROJECT / "_data"
+        self.data.mkdir(parents=True)
+        (_ROOT / "config" / "config.json").write_text(json.dumps({
+            "projects_root": str(_ROOT / "projects"),
+            "ollama_url": "http://127.0.0.1:9", "comfyui_url": "http://127.0.0.1:9",
+            "creative_model": "none", "vision_model": "none"}), encoding="utf-8")
+        ds.resolve_project_globals(PROJECT)
+        path = ds._project_golden_rules_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("Dialogue beats show the beak/mouth moving.\n", encoding="utf-8")
+
+    def spec(self, timeline="[Timeline & Audio Sync]:"):
+        return {"title": "Star Map", "premise": "p", "negative_prompt": "text", "description": "d",
+                "tags": "a", "workflow": "fp8_t2v", "positive_prompt": self.BEATS.format(timeline=timeline)}
+
+    def test_mandibles_and_jaws_count_as_the_mouth(self):
+        ds._validate_and_normalize_spec(201, self.spec())   # raised before: no "mouth"
+
+    def test_the_rule_still_holds_without_any_mouth(self):
+        spec = self.spec()
+        spec["positive_prompt"] = spec["positive_prompt"].replace("mandibles click open", "eyes widen") \
+            .replace("jaws snap shut", "legs shake")
+        with self.assertRaises(SystemExit) as e:
+            ds._validate_and_normalize_spec(201, spec)
+        self.assertIn("beak, bill, jaws, mandibles", str(e.exception))
+
+    def test_a_near_miss_header_is_written_right(self):
+        for near in ("**Timeline and Audio Sync:**", "[Timeline & Audio Sync]", "Timeline & Audio Sync:"):
+            spec = ds._validate_and_normalize_spec(202, self.spec(near))
+            self.assertIn("[Timeline & Audio Sync]:\n00:00-00:04:", spec["positive_prompt"], near)
+
+    def test_each_attempt_is_recorded(self):
+        ds.record_script_check(201, 1, SystemExit("[dream_step] no mouth"))
+        ds.record_script_check(201, 2, None)
+        checks = ds.script_checks()
+        self.assertEqual([(c["number"], c["attempt"], c["ok"], c["error"]) for c in checks],
+                         [(201, 1, False, "no mouth"), (201, 2, True, None)])
+        self.assertEqual(web_ui.h_script_checks({"project": [PROJECT]}, {})["checks"], checks)
+
+
+class NegativeTermsTest(unittest.TestCase):
+    """Dream #96 had burned-in subtitles: its negative prompt had no
+    "subtitles" or "text overlay" (review 2026-12-21)."""
+
+    def test_missing_terms_are_added_in_front(self):
+        self.assertEqual(ds.ensure_negative_terms("cartoon, blurry, deformed lips"),
+                         "text overlay, subtitles, cartoon, blurry, deformed lips")
+
+    def test_a_negative_that_mentions_text_is_kept_as_written(self):
+        for neg in ("blurry, text", "morphing, text, watermark", "blurry image,text overlay,subtitles"):
+            self.assertEqual(ds.ensure_negative_terms(neg), neg)
+
 if __name__ == "__main__":
     unittest.main()

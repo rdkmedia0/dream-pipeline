@@ -918,6 +918,13 @@ def h_creative_draft_generate(qs, body):
     return ds.draft_creative_fields(project, concept)
 
 
+def h_script_checks(qs, body):
+    """The last script attempts and the check each one failed, newest last:
+    read-only, for finding out why scripts keep needing retries."""
+    _project_from_qs(qs)
+    return {"checks": ds.script_checks()}
+
+
 def h_golden_rules_get(qs, body):
     """Per-project golden_rules.md, parsed into its fixed form sections
     -- see golden_rules_section_defs() in dream_step.py (structure lives
@@ -2866,6 +2873,7 @@ ROUTES = {
     ("POST", "/api/concept-list/move"): h_concept_list_move,
     ("POST", "/api/concept-list/remove"): h_concept_list_remove,
     ("GET", "/api/golden-rules"): h_golden_rules_get,
+    ("GET", "/api/script-checks"): h_script_checks,
     ("POST", "/api/golden-rules"): h_golden_rules_save,
     ("POST", "/api/golden-rules/generate"): h_golden_rules_generate,
     ("POST", "/api/golden-rules/discuss"): h_golden_rules_discuss,
