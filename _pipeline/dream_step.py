@@ -1842,7 +1842,7 @@ def _spec_trend_clause(trend_context):
         return ""
     return (
         " trend_context gives this channel's own performance from its Numbers "
-        "page: best_videos by stay rate (and, when available, their premise/"
+        "page: best, its best videos by stay rate and/or reach (and, when available, their premise/"
         "script excerpt), the tags that count, and the saved AI review's "
         "findings -- use it ONLY as style/tag/word-choice signal for "
         "whatever you're already writing. It must NEVER change, redirect, or "
@@ -3064,9 +3064,10 @@ def _project_performance(project_name, n=8, include_script_excerpts=True):
     if not cache.get("fetched_at") or not cache.get("videos"):
         return None
     index = load_json(project_dir / "_data" / "index.json", [])
-    brief = youtube_analytics.performance_brief(cache, youtube_analytics.summary_from_index(cache, index), n=n)
+    brief = youtube_analytics.performance_brief(cache, youtube_analytics.summary_from_index(cache, index), n=n,
+                                                judge_by=judge_best_by(project_name))
     entry_by_video_id = {e["youtube_video_id"]: e for e in index if e.get("youtube_video_id")}
-    for item in brief["best_videos"]:
+    for item in (v for lst in brief["best"] for v in lst["videos"]):
         entry = entry_by_video_id.get(item.pop("video_id", None) or "")
         if not include_script_excerpts or not entry:
             continue
@@ -3094,11 +3095,12 @@ def ensure_current_review(project_name):
     project_dir = projects_root() / project_name
     youtube_dir = project_dir / "_data" / "youtube"
     cache = youtube_analytics.load_cache(youtube_dir)
-    if not cache.get("fetched_at") or not cache.get("videos") or youtube_analytics.review_is_current(cache):
+    judge_by = judge_best_by(project_name)
+    if not cache.get("fetched_at") or not cache.get("videos") or youtube_analytics.review_is_current(cache, judge_by):
         return False
     index = load_json(project_dir / "_data" / "index.json", [])
     summary = youtube_analytics.summary_from_index(cache, index)
-    cache["ai_review"] = youtube_analytics.run_ai_review({**cache, "summary": summary}, project_name)
+    cache["ai_review"] = youtube_analytics.run_ai_review({**cache, "summary": summary}, project_name, judge_by)
     youtube_analytics.save_cache(youtube_dir, cache)
     print(f"[dream_step] made and saved {project_name}'s AI review on Numbers", flush=True)
     return True
@@ -3181,8 +3183,9 @@ def build_concepts_request_payload(project_name, count, web_search_available,
     trend_clause = (
         " trend_context gives this channel's own performance from its Numbers page "
         "(and, if selected, other projects' too -- each tagged with its project): "
-        "best_videos ranked by ranked_by (stay_rate: viewers who stayed, among videos "
-        "with at least stay_min_views views), the tags and workflows with enough "
+        "best, lists of its best videos each ranked by ranked_by (stay_rate: viewers who "
+        "stayed, among videos with at least stay_min_views views; views_d7: views in the "
+        "first 7 days, i.e. reach), the tags and workflows with enough "
         "videos to count, and review, the saved AI review's findings and suggestions. "
         "Use it to favor what has actually kept viewers watching here (subject matter, "
         "tag themes, workflow style) instead of guessing blind, and act on the review's "
@@ -7300,6 +7303,27 @@ def infer_channel_settings(entries, tz_name="Europe/Zurich", today=None, now=Non
                          if fits else "The videos don't follow one schedule, so it starts with "
                          f"#{out['next_number']} on the first free day")
     return {"fields": out, "why": why, "timezone": tz_name}
+
+
+def judge_best_by(project_name=None):
+    """How this project's Numbers page picks its best videos (stay, reach
+    or both; see youtube_analytics.JUDGE_BY). Read by path, so another
+    project's choice is used for its own numbers."""
+    import youtube_analytics
+    data_dir = projects_root() / project_name / "_data" if project_name else DATA_DIR
+    value = load_json(data_dir / "youtube" / "upload_template.json", {}).get("judge_best_by")
+    return value if value in youtube_analytics.JUDGE_BY else youtube_analytics.DEFAULT_JUDGE_BY
+
+
+def set_judge_best_by(value):
+    import youtube_analytics
+    if value not in youtube_analytics.JUDGE_BY:
+        raise ValueError(f"judge_by must be one of {', '.join(youtube_analytics.JUDGE_BY)}")
+    path = DATA_DIR / "youtube" / "upload_template.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    template = load_json(path, {})
+    template["judge_best_by"] = value
+    path.write_text(json.dumps(template, indent=2), encoding="utf-8")
 
 
 def set_name_from_channel(on):

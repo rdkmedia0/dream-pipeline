@@ -49,19 +49,32 @@ class BestVideosTest(unittest.TestCase):
     def summary(self, videos):
         return ya.build_numbers_summary(videos, {}, {})
 
-    def test_best_by_stay_rate_among_videos_with_enough_views(self):
-        ranked_by, best = ya.best_videos(self.summary(STAYED))
-        self.assertEqual(ranked_by, "stay_rate")
-        ids = [b["video_id"] for b in best]
-        self.assertEqual(ids[0], "v8")
-        self.assertNotIn("v2", ids)               # 12 views
-        self.assertEqual(ids[-1], "v1")           # most views, fewest stayed
+    def ids(self, lst):
+        return [v["video_id"] for v in lst["videos"]]
 
-    def test_with_too_few_trusted_videos_it_compares_the_first_7_days(self):
+    def test_by_stay_rate_among_videos_with_enough_views(self):
+        [stay] = ya.best_lists(self.summary(STAYED), "stay")
+        self.assertEqual(stay["ranked_by"], "stay_rate")
+        self.assertEqual(self.ids(stay)[0], "v8")
+        self.assertNotIn("v2", self.ids(stay))    # 12 views
+        self.assertEqual(self.ids(stay)[-1], "v1")  # most views, fewest stayed
+
+    def test_by_reach_compares_the_first_7_days(self):
+        [reach] = ya.best_lists(self.summary(STAYED), "reach")
+        self.assertEqual(reach["ranked_by"], "views_d7")
+        self.assertEqual(self.ids(reach)[0], "v1")
+
+    def test_both_gives_both_lists_and_is_the_default(self):
+        lists = ya.best_lists(self.summary(STAYED))
+        self.assertEqual([lst["ranked_by"] for lst in lists], ["stay_rate", "views_d7"])
+        self.assertEqual(ya.DEFAULT_JUDGE_BY, "both")
+
+    def test_with_too_few_trusted_videos_only_reach_is_given(self):
         videos = [video(1, 5000, 0.1, 50), video(2, 40, 0.5, 300), video(3, 10, 0.9, 10)]
-        ranked_by, best = ya.best_videos(self.summary(videos))
-        self.assertEqual(ranked_by, "views_d7")
-        self.assertEqual([b["video_id"] for b in best], ["v2", "v1", "v3"])
+        for judge_by in ("stay", "both"):
+            [only] = ya.best_lists(self.summary(videos), judge_by)
+            self.assertEqual(only["ranked_by"], "views_d7")
+            self.assertEqual(self.ids(only), ["v2", "v1", "v3"])
 
     def test_the_ai_review_is_given_the_same_best_videos(self):
         seen = {}
@@ -72,17 +85,18 @@ class BestVideosTest(unittest.TestCase):
         real, ds._creative_completion = ds._creative_completion, fake
         try:
             cache = {"videos": STAYED, "summary": self.summary(STAYED)}
-            ya.run_ai_review(cache, "P")
+            review = ya.run_ai_review(cache, "P", "reach")
         finally:
             ds._creative_completion = real
         payload = json.loads(seen["prompt"].split("\n\n", 1)[1].rsplit("\n\nIMPORTANT", 1)[0])
-        _, best = ya.best_videos(cache["summary"])
-        self.assertEqual(payload["best_videos"], best)
+        self.assertEqual(payload["best"], ya.best_lists(cache["summary"], "reach"))
         self.assertNotIn("top_by_views", payload)
+        self.assertEqual(review["judged_by"], "reach")
 
-    def test_a_review_older_than_the_refresh_is_not_current(self):
-        review = {"generated_at": "2026-12-20T10:00:00"}
+    def test_a_review_older_than_the_refresh_or_judged_otherwise_is_not_current(self):
+        review = {"generated_at": "2026-12-20T10:00:00", "judged_by": "both"}
         self.assertTrue(ya.review_is_current({"fetched_at": "2026-12-20T09:00:00", "ai_review": review}))
+        self.assertFalse(ya.review_is_current({"fetched_at": "2026-12-20T09:00:00", "ai_review": review}, "stay"))
         self.assertFalse(ya.review_is_current({"fetched_at": "2026-12-20T11:00:00", "ai_review": review}))
         self.assertFalse(ya.review_is_current({"fetched_at": "2026-12-20T11:00:00"}))
 
@@ -121,10 +135,24 @@ class TwoProjectsTest(unittest.TestCase):
 
     def test_both_projects_are_read_the_same_way(self):
         dreams, animals = ds._project_performance("Dreams"), ds._project_performance("Animals")
-        self.assertEqual(dreams["ranked_by"], "stay_rate")
-        self.assertEqual([b["title"] for b in dreams["best_videos"]],
-                         [b["title"] for b in animals["best_videos"]])
+        self.assertEqual(dreams["judged_by"], "both")
+        self.assertEqual(dreams["best"], animals["best"])
         self.assertEqual(animals["project"], "Animals")
+
+    def test_each_project_is_judged_its_own_way(self):
+        ds.set_judge_best_by("reach")                               # Dreams is open
+        self.assertEqual(ds.judge_best_by("Dreams"), "reach")
+        self.assertEqual(ds.judge_best_by("Animals"), "both")
+        self.assertEqual([lst["ranked_by"] for lst in ds._project_performance("Dreams")["best"]], ["views_d7"])
+        with self.assertRaises(ValueError):
+            ds.set_judge_best_by("lifetime views")
+
+    def test_changing_the_choice_makes_the_saved_review_stale(self):
+        ds.ensure_current_review("Dreams")
+        ds.set_judge_best_by("stay")
+        self.assertFalse(ds._project_performance("Dreams")["review_current"])
+        self.assertTrue(ds.ensure_current_review("Dreams"))
+        self.assertEqual(self.cache("Dreams")["ai_review"]["judged_by"], "stay")
 
     def test_the_review_is_made_once_saved_on_numbers_and_reused(self):
         self.assertTrue(ds.ensure_current_review("Dreams"))
@@ -162,9 +190,11 @@ class TwoProjectsTest(unittest.TestCase):
 
 class NumbersPageTest(unittest.TestCase):
     def test_the_review_card_says_whether_it_matches_the_numbers(self):
-        self.assertIn("analyticsAiReviewHtml(a.ai_review, hasData, a.ai_review_current)", PAGE)
+        self.assertIn("analyticsAiReviewHtml(a.ai_review, hasData, a.ai_review_current, a.judge_best_by)", PAGE)
         self.assertIn("The numbers were refreshed after it.", PAGE)
-        self.assertIn('"ai_review_current": youtube_analytics.review_is_current(cache)', PAGE)
+        self.assertIn('"ai_review_current": youtube_analytics.review_is_current(cache, judge_by)', PAGE)
+        self.assertIn('data-nb-judge="${v}"', PAGE)
+        self.assertIn("('POST', '/api/youtube/judge-best-by'", PAGE)
 
 
 if __name__ == "__main__":

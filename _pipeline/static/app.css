@@ -1723,3 +1723,5 @@ body.new-shell:not(.chat-open) .sidebar { display: none; }
 .tp-link-edit .tp-link { margin: 4px 0 6px; }
 .nb-table td.is-few { color: var(--muted-fg); }
 .nb-review-when.is-stale { color: var(--warning); }
+.nb-judge { display: flex; align-items: center; gap: 8px 10px; flex-wrap: wrap; margin-bottom: 10px; }
+.nb-judge-label { font-size: 13px; color: var(--muted-fg); }

@@ -648,61 +648,73 @@ def summary_from_index(cache, index):
 
 
 BEST_VIDEOS = 8
+# What "best" means, chosen per project on Numbers (the AI review card):
+# stay rate (of those who saw it, how many kept watching), reach (views
+# in the first 7 days, so every video is compared at the same age) or
+# both lists side by side. Never lifetime views: they favour the oldest
+# videos and the few that went viral.
+JUDGE_BY = ("stay", "reach", "both")
+DEFAULT_JUDGE_BY = "both"
 
 
-def best_videos(summary, n=BEST_VIDEOS):
-    """(ranked_by, videos): the videos the AI review, Add ideas and script
-    writing all treat as this channel's best, picked one way for every
-    project. By stay rate among videos with STAY_MIN_VIEWS or more views,
-    the Numbers page's own rule; lifetime views would favour the oldest
-    and the few that went viral. With fewer than MIN_GROUP_SIZE such
-    videos, by views in the first 7 days instead, which at least compares
-    videos at the same age."""
+def _by_reach(tales, n):
+    ranked = sorted(tales, key=lambda t: (t.get("views_d7") is not None, t.get("views_d7") or 0,
+                                          t.get("views") or 0), reverse=True)
+    return {"ranked_by": "views_d7", "videos": ranked[:n]}
+
+
+def best_lists(summary, judge_by=DEFAULT_JUDGE_BY, n=BEST_VIDEOS):
+    """The channel's best videos, picked one way for the AI review, Add
+    ideas and script writing alike: a list of {"ranked_by", "videos"}.
+    Stay rate counts only videos with STAY_MIN_VIEWS or more views, the
+    Numbers page's own rule; with fewer than MIN_GROUP_SIZE of those
+    there is no stay list to trust, and only the reach list is given."""
     tales = summary.get("tales") or []
     trusted = [t for t in tales if t.get("stay_rate") is not None
                and (t.get("views") or 0) >= STAY_MIN_VIEWS]
-    if len(trusted) >= MIN_GROUP_SIZE:
-        ranked_by = "stay_rate"
+    lists = []
+    if judge_by in ("stay", "both") and len(trusted) >= MIN_GROUP_SIZE:
         ranked = sorted(trusted, key=lambda t: (t["stay_rate"], t.get("views_d7") or 0), reverse=True)
-    else:
-        ranked_by = "views_d7"
-        ranked = sorted(tales, key=lambda t: (t.get("views_d7") is not None, t.get("views_d7") or 0,
-                                              t.get("views") or 0), reverse=True)
+        lists.append({"ranked_by": "stay_rate", "videos": ranked[:n]})
+    if judge_by in ("reach", "both") or not lists:
+        lists.append(_by_reach(tales, n))
     keep = ("video_id", "number", "title", "stay_rate", "views", "views_d7", "age_days")
-    return ranked_by, [{k: t.get(k) for k in keep} for t in ranked[:n]]
+    return [{"ranked_by": lst["ranked_by"], "videos": [{k: t.get(k) for k in keep} for t in lst["videos"]]}
+            for lst in lists]
 
 
-def review_is_current(cache):
+def review_is_current(cache, judge_by=DEFAULT_JUDGE_BY):
     """Whether the saved AI review was made from the numbers as they are
-    now (after the last Refresh). Both times are the same local
-    "%Y-%m-%dT%H:%M:%S" form, so they compare as text."""
+    now (after the last Refresh) and judged them the way the project now
+    asks. Both times are the same local "%Y-%m-%dT%H:%M:%S" form, so they
+    compare as text."""
     review = cache.get("ai_review") or {}
     return bool(review.get("generated_at") and cache.get("fetched_at")
-                and review["generated_at"] >= cache["fetched_at"])
+                and review["generated_at"] >= cache["fetched_at"]
+                and review.get("judged_by") == judge_by)
 
 
-def performance_brief(cache, summary, n=BEST_VIDEOS):
+def performance_brief(cache, summary, n=BEST_VIDEOS, judge_by=DEFAULT_JUDGE_BY):
     """What a request that uses performance trends is told about one
     project: the Numbers page's own figures and its saved AI review, so
     ideas and scripts follow the same findings the user reads there, and
     no new AI call is needed to get them."""
-    ranked_by, best = best_videos(summary, n)
     review = cache.get("ai_review")
 
     def counted(groups):
         return [g for g in (groups or []) if g.get("enough")][:5]
     return {
         "numbers_refreshed": cache.get("fetched_at"),
-        "ranked_by": ranked_by,
+        "judged_by": judge_by,
         "stay_min_views": STAY_MIN_VIEWS,
         "min_group_size": MIN_GROUP_SIZE,
         "headline": summary.get("headline"),
-        "best_videos": best,
+        "best": best_lists(summary, judge_by, n),
         "by_tag": counted(summary.get("by_tag")),
         "by_workflow": counted(summary.get("by_workflow")),
-        "review": ({k: review.get(k) for k in ("generated_at", "summary", "whats_working", "suggestions")}
+        "review": ({k: review.get(k) for k in ("generated_at", "judged_by", "summary", "whats_working", "suggestions")}
                    if review else None),
-        "review_current": review_is_current(cache),
+        "review_current": review_is_current(cache, judge_by),
     }
 
 
@@ -803,7 +815,7 @@ def build_trend_highlights(daily_trend):
     }
 
 
-def run_ai_review(cache_data, project_name):
+def run_ai_review(cache_data, project_name, judge_by=DEFAULT_JUDGE_BY):
     """One-shot AI call (never automatic -- only called from the Analytics
     tab's "Get AI Review" button). Backend follows config.json's
     creative_backend, same as every other creative-content generation in
@@ -826,7 +838,7 @@ def run_ai_review(cache_data, project_name):
     correlation = cache_data.get("correlation", {})
     summary = cache_data.get("summary")
 
-    ranked_by, best = best_videos(summary) if summary else (None, None)
+    best = best_lists(summary, judge_by) if summary else None
 
     def top(metric, n=5):
         ranked = sorted(videos, key=lambda v: v.get(metric, 0), reverse=True)[:n]
@@ -871,8 +883,7 @@ def run_ai_review(cache_data, project_name):
         "by_tag": [] if summary else correlation.get("by_tag", []),
         # The same best videos Add ideas and script writing are given, so
         # the review and what it feeds agree.
-        "best_videos": best,
-        "best_ranked_by": ranked_by,
+        "best": best,
         **({} if summary else {
             "top_by_views": top("views"),
             "top_by_likes": top("likes"),
@@ -901,8 +912,12 @@ def run_ai_review(cache_data, project_name):
         "momentum is up or down -- these are real dates and numbers, not estimates.\n\n"
         "The channel's main measure is stay rate (engaged views / views, YouTube Studio's "
         "\"Stayed to watch\"); judge videos and groups by it first, and by views at day 7 "
-        "rather than lifetime views. best_videos are this channel's best by best_ranked_by "
-        "(stay_rate: among videos with at least stay_min_views views). A group whose \"enough\" is false has fewer than "
+        "rather than lifetime views. best lists this channel's best videos, each list ranked by "
+        "its ranked_by: stay_rate (among videos with at least stay_min_views views) or "
+        "views_d7 (views in the first 7 days: reach, compared at the same age). When both "
+        "lists are given, say where they disagree: many views with a low stay rate means "
+        "the topic draws people in but the video loses them; a high stay rate with few "
+        "views means a good video with a weak hook or topic. A group whose \"enough\" is false has fewer than "
         "min_group_size videos: mention it only as an anecdote, never as a finding. Stay "
         "rates are medians over videos with at least stay_min_views views; a group whose "
         "\"stay_enough\" is false has too few such videos for its stay rate to count.\n\n"
@@ -915,6 +930,7 @@ def run_ai_review(cache_data, project_name):
     parsed, _history = ds._creative_completion(prompt)
     return {
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "judged_by": judge_by,
         "summary": parsed.get("summary", ""),
         "whats_working": parsed.get("whats_working", []),
         "suggestions": parsed.get("suggestions", []),

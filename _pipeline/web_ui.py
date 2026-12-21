@@ -2228,8 +2228,10 @@ def _with_numbers_summary(cache):
     support straight away, and the Tale numbers follow index.json."""
     import youtube_analytics
     index = ds.load_json(ds.DATA_DIR / "index.json", [])
+    judge_by = ds.judge_best_by()
     return {**cache, "summary": youtube_analytics.summary_from_index(cache, index),
-            "ai_review_current": youtube_analytics.review_is_current(cache)}
+            "judge_best_by": judge_by,
+            "ai_review_current": youtube_analytics.review_is_current(cache, judge_by)}
 
 
 def h_youtube_analytics_refresh(qs, body):
@@ -2301,6 +2303,17 @@ def h_youtube_analytics_get_trend_range(qs, body):
     return {"daily_trend": merged}
 
 
+def h_judge_best_by(qs, body):
+    """The AI review card's "Judge best by" choice. Saving it makes no AI
+    call: it only says whether the saved review still matches."""
+    _project_from_body(body)
+    import youtube_analytics
+    ds.set_judge_best_by(body.get("judge_by"))
+    cache = youtube_analytics.load_cache(ds.DATA_DIR / "youtube")
+    return {"judge_best_by": ds.judge_best_by(),
+            "ai_review_current": youtube_analytics.review_is_current(cache, ds.judge_best_by())}
+
+
 def h_youtube_analytics_ai_review(qs, body):
     """Fired only by the "Get AI Review" button. Requires a prior
     successful Refresh (fetched_at set) -- there's nothing to review yet
@@ -2311,7 +2324,7 @@ def h_youtube_analytics_ai_review(qs, body):
     cache = youtube_analytics.load_cache(youtube_dir)
     if not cache.get("fetched_at"):
         raise ValueError("no analytics data yet -- click Refresh first")
-    ai_review = youtube_analytics.run_ai_review(_with_numbers_summary(cache), project)
+    ai_review = youtube_analytics.run_ai_review(_with_numbers_summary(cache), project, ds.judge_best_by())
     cache["ai_review"] = ai_review
     youtube_analytics.save_cache(youtube_dir, cache)
     return ai_review
@@ -2742,6 +2755,7 @@ ROUTES = {
     ("POST", "/api/youtube/analytics-refresh"): h_youtube_analytics_refresh,
     ("POST", "/api/youtube/analytics-trend-range"): h_youtube_analytics_get_trend_range,
     ("POST", "/api/youtube/analytics-ai-review"): h_youtube_analytics_ai_review,
+    ("POST", "/api/youtube/judge-best-by"): h_judge_best_by,
     ("GET", "/api/manage-rows"): h_manage_rows,
     ("POST", "/api/manage/spec"): h_spec_row_save,
     ("POST", "/api/manage/clear-content"): h_manage_clear_content,
@@ -3099,7 +3113,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.10.3</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.10.4</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
@@ -11166,7 +11180,7 @@ function renderAnalyticsTab() {
       + nbChartCard('scatter', 'Stay rate and views', `One dot per ${esc(videoLabel())} with ${NUMBERS_FEW_VIEWS} or more views. Dashed lines are the medians.`)
       + nbChartCard('bynumber', 'Stay rate over time', `Dots are single ${esc(videoLabel(true))}; the line is the median of each 7 in a row.`)
       + '</div>' + numbersGroupsHtml(sm) : ''}
-    ${hasData ? analyticsAiReviewHtml(a.ai_review, hasData, a.ai_review_current) : ''}
+    ${hasData ? analyticsAiReviewHtml(a.ai_review, hasData, a.ai_review_current, a.judge_best_by) : ''}
     <p class="nb-note">Views, likes and comments are live. Stay rate, the first-days figures and the charts come from YouTube's reports, 1 to 3 days behind.
       <span class="mf-help" title="Live counts match Studio to the minute. Reports are YouTube's day-by-day figures; the last 3 days can still change. The two are never added together.">?</span></p>`;
   drawNumbersCharts();
@@ -11488,20 +11502,50 @@ document.addEventListener('click', ev => {
     state.numbersDays = Number(span.dataset.nbDays);
     span.parentElement.querySelectorAll('[data-nb-days]').forEach(c => c.setAttribute('aria-pressed', c === span));
     drawNumbersCharts();
+    return;
   }
+  const judge = ev.target.closest('[data-nb-judge]');
+  if (judge && state.analytics) setJudgeBestBy(judge.dataset.nbJudge);
 });
+
+// Saving the choice makes no AI call; the card only says whether the
+// saved review still matches it.
+async function setJudgeBestBy(value) {
+  const card = document.getElementById('nb-review-card');
+  try {
+    const r = await api('POST', '/api/youtube/judge-best-by', { project: state.project, judge_by: value });
+    state.analytics.judge_best_by = r.judge_best_by;
+    state.analytics.ai_review_current = r.ai_review_current;
+    if (card) card.outerHTML = analyticsAiReviewHtml(state.analytics.ai_review, true, r.ai_review_current, r.judge_best_by);
+  } catch (e) {
+    const bodyEl = document.getElementById('analytics-ai-review-body');
+    if (bodyEl) bodyEl.insertAdjacentHTML('afterbegin', `<pre>ERROR: ${esc(e.message)}</pre>`);
+  }
+}
 let nbResizeTimer = null;
 window.addEventListener('resize', () => {
   clearTimeout(nbResizeTimer);
   nbResizeTimer = setTimeout(() => { if (document.querySelector('[data-nb-chart]')) drawNumbersCharts(); }, 150);
 });
 
-function analyticsAiReviewHtml(review, hasData, current) {
-  return `<section class="card nb-card" data-review-current="${current ? 1 : 0}">
+// What "best" means for this project: the AI review, Add ideas and
+// script writing all pick the channel's best videos this way.
+const NB_JUDGE = [['stay', 'Stay rate', 'Videos most viewers kept watching'],
+  ['reach', 'Reach', 'Most views in the first 7 days'],
+  ['both', 'Both', 'Both lists, and where they disagree']];
+const nbJudgeName = v => ({ stay: 'stay rate', reach: 'reach' })[v] || 'stay rate and reach';
+
+function analyticsAiReviewHtml(review, hasData, current, judge) {
+  judge = judge || 'both';
+  return `<section class="card nb-card" id="nb-review-card" data-review-current="${current ? 1 : 0}">
     <div class="nb-card-head"><h3>AI review</h3>
       <button id="analytics-ai-review-btn" type="button" onclick="runAiReview()" ${hasData ? '' : 'disabled title="Refresh first"'}>${review ? 'Review again' : 'Get AI review'}</button>
     </div>
-    <div id="analytics-ai-review-body">${review ? analyticsAiReviewBodyHtml(review, current) : '<p class="nb-note">Reads these numbers and suggests what to try next. Add ideas uses it when performance trends is on.</p>'}</div>
+    <div class="nb-judge"><span class="nb-judge-label" id="nb-judge-label">Judge best by</span>
+      <div class="nb-sorts" role="group" aria-labelledby="nb-judge-label">${NB_JUDGE.map(([v, label, tip]) =>
+        `<button type="button" class="chip" data-nb-judge="${v}" aria-pressed="${judge === v}" title="${tip}">${label}</button>`).join('')}</div>
+    </div>
+    <div id="analytics-ai-review-body">${review ? analyticsAiReviewBodyHtml(review, current, judge) : '<p class="nb-note">Reads these numbers and suggests what to try next. Add ideas uses it when performance trends is on.</p>'}</div>
   </section>`;
 }
 
@@ -11509,12 +11553,14 @@ function analyticsAiReviewHtml(review, hasData, current) {
 // (performance trends), so the page says whether it still matches the
 // numbers: a new review costs an AI call, and one is only worth making
 // after a Refresh.
-function analyticsAiReviewBodyHtml(review, current) {
+function analyticsAiReviewBodyHtml(review, current, judge) {
   const when = review.generated_at ? new Date(review.generated_at).toLocaleString('en-GB',
     { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : '';
   const note = current
     ? `Made ${esc(when)} from these numbers. Add ideas and script writing use it when performance trends is on.`
-    : `Made ${esc(when)}. The numbers were refreshed after it. Add ideas with performance trends makes a new review first.`;
+    : (review.judged_by && review.judged_by !== (judge || 'both'))
+      ? `Made ${esc(when)}, judged by ${esc(nbJudgeName(review.judged_by))}. Add ideas with performance trends makes a new review first.`
+      : `Made ${esc(when)}. The numbers were refreshed after it. Add ideas with performance trends makes a new review first.`;
   return `<p class="nb-note nb-review-when${current ? '' : ' is-stale'}">${note}</p>
     <p>${esc(review.summary || '')}</p>
     <div><strong>What's working</strong><ul>${(review.whats_working || []).map(s => `<li>${esc(s)}</li>`).join('')}</ul></div>
@@ -11564,7 +11610,7 @@ async function runAiReview() {
   try {
     const review = await api('POST', '/api/youtube/analytics-ai-review', { project: state.project });
     if (state.analytics) { state.analytics.ai_review = review; state.analytics.ai_review_current = true; }
-    if (bodyEl) bodyEl.innerHTML = analyticsAiReviewBodyHtml(review, true);
+    if (bodyEl) bodyEl.innerHTML = analyticsAiReviewBodyHtml(review, true, state.analytics?.judge_best_by);
   } catch (e) {
     if (bodyEl) bodyEl.innerHTML = `<pre>ERROR: ${esc(e.message)}</pre>`;
   } finally {
