@@ -884,6 +884,13 @@ def h_concept_list_remove(qs, body):
     return {"ok": True, "emptied": ds.remove_concept_entry(int(body["number"]))}
 
 
+def h_concept_list_idea(qs, body):
+    _project_from_body(body)
+    number = int(body["number"])
+    ds.set_concept_idea(number, body.get("title"), body.get("idea"), body.get("line"))
+    return {"ok": True, "row": ds.get_manage_row(number)}
+
+
 def h_concept_list_replace(qs, body):
     _project_from_body(body)
     ds.replace_concept_entry(int(body["number"]), body.get("text") or "")
@@ -2784,6 +2791,7 @@ ROUTES = {
     ("POST", "/api/creative-fields"): h_creative_fields_save,
     ("GET", "/api/concept-list"): h_concept_list_get,
     ("POST", "/api/concept-list/replace"): h_concept_list_replace,
+    ("POST", "/api/concept-list/idea"): h_concept_list_idea,
     ("POST", "/api/concept-list/move"): h_concept_list_move,
     ("POST", "/api/concept-list/remove"): h_concept_list_remove,
     ("GET", "/api/golden-rules"): h_golden_rules_get,
@@ -3125,7 +3133,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.10.6</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.10.7</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
@@ -7558,6 +7566,10 @@ async function removeLocalVideo(n) {
 // Unsaved edits on the open Tale: ask before they are thrown away.
 async function leaveTaleOk() {
   if (state.view !== 'tales' || !state.tales || !state.tales.open) return true;
+  const ideaForm = document.querySelector('#tale-page [data-tale-idea]');
+  const openRow = (state.manageRows || [])[0];
+  if (ideaForm && openRow && openRow.concept && ['title', 'idea', 'line'].some(k => ideaForm.elements[k].value.trim() !== String(openRow.concept[k] || '').trim())
+      && !await confirmModal(`The idea for #${openRow.number} has changes that are not saved. Leave without saving them?`, 'Leave without saving')) return false;
   const dirty = (state.manageRows || []).filter(row => {
     const tr = document.querySelector(`#manage-table-wrap tr[data-number="${row.number}"]`);
     return tr && rowHasUnsavedChanges(row, tr);
@@ -7632,7 +7644,7 @@ function taleHeadHtml(row) {
       <div class="tp-head-main">
         <div class="tp-meta">#${n}${date ? ` &middot; ${outWord} ${esc(date)}${time ? `, ${esc(time)}` : ''}` : ''}</div>
         <h2 class="tp-title">${esc(taleTitle(row)) || '(no title yet)'}</h2>
-        ${String(row.premise || '').trim() ? `<p class="tp-idea">${esc(row.premise.trim())}</p>` : ''}
+        ${String(row.premise || '').trim() && !(row.concept && (stage === 'idea' || stage === 'empty')) ? `<p class="tp-idea">${esc(row.premise.trim())}</p>` : ''}
       </div>
       <div class="tp-main-action">${main}</div>
       <ol class="tp-steps" aria-label="Stage: ${st.label}">${steps}</ol>
@@ -7650,10 +7662,72 @@ function taleVideoHtml(row) {
       <p class="muted tp-yt-note">From YouTube; no copy on the server.${talePublishDate(row.number) > new Date() ? ` Scheduled: plays here once public on ${esc(fmtTaleDate(row.number, true))}.` : ''} <a href="https://youtu.be/${yt}" target="_blank" rel="noopener">Open on YouTube</a></p>
     </section>`;
   }
+  if (!taleVideo(row.number) && (stage === 'idea' || stage === 'empty') && row.concept) return taleIdeaHtml(row);
   return taleVideo(row.number)
     ? '<section class="tp-video card sidebar-player" id="sidebar-player-card" aria-label="Video"></section>'
-    : `<section class="tp-video tp-novideo" aria-label="Video"><p class="muted m-0">${stage === 'empty' ? 'No idea yet. Add ideas, or type one in Edit the concept list.' : stage === 'idea' ? 'No script yet. Write the script, then render.' : stage === 'published' ? 'Uploaded, with no copy on the server. Add its YouTube link above to play it here.' : 'No video yet. It appears here once rendered.'}</p></section>`;
+    : `<section class="tp-video tp-novideo" aria-label="Video"><p class="muted m-0">${stage === 'idea' ? 'No script yet. Write the script, then render.' : stage === 'published' ? 'Uploaded, with no copy on the server. Add its YouTube link above to play it here.' : 'No video yet. It appears here once rendered.'}</p></section>`;
 }
+
+// An idea is edited and removed on its own page, as a script is: it goes
+// back into the concept list on the same number. Removing it leaves the
+// number empty (numbers are publish dates); the next ideas fill it.
+function taleIdeaHtml(row) {
+  const c = row.concept || {};
+  const empty = taleStage(row) === 'empty';
+  return `<form class="tp-video tp-idea-form" data-tale-idea aria-label="Idea">
+      ${empty ? '<p class="muted m-0">No idea yet. Type one, or use Add ideas.</p>' : ''}
+      <label>Title<input type="text" name="title" maxlength="120" value="${esc(c.title || '')}" required></label>
+      <label>Idea<textarea name="idea" rows="3" required>${esc(c.idea || '')}</textarea></label>
+      <label><span>Line <span class="muted">(optional)</span></span><input type="text" name="line" value="${esc(c.line || '')}"></label>
+      <div class="tp-idea-actions">
+        <button type="submit">Save idea</button>
+        ${empty ? '' : '<button type="button" class="tp-idea-remove" data-tale-idea-remove>Remove idea</button>'}
+      </div>
+      <p class="tp-idea-msg muted" role="status"></p>
+    </form>`;
+}
+
+// After an idea changes: its row again from the server, then the list
+// and its page.
+async function reloadTaleRow(n) {
+  const res = await api('GET', `/api/manage-rows?project=${encodeURIComponent(state.project)}&numbers=${n}`);
+  const fresh = (res.rows || [])[0];
+  const rows = state.tales.rows;
+  const i = rows.findIndex(r => r.number === n);
+  if (fresh && i >= 0) rows[i] = fresh;
+  await refreshStatusCounts();
+  renderTalesList();
+  if (state.tales.open === n && fresh) renderTalePage(fresh);
+}
+
+app.addEventListener('submit', async (ev) => {
+  const form = ev.target.closest('[data-tale-idea]');
+  if (!form) return;
+  ev.preventDefault();
+  const n = state.tales.open, msg = form.querySelector('.tp-idea-msg');
+  const btn = form.querySelector('button[type="submit"]');
+  btn.disabled = true;
+  try {
+    await api('POST', '/api/concept-list/idea', { project: state.project, number: n,
+      title: form.elements.title.value, idea: form.elements.idea.value, line: form.elements.line.value });
+    await reloadTaleRow(n);
+  } catch (e) {
+    btn.disabled = false;
+    msg.textContent = `Not saved: ${e.message}`;
+  }
+});
+app.addEventListener('click', async (ev) => {
+  if (!ev.target.closest('[data-tale-idea-remove]')) return;
+  const n = state.tales.open;
+  if (!await confirmModal(`Remove the idea for #${n}? #${n} stays in the plan, empty, until a new idea fills it. A copy is kept.`, 'Remove idea')) return;
+  try {
+    await api('POST', '/api/concept-list/remove', { project: state.project, number: n });
+    await reloadTaleRow(n);
+  } catch (e) {
+    const msg = document.querySelector('#tale-page .tp-idea-msg');
+    if (msg) msg.textContent = `Not removed: ${e.message}`;
+  }
+});
 
 // Where an uploaded Tale is on YouTube. Uploads record it; older ones may
 // not have it, and a person can paste or correct it here. A recorded link

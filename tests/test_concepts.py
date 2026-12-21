@@ -195,6 +195,41 @@ class ImportedChannelTest(unittest.TestCase):
         self.assertEqual(ds.empty_concept_slots(), [])
         self.assertEqual(ds.get_manage_row(4)["title"], "The Long Hall")
 
+    def test_an_idea_is_edited_on_its_page(self):
+        self.plan()
+        row = ds.get_manage_row(4)
+        self.assertEqual(row["concept"], {"title": "The Endless Staircase", "idea": "A sleeper climbs", "line": "Up."})
+        out = web_ui.h_concept_list_idea({}, {"project": PROJECT, "number": 4, "title": "The Endless Ladder",
+                                               "idea": "A sleeper climbs a ladder.", "line": 'Say "up"'})
+        self.assertEqual(out["row"]["title"], "The Endless Ladder")
+        lines = (self.data / "concepts.md").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(lines[0], "Tale #4: The Endless Ladder — A sleeper climbs a ladder. \"Say 'up'\"")
+        self.assertEqual(ds.get_manage_row(4)["concept"]["line"], "Say 'up'")
+        self.assertFalse((self.data / "spec_004.json").exists())   # still an idea
+        self.assertTrue(list((self.data / "replaced").glob("concepts_*.md")))
+
+    def test_an_empty_slot_is_filled_on_its_page(self):
+        self.plan()
+        ds.remove_concept_entry(4)
+        self.assertEqual(ds.get_manage_row(4)["concept"], {"title": "", "idea": "", "line": ""})
+        ds.set_concept_idea(4, "The Long Hall", "A sleeper walks a hall", "")
+        self.assertEqual(ds.empty_concept_slots(), [])
+        self.assertEqual(ds.get_manage_row(4)["title"], "The Long Hall")
+
+    def test_an_idea_with_a_script_or_video_or_no_title_is_not_saved(self):
+        self.plan()
+        for number in (5, 6, 7):
+            with self.assertRaises(SystemExit):
+                ds.set_concept_idea(number, "New", "New idea")
+        with self.assertRaises(SystemExit):
+            ds.set_concept_idea(4, "", "No title")
+        with self.assertRaises(SystemExit):
+            ds.set_concept_idea(4, "A — B", "Dash in title")
+        self.assertIn("The Endless Staircase", (self.data / "concepts.md").read_text(encoding="utf-8"))
+
+    def test_an_odd_line_comes_back_whole_as_the_idea(self):
+        self.assertEqual(ds.concept_parts("Tale #9: just some notes"), {"title": "", "idea": "just some notes", "line": ""})
+
     def test_the_older_animal_shape_is_still_written(self):
         ds.commit_concepts_response(PROJECT, 1, [
             {"number": 4, "title": "The Pigeon's Critique", "animal": "Pigeon", "role": "Fashion Critic",

@@ -2468,6 +2468,38 @@ def parse_concept_entry(entry_text):
     return title, f"{description}. \"{line}\""
 
 
+def concept_parts(entry_text):
+    """One concept-list line -> {title, idea, line}, the three things a
+    person edits on an idea's page. A line in another shape comes back
+    whole as the idea, so nothing is lost when it is saved again."""
+    body = entry_text.split(":", 1)[1].strip() if re.match(r"^Tale #\d+:", entry_text) else entry_text.strip()
+    if not body:
+        return {"title": "", "idea": "", "line": ""}
+    m = re.match(r'^(.+?)\s*—\s*(.+?)\.\s*"(.*)"\s*$', body)
+    if not m:
+        return {"title": "", "idea": body, "line": ""}
+    return {"title": m.group(1), "idea": m.group(2), "line": m.group(3)}
+
+
+def set_concept_idea(number, title, idea, line=""):
+    """Saves an idea from its own page: title, idea and line go back into
+    the concept list in its usual shape, on the same number and in the
+    same place (an empty slot is filled). Refused once the number has a
+    script, a video or went out: from then on the script is what counts."""
+    title, idea, line = (str(v or "").strip() for v in (title, idea, line))
+    if not title or not idea:
+        raise SystemExit("[dream_step] an idea needs a title and the idea itself.")
+    if "—" in title or '"' in title:
+        raise SystemExit("[dream_step] the title can't contain a long dash or a quotation mark.")
+    entry = next((e for e in list_concept_entries() if e["number"] == number), None)
+    if entry is None:
+        raise SystemExit(f"[dream_step] no concept-list entry #{number}.")
+    if entry["has_spec"] or entry["has_video"] or entry["published"] or entry["taken_by"]:
+        raise SystemExit(f"[dream_step] #{number} already has a script or a video, so its idea is fixed. Edit the script instead.")
+    _keep_copy(find_concept_list_path(), "concepts")
+    replace_concept_entry(number, f'{title} — {idea.rstrip(".")}. "{line.replace(chr(34), chr(39))}"')
+
+
 def list_concept_entries():
     """Every entry in this project's master concept list (concepts.md),
     parsed for the GUI's own management view -- number/title/description
@@ -2743,6 +2775,8 @@ def get_manage_row(number):
         # A number whose idea was removed: it stays in the plan until a
         # new idea fills it, so nothing after it moves.
         "empty_slot": from_concept_list and not title,
+        # The idea's own parts, for editing it on its page.
+        "concept": concept_parts(master_list_concept_entry(number) or "") if from_concept_list else None,
         "title": title,
         "premise": premise,
         "positive_prompt": spec.get("positive_prompt", ""),

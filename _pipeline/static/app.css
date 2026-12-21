@@ -1732,3 +1732,9 @@ body.new-shell:not(.chat-open) .sidebar { display: none; }
 .cl-actions { display: flex; flex-wrap: wrap; gap: 6px; }
 .cl-actions button { white-space: nowrap; }
 .st-empty { background: transparent; border: 1px dashed var(--border); color: var(--muted-fg); }
+.tp-idea-form { display: grid; gap: 12px; padding: 16px; border: 1px solid var(--border); border-radius: 12px; background: var(--card-bg); }
+.tp-idea-form label { display: grid; gap: 4px; font-size: 13px; font-weight: 600; }
+.tp-idea-form input, .tp-idea-form textarea { width: 100%; box-sizing: border-box; font-weight: 400; font-size: 16px; }
+.tp-idea-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.tp-idea-remove { color: var(--danger); }
+.tp-idea-msg:empty { display: none; }
