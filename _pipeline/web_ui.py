@@ -881,6 +881,8 @@ def h_concept_list_move(qs, body):
 
 def h_concept_list_remove(qs, body):
     _project_from_body(body)
+    if body.get("numbers"):
+        return {"ok": True, "emptied": ds.remove_concept_entries(body["numbers"])}
     return {"ok": True, "emptied": ds.remove_concept_entry(int(body["number"]))}
 
 
@@ -1218,8 +1220,15 @@ def h_concepts(qs, body):
     count = int(body["count"])
     use_trends = bool(body.get("use_trends"))
     trend_projects = body.get("trend_projects") or []
+    # replace: rewrite these ideas, on these numbers. Checked before the
+    # model is asked, so a refusal costs nothing.
+    numbers = sorted(set(int(n) for n in body.get("replace") or [])) or None
+    if numbers:
+        ds._check_removable(numbers, rewriting=True)
+        count = len(numbers)
     payload = ds.build_concepts_request_payload(project, count, web_search_available=True,
-                                                 use_trends=use_trends, trend_projects=trend_projects)
+                                                 use_trends=use_trends, trend_projects=trend_projects,
+                                                 numbers=numbers)
     # Concepts are number/title/idea/line only -- no positive_prompt
     # involved, so format_rules.md's mechanical prompt-format rules have
     # nothing to compose here.
@@ -1230,7 +1239,7 @@ def h_concepts(qs, body):
     # loop by default, or Gemini's own native server-side web search
     # tool if Creative writing is set to Gemini in Settings.
     response, history = ds.tool_completion(prompt)
-    ds.commit_concepts_response(project, count, response)
+    ds.commit_concepts_response(project, count, response, numbers=numbers)
     return {"ok": True, "count": len(response)}
 
 
@@ -3133,7 +3142,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.10.7</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.10.8</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
@@ -7381,7 +7390,7 @@ function renderTalesList() {
   const writing = t.filter === 'idea';
   const picking = pickable && t.pick;
   const pickBtn = pickable && rows.length > 1 && !q
-    ? `<button type="button" class="tl-fill" data-tl-pick>${picking ? 'Cancel' : writing ? 'Write several' : 'Render several'}</button>` : '';
+    ? `<button type="button" class="tl-fill" data-tl-pick>${picking ? 'Cancel' : writing ? 'Select' : 'Render several'}</button>` : '';
   const noLink = t.filter === 'published' ? t.rows.filter(r => taleStage(r) === 'published' && !r.youtube_id).length : 0;
   const planNote = nextIdea && t.filter === 'todo' && !q ? `<span class="muted">first idea without a script: #${nextIdea.number}</span>`
     : noLink && t.olderDone && !t.backfillNote ? `<button type="button" class="tl-fill" data-tl-backfill title="Copies each missing link from the YouTube numbers (Numbers tab). Links already recorded are kept.">Fill ${noLink} missing link${noLink === 1 ? '' : 's'}</button>` : '';
@@ -7395,7 +7404,8 @@ function renderTalesList() {
     </div>` : '';
   body.innerHTML = `${needHtml}${importHtml}
     <div class="tl-section-row"><h3 class="tl-section">${managing ? 'On YouTube' : t.filter === 'todo' ? 'The plan' : esc((TALE_FILTERS.find(f => f[0] === t.filter) || [, ''])[1])}</h3>${pickBtn || planNote}</div>${fillNote}
-    ${picking ? `<p class="tl-fill-note muted">${writing ? 'Tick the ideas to write scripts for.' : `Tick the ${esc(videoLabel(true))} to render together. You read each script on the next page before anything starts.`}</p>` : ''}
+    ${t.ideaNote ? `<p class="tl-fill-note muted" role="status">${esc(t.ideaNote)}</p>` : ''}
+    ${picking ? `<p class="tl-fill-note muted">${writing ? 'Tick ideas to write their scripts, swap them for new ones, or remove them.' : `Tick the ${esc(videoLabel(true))} to render together. You read each script on the next page before anything starts.`}</p>` : ''}
     <div class="tl-rows">${rows.length ? rows.map(r => {
       const st = TALE_STAGES[taleStage(r)];
       if (picking) {
@@ -7414,8 +7424,10 @@ function renderTalesList() {
         <span class="pill ${st.cls}">${st === TALE_STAGES.published && !r.youtube_id ? 'No link' : st.label}</span>
       </button>`;
     }).join('') : taleListEmptyHtml(managing)}</div>
-    ${picking ? `<div class="tl-pickbar">
+    ${picking ? `<div class="tl-pickbar${writing ? ' is-ideas' : ''}">
       <button type="button" data-tl-pick-all>${t.pick.size ? 'None' : writing ? `Next ${Math.min(WRITE_BATCH, rows.length)}` : 'All'}</button>
+      ${writing ? `<button type="button" data-tl-idea-new${t.pick.size ? '' : ' disabled'}>New ideas</button>
+      <button type="button" class="tl-danger" data-tl-idea-remove${t.pick.size ? '' : ' disabled'}>Remove</button>` : ''}
       <button type="button" class="btn-primary" data-tl-review${t.pick.size ? '' : ' disabled'}>${writing ? `Write ${t.pick.size || ''} script${t.pick.size === 1 ? '' : 's'}` : `Review ${t.pick.size || ''} and render`}</button>
     </div>` : ''}
     <details class="tl-ideas"${managing ? ' hidden' : ''}>
@@ -7435,7 +7447,7 @@ app.addEventListener('click', async (ev) => {
   if (imp) { importFromChannel(imp); return; }
   if (ev.target.closest('[data-tl-setup]')) { openChannelSetup(); return; }
   const f = ev.target.closest('[data-tl-filter]');
-  if (f) { state.tales.filter = f.dataset.tlFilter; state.tales.pick = null; renderTalesList(); return; }
+  if (f) { state.tales.filter = f.dataset.tlFilter; state.tales.pick = null; state.tales.ideaNote = ''; renderTalesList(); return; }
   const t = state.tales;
   if (ev.target.closest('[data-tl-pick]')) { t.pick = t.pick ? null : t.filter === 'idea' ? new Set(nextIdeas()) : new Set(); renderTalesList(); return; }
   const pr = ev.target.closest('[data-tl-pick-row]');
@@ -7452,6 +7464,8 @@ app.addEventListener('click', async (ev) => {
     renderTalesList();
     return;
   }
+  if (ev.target.closest('[data-tl-idea-remove]')) { removeIdeas([...t.pick].sort((a, b) => a - b)); return; }
+  if (ev.target.closest('[data-tl-idea-new]')) { replaceIdeas([...t.pick].sort((a, b) => a - b)); return; }
   if (ev.target.closest('[data-tl-review]')) { openRenderReview([...t.pick].sort((a, b) => a - b), t.filter === 'idea'); return; }
   const g = ev.target.closest('[data-tl-group]');
   if (g) {
@@ -7678,7 +7692,7 @@ function taleIdeaHtml(row) {
       ${empty ? '<p class="muted m-0">No idea yet. Type one, or use Add ideas.</p>' : ''}
       <label>Title<input type="text" name="title" maxlength="120" value="${esc(c.title || '')}" required></label>
       <label>Idea<textarea name="idea" rows="3" required>${esc(c.idea || '')}</textarea></label>
-      <label><span>Line <span class="muted">(optional)</span></span><input type="text" name="line" value="${esc(c.line || '')}"></label>
+      <label><span>Line <span class="muted">(optional)</span></span><textarea name="line" rows="2">${esc(c.line || '')}</textarea></label>
       <div class="tp-idea-actions">
         <button type="submit">Save idea</button>
         ${empty ? '' : '<button type="button" class="tp-idea-remove" data-tale-idea-remove>Remove idea</button>'}
@@ -7690,14 +7704,56 @@ function taleIdeaHtml(row) {
 // After an idea changes: its row again from the server, then the list
 // and its page.
 async function reloadTaleRow(n) {
-  const res = await api('GET', `/api/manage-rows?project=${encodeURIComponent(state.project)}&numbers=${n}`);
-  const fresh = (res.rows || [])[0];
+  const numbers = [].concat(n);
+  const res = await api('GET', `/api/manage-rows?project=${encodeURIComponent(state.project)}&numbers=${numbers.join(',')}`);
   const rows = state.tales.rows;
-  const i = rows.findIndex(r => r.number === n);
-  if (fresh && i >= 0) rows[i] = fresh;
+  for (const fresh of res.rows || []) {
+    const i = rows.findIndex(r => r.number === fresh.number);
+    if (i >= 0) rows[i] = fresh;
+  }
   await refreshStatusCounts();
   renderTalesList();
-  if (state.tales.open === n && fresh) renderTalePage(fresh);
+  const open = (res.rows || []).find(r => r.number === state.tales.open);
+  if (open) renderTalePage(open);
+}
+
+// Several ideas at once, from the Ideas list's ticks. Remove leaves each
+// number empty; New ideas asks the AI for a new idea on each of the same
+// numbers (billed), told the old ones were turned down.
+async function removeIdeas(numbers) {
+  const t = state.tales;
+  if (!numbers.length) return;
+  const list = fmtRanges(numbers);
+  if (!await confirmModal(`Remove ${numbers.length} idea${numbers.length === 1 ? '' : 's'} (#${list})? The numbers stay in the plan, empty, until new ideas fill them. A copy is kept.`, 'Remove')) return;
+  try {
+    await api('POST', '/api/concept-list/remove', { project: state.project, numbers });
+    t.pick = null;
+    t.ideaNote = `Removed #${list}.`;
+    await reloadTaleRow(numbers);
+  } catch (e) {
+    t.ideaNote = `Not removed: ${e.message}`;
+    renderTalesList();
+  }
+}
+async function replaceIdeas(numbers) {
+  const t = state.tales;
+  if (!numbers.length) return;
+  const list = fmtRanges(numbers);
+  if (!await confirmModal(`Swap ${numbers.length} idea${numbers.length === 1 ? '' : 's'} (#${list}) for ${numbers.length === 1 ? 'a new one' : 'new ones'}? The AI writes a new idea for ${numbers.length === 1 ? 'it' : 'each number'}. This is a billed request. A copy of the old ideas is kept.`, 'Get new ideas')) return;
+  t.pick = null;
+  t.ideaNote = `Writing new ideas for #${list}. This can take a minute or two.`;
+  renderTalesList();
+  try {
+    const trends = document.getElementById('concepts-use-trends');
+    await api('POST', '/api/concepts', { project: state.project, count: numbers.length, replace: numbers,
+      use_trends: !!(trends && trends.checked),
+      trend_projects: [...document.querySelectorAll('.concepts-trend-project:checked')].map(cb => cb.value) });
+    t.ideaNote = `New ideas for #${list}.`;
+    await reloadTaleRow(numbers);
+  } catch (e) {
+    t.ideaNote = `No new ideas: ${e.message}`;
+    renderTalesList();
+  }
 }
 
 app.addEventListener('submit', async (ev) => {

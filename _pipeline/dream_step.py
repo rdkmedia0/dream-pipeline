@@ -2613,40 +2613,63 @@ def empty_concept_slots():
                   if int(m) not in specced)
 
 
-def remove_concept_entry(number):
-    """Removes an idea from the plan. Returns True if its number was left
-    as an empty slot.
+def _check_removable(numbers, rewriting=False):
+    """The entries for numbers, refusing the whole batch if any one can't
+    be removed or rewritten: gone out, has a video, or no entry. An idea
+    on an imported video's number can be removed but not rewritten
+    there: that number is the video's."""
+    entries = {e["number"]: e for e in list_concept_entries()}
+    for number in numbers:
+        entry = entries.get(number)
+        if entry is None:
+            raise SystemExit(f"[dream_step] no concept-list entry #{number}.")
+        if entry["taken_by"]:
+            if rewriting:
+                raise SystemExit(f"[dream_step] #{number} belongs to an imported video. Move its idea to the end first.")
+            continue
+        if entry["published"]:
+            raise SystemExit(f"[dream_step] #{number} went out on YouTube, so its idea can't be changed.")
+        if entry["has_video"]:
+            raise SystemExit(f"[dream_step] #{number} has a video. Delete the video first.")
+    return entries
+
+
+def remove_concept_entries(numbers):
+    """Removes several ideas at once. Returns the numbers left as empty
+    slots.
 
     An idea on an imported video's number goes completely: the number
     stays that video's, so there is no gap. Any other idea that hasn't
     gone out leaves its number in the plan, empty, until a new idea fills
     it (Research & add ideas fills empty slots first, or one can be typed
-    in): numbers are publish dates, so the ones after it never move. Its
-    script goes too, kept in _data/replaced/. Refused once it went out on
-    YouTube, or while it has a video (delete the video first). The old
-    list is kept in _data/replaced/ first."""
-    entry = next((e for e in list_concept_entries() if e["number"] == number), None)
-    if entry is None:
-        raise SystemExit(f"[dream_step] no concept-list entry #{number}.")
+    on its page): numbers are publish dates, so the ones after it never
+    move. Its script goes too, kept in _data/replaced/. The whole batch
+    is refused if one has gone out on YouTube or has a video (delete the
+    video first). The old list is kept once in _data/replaced/ first."""
+    numbers = sorted(set(int(n) for n in numbers))
+    entries = _check_removable(numbers)
     path = find_concept_list_path()
     lines = path.read_text(encoding="utf-8").splitlines()
-    index = next(i for i, line in enumerate(lines) if re.match(rf"^Tale #{number}:", line))
-    if entry["taken_by"]:
+    if any(not entries[n]["empty"] for n in numbers):
         _keep_copy(path, "concepts")
-        lines.pop(index)
-        path.write_text("\n".join(line for line in lines if line.strip()) + "\n", encoding="utf-8")
-        return False
-    if entry["published"]:
-        raise SystemExit(f"[dream_step] #{number} went out on YouTube, so its idea can't be removed.")
-    if entry["has_video"]:
-        raise SystemExit(f"[dream_step] #{number} has a video. Delete the video first, then remove the idea.")
-    if entry["empty"]:
-        return True
-    _keep_copy(path, "concepts")
-    clear_spec_content(number)
-    lines[index] = f"Tale #{number}: "
+    emptied = []
+    for number in numbers:
+        index = next(i for i, line in enumerate(lines) if re.match(rf"^Tale #{number}:", line))
+        if entries[number]["taken_by"]:
+            lines[index] = ""
+            continue
+        if not entries[number]["empty"]:
+            clear_spec_content(number)
+            lines[index] = f"Tale #{number}: "
+        emptied.append(number)
     path.write_text("\n".join(line for line in lines if line.strip()) + "\n", encoding="utf-8")
-    return True
+    return emptied
+
+
+def remove_concept_entry(number):
+    """One idea: see remove_concept_entries. True if its number was left
+    as an empty slot."""
+    return bool(remove_concept_entries([number]))
 
 
 def replace_concept_entry(number, raw_text):
@@ -3288,7 +3311,7 @@ def build_trend_context(project_name, trend_projects=None, include_script_excerp
 
 
 def build_concepts_request_payload(project_name, count, web_search_available,
-                                    use_trends=False, trend_projects=None):
+                                    use_trends=False, trend_projects=None, numbers=None):
     """Shared by every concepts-research caller (the web UI's "Research &
     add ideas" button and the --interactive new-project flow).
     web_search_available controls whether the instructions ask for
@@ -3316,7 +3339,16 @@ def build_concepts_request_payload(project_name, count, web_search_available,
     plain research would defeat the point of asking for trend mode."""
     concept_list_path = find_concept_list_path()
     existing_text = concept_list_path.read_text(encoding="utf-8") if concept_list_path.exists() else ""
-    numbers = _numbers_for_new_ideas(count)
+    # numbers: rewriting chosen ideas puts the new ones on exactly those
+    # numbers; otherwise empty slots first, then the end of the plan.
+    replacing = None
+    if numbers:
+        numbers = sorted(int(n) for n in numbers)
+        count = len(numbers)
+        old = {e["number"]: e for e in list_concept_entries()}
+        replacing = [f'#{n} {old[n]["title"]}' for n in numbers if n in old and not old[n]["empty"]] or None
+    else:
+        numbers = _numbers_for_new_ideas(count)
     start_at = numbers[0]
     # The channel's own titles, newest last: for a project set up from a
     # channel these are the only record of what it has already made.
@@ -3365,6 +3397,7 @@ def build_concepts_request_payload(project_name, count, web_search_available,
         "project": project_name, "count": count, "start_at": start_at, "numbers": numbers,
         "existing_list_tail": existing_text[-2000:] if existing_text else None,
         "recent_titles": recent_titles or None,
+        "replacing": replacing,
         "reviewed_examples": reviewed_examples or None,
         "creative_guidance": creative_guidance_pointer(),
         "trend_context": trend_context,
@@ -3379,6 +3412,9 @@ def build_concepts_request_payload(project_name, count, web_search_available,
             f"matching schema_hint, numbered {', '.join(map(str, numbers))}. "
             f"Each must be distinct from the others and from existing_list_tail and "
             f"recent_titles (this channel's videos so far). "
+            + ("replacing lists ideas the person turned down: write new ones, not "
+               "versions of these. " if replacing else "") +
+            ""
             + ("Also check reviewed_examples -- videos a human has actually "
                "approved, the real creative bar, not just whatever's been drafted -- for "
                "two things: (1) don't repeat a character, setup or joke that "
@@ -3406,7 +3442,7 @@ def _numbers_for_new_ideas(count):
     return numbers
 
 
-def commit_concepts_response(project_name, count, response):
+def commit_concepts_response(project_name, count, response, numbers=None):
     """Validate + write a concepts response to the project's own master
     concept list (concepts.md) -- shared by every concepts-research
     caller (h_concepts, --interactive's new-project flow)."""
@@ -3419,8 +3455,14 @@ def commit_concepts_response(project_name, count, response):
     concept_list_path = find_concept_list_path()
     # Numbered here, not by the model: numbers are publish dates, so an
     # entry must never land on a number that is already taken. Empty
-    # slots (removed ideas) are filled first.
-    numbers = _numbers_for_new_ideas(count)
+    # slots (removed ideas) are filled first. Rewriting chosen ideas puts
+    # the new ones on exactly those numbers, in place of the old.
+    if numbers:
+        numbers = sorted(int(n) for n in numbers)
+        old = _check_removable(numbers, rewriting=True)
+    else:
+        old = {}
+        numbers = _numbers_for_new_ideas(count)
     lines = []
     for offset, entry in enumerate(response):
         entry = entry if isinstance(entry, dict) else {}
@@ -3436,9 +3478,14 @@ def commit_concepts_response(project_name, count, response):
         lines.append(f"Tale #{numbers[offset]}: {title} — "
                      f"{idea.rstrip('.')}. \"{str(entry.get('line') or '').strip()}\"")
     existing = concept_list_path.read_text(encoding="utf-8").splitlines() if concept_list_path.exists() else []
+    if old and any(not old[n]["empty"] for n in numbers):
+        _keep_copy(concept_list_path, "concepts")   # ideas are being rewritten
+    for n in numbers:
+        if old.get(n, {}).get("has_spec"):
+            clear_spec_content(n)   # its script was for the old idea
     for line in lines:
         number = int(re.match(r"^Tale #(\d+):", line).group(1))
-        slot = next((i for i, old in enumerate(existing) if re.match(rf"^Tale #{number}:\s*$", old)), None)
+        slot = next((i for i, old in enumerate(existing) if re.match(rf"^Tale #{number}:", old)), None)
         if slot is None:
             existing.append(line)
         else:

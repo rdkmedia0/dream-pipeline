@@ -114,7 +114,9 @@ class WriteSeveralTest(unittest.TestCase):
 
     def test_ideas_can_be_picked_and_written_together(self):
         self.assertIn("const pickable = ['render', 'idea'].includes(t.filter);", PAGE)
-        self.assertIn("'Write several'", PAGE)
+        self.assertIn("writing ? 'Select'", PAGE)
+        self.assertIn("data-tl-idea-remove", PAGE)
+        self.assertIn("replace: numbers", PAGE)
         self.assertIn("openRenderReview([...t.pick].sort((a, b) => a - b), t.filter === 'idea')", PAGE)
         start = PAGE.index("async function openRenderReview(numbers, write = false)")
         body = PAGE[start:PAGE.index("\n}", start)]

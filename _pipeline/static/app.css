@@ -1738,3 +1738,9 @@ body.new-shell:not(.chat-open) .sidebar { display: none; }
 .tp-idea-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .tp-idea-remove { color: var(--danger); }
 .tp-idea-msg:empty { display: none; }
+/* Ideas ticked: three ways to act on them; the main one gets its own row. */
+.tl-pickbar.is-ideas { flex-wrap: wrap; }
+.tl-pickbar.is-ideas > button:not(.btn-primary) { flex: 1; padding: 0 10px; }
+.tl-pickbar.is-ideas .btn-primary { flex-basis: 100%; }
+.tl-pickbar .tl-danger:not(:disabled) { color: var(--danger); }
+@media (max-width: 900px) { .tl-body:has(.tl-pickbar.is-ideas) { padding-bottom: 136px; } }

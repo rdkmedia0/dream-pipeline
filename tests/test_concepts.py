@@ -230,6 +230,66 @@ class ImportedChannelTest(unittest.TestCase):
     def test_an_odd_line_comes_back_whole_as_the_idea(self):
         self.assertEqual(ds.concept_parts("Tale #9: just some notes"), {"title": "", "idea": "just some notes", "line": ""})
 
+    def test_several_ideas_are_removed_at_once_with_one_copy(self):
+        self.plan()
+        (self.data / "concepts.md").write_text(
+            (self.data / "concepts.md").read_text(encoding="utf-8") + 'Tale #8: The Last Train — A sleeper misses it. "Wait."\n',
+            encoding="utf-8")
+        out = web_ui.h_concept_list_remove({}, {"project": PROJECT, "numbers": [8, 4, 5]})
+        self.assertEqual(out["emptied"], [4, 5, 8])
+        self.assertEqual(ds.empty_concept_slots(), [4, 5, 8])
+        self.assertEqual(len(list((self.data / "replaced").glob("concepts_*.md"))), 1)
+        self.assertFalse((self.data / "spec_005.json").exists())
+
+    def test_a_batch_with_one_that_went_out_removes_nothing(self):
+        self.plan()
+        with self.assertRaises(SystemExit):
+            ds.remove_concept_entries([4, 7])
+        self.assertEqual(ds.empty_concept_slots(), [])
+        self.assertIn("The Endless Staircase", (self.data / "concepts.md").read_text(encoding="utf-8"))
+
+    def rewrite(self, numbers, answer):
+        seen = {}
+
+        def fake(prompt):
+            seen["prompt"] = prompt
+            return answer, []
+        real, ds.tool_completion = ds.tool_completion, fake
+        try:
+            return web_ui.h_concepts({}, {"project": PROJECT, "count": 99, "replace": numbers}), seen
+        finally:
+            ds.tool_completion = real
+
+    def test_new_ideas_replace_the_chosen_ones_on_the_same_numbers(self):
+        self.plan()
+        out, seen = self.rewrite([5, 4], [{"title": f"Fresh {i}", "idea": f"A new dream {i}", "line": "x"} for i in range(2)])
+        self.assertEqual(out["count"], 2)
+        self.assertIn("The Endless Staircase", seen["prompt"])   # told what was turned down
+        self.assertIn("numbered 4, 5", seen["prompt"])
+        lines = (self.data / "concepts.md").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(lines[0], 'Tale #4: Fresh 0 — A new dream 0. "x"')
+        self.assertEqual(lines[1], 'Tale #5: Fresh 1 — A new dream 1. "x"')
+        self.assertEqual(len(lines), 4)
+        self.assertFalse((self.data / "spec_005.json").exists())   # its script was for the old idea
+        self.assertTrue(list((self.data / "replaced").glob("concepts_*.md")))
+        self.assertEqual(ds.plan_end_number(), 8)
+
+    def test_a_bad_answer_changes_nothing(self):
+        self.plan()
+        with self.assertRaises(SystemExit):
+            self.rewrite([4, 5], [{"title": "Only one", "idea": "x", "line": ""}])
+        self.assertTrue((self.data / "spec_005.json").exists())
+        self.assertIn("The Endless Staircase", (self.data / "concepts.md").read_text(encoding="utf-8"))
+
+    def test_ideas_with_a_video_or_on_an_imported_number_are_not_rewritten(self):
+        self.plan()
+        for numbers in ([4, 6], [4, 7]):
+            with self.assertRaises(SystemExit):
+                self.rewrite(numbers, [])
+        self.stray_ideas()
+        with self.assertRaises(SystemExit):
+            self.rewrite([1], [])
+
     def test_the_older_animal_shape_is_still_written(self):
         ds.commit_concepts_response(PROJECT, 1, [
             {"number": 4, "title": "The Pigeon's Critique", "animal": "Pigeon", "role": "Fashion Critic",
