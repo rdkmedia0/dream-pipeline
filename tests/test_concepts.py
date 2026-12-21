@@ -55,7 +55,8 @@ class ImportedChannelTest(unittest.TestCase):
     def test_request_numbers_after_the_imported_videos(self):
         p = self.payload()
         self.assertEqual(p["start_at"], 4)
-        self.assertIn("numbered 4 through 5", p["instructions"])
+        self.assertEqual(p["numbers"], [4, 5])
+        self.assertIn("numbered 4, 5", p["instructions"])
 
     def test_request_lists_the_channel_titles_and_asks_for_no_animal(self):
         p = self.payload()
@@ -122,15 +123,77 @@ class ImportedChannelTest(unittest.TestCase):
         self.assertEqual([e["number"] for e in ds.list_concept_entries()], [2, 4])
         self.assertEqual(ds.plan_end_number(), 5)
 
-    def test_an_idea_that_owns_its_number_is_never_moved_or_removed(self):
+    def test_an_idea_that_owns_its_number_is_never_moved(self):
         self.stray_ideas()
-        with self.assertRaises(SystemExit):
-            ds.remove_concept_entry(4)
         with self.assertRaises(SystemExit):
             ds.move_concept_entry_to_end(4)
         with self.assertRaises(SystemExit):                          # nothing moves if one is refused
             ds.move_concept_entries_to_end([1, 4])
         self.assertIn(4, [e["number"] for e in ds.list_concept_entries()])
+
+    def plan(self):
+        """#4 an idea, #5 an idea with a script, #6 an idea with a video
+        not yet out, #7 an idea that went out."""
+        (self.data / "concepts.md").write_text(
+            'Tale #4: The Endless Staircase — A sleeper climbs. "Up."\n'
+            'Tale #5: The Silent Exam — A dreamer sits an exam. "Pens down."\n'
+            'Tale #6: The Melting Clock — Time drips. "Late."\n'
+            'Tale #7: The Open Door — A door to nowhere. "In."\n', encoding="utf-8")
+        (self.data / "spec_005.json").write_text(json.dumps({"number": 5, "title": "The Silent Exam"}), encoding="utf-8")
+        folder = _ROOT / "projects" / PROJECT / "Dream #6 The Melting Clock"
+        folder.mkdir()
+        (folder / "Dream #6 The Melting Clock.mp4").write_bytes(b"video")
+        index = json.loads((self.data / "index.json").read_text(encoding="utf-8"))
+        index.append({"number": 7, "title": "The Open Door", "published": True, "youtube_video_id": "yt7"})
+        (self.data / "index.json").write_text(json.dumps(index), encoding="utf-8")
+
+    def test_removing_an_idea_leaves_an_empty_slot_and_nothing_moves(self):
+        self.plan()
+        self.assertTrue(web_ui.h_concept_list_remove({}, {"project": PROJECT, "number": 4})["emptied"])
+        entries = {e["number"]: e for e in ds.list_concept_entries()}
+        self.assertEqual(sorted(entries), [4, 5, 6, 7])
+        self.assertTrue(entries[4]["empty"])
+        self.assertEqual(ds.empty_concept_slots(), [4])
+        row = ds.get_manage_row(4)
+        self.assertTrue(row["empty_slot"])
+        self.assertEqual(row["title"], "")
+        self.assertEqual(ds.plan_end_number(), 8)
+
+    def test_removing_an_idea_with_a_script_removes_the_script_too_and_keeps_a_copy(self):
+        self.plan()
+        ds.remove_concept_entry(5)
+        self.assertFalse((self.data / "spec_005.json").exists())
+        self.assertTrue(list((self.data / "replaced").glob("spec_005*")))
+        self.assertTrue(list((self.data / "replaced").glob("concepts_*.md")))
+        self.assertEqual(ds.empty_concept_slots(), [5])
+
+    def test_an_idea_with_a_video_or_that_went_out_stays(self):
+        self.plan()
+        for number in (6, 7):
+            with self.assertRaises(SystemExit):
+                ds.remove_concept_entry(number)
+        self.assertEqual(ds.empty_concept_slots(), [])
+
+    def test_new_ideas_fill_empty_slots_first(self):
+        self.plan()
+        ds.remove_concept_entry(5)
+        ds.remove_concept_entry(4)
+        self.assertEqual(self.payload(3)["numbers"], [4, 5, 8])
+        ds.commit_concepts_response(PROJECT, 3, [
+            {"title": f"Idea {i}", "idea": f"A dream {i}", "line": "x"} for i in range(3)])
+        entries = {e["number"]: e["title"] for e in ds.list_concept_entries()}
+        self.assertEqual(entries, {4: "Idea 0", 5: "Idea 1", 6: "The Melting Clock",
+                                   7: "The Open Door", 8: "Idea 2"})
+        self.assertEqual(ds.empty_concept_slots(), [])
+        lines = (self.data / "concepts.md").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(lines[0], 'Tale #4: Idea 0 — A dream 0. "x"')   # in its old place
+
+    def test_typing_an_idea_fills_the_slot(self):
+        self.plan()
+        ds.remove_concept_entry(4)
+        ds.replace_concept_entry(4, 'The Long Hall — A sleeper walks. "On."')
+        self.assertEqual(ds.empty_concept_slots(), [])
+        self.assertEqual(ds.get_manage_row(4)["title"], "The Long Hall")
 
     def test_the_older_animal_shape_is_still_written(self):
         ds.commit_concepts_response(PROJECT, 1, [

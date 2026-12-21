@@ -1731,3 +1731,4 @@ body.new-shell:not(.chat-open) .sidebar { display: none; }
 .cl-stray td { vertical-align: top; font-size: 13px; }
 .cl-actions { display: flex; flex-wrap: wrap; gap: 6px; }
 .cl-actions button { white-space: nowrap; }
+.st-empty { background: transparent; border: 1px dashed var(--border); color: var(--muted-fg); }

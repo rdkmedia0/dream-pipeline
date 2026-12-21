@@ -67,7 +67,7 @@ class TalesLayoutTest(unittest.TestCase):
 
     def test_every_stage_has_a_label_and_a_colour(self):
         stages = re.findall(r"^\s+(\w+):\s+\{ label: '[^']+',\s+step: \d, cls: '(st-\w+)' \}", PAGE, re.M)
-        self.assertEqual([s for s, _ in stages], ["idea", "script", "render", "watch", "ready", "published"])
+        self.assertEqual([s for s, _ in stages], ["empty", "idea", "script", "render", "watch", "ready", "published"])
         for _, cls in stages:
             if cls != "st-idea":
                 self.assertIn(f".{cls} ", CSS)

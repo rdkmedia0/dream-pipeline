@@ -881,8 +881,7 @@ def h_concept_list_move(qs, body):
 
 def h_concept_list_remove(qs, body):
     _project_from_body(body)
-    ds.remove_concept_entry(int(body["number"]))
-    return {"ok": True}
+    return {"ok": True, "emptied": ds.remove_concept_entry(int(body["number"]))}
 
 
 def h_concept_list_replace(qs, body):
@@ -3126,7 +3125,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.10.5</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.10.6</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
@@ -7048,6 +7047,7 @@ document.addEventListener('keydown', (ev) => {
 // Stages, in the order a Tale goes through them. step: how far along the
 // four-part bar on its page (Script, Video, Watch, Publish) it is.
 const TALE_STAGES = {
+  empty:     { label: 'Empty',     step: 0, cls: 'st-empty' },
   idea:      { label: 'Idea',      step: 0, cls: 'st-idea' },
   script:    { label: 'Script',    step: 0, cls: 'st-script' },
   render:    { label: 'To render', step: 1, cls: 'st-render' },
@@ -7083,6 +7083,8 @@ function taleStage(row) {
   if (uploaded) return 'published';
   if (v && v.location === 'reviewed') return 'ready';
   if (v && v.location === 'active') return 'watch';
+  // Its idea was removed: the number stays in the plan until a new idea fills it.
+  if (row.empty_slot) return 'empty';
   if (!row.exists) return 'idea';
   const fields = ['title', 'premise', 'positive_prompt', 'description', 'tags'];
   if (fields.some(f => !String(row[f] || '').trim())) return 'script';
@@ -7091,6 +7093,7 @@ function taleStage(row) {
 
 // A concept-list idea carries "Tale #198: Title -- premise" as its title.
 function taleTitle(row) {
+  if (row.empty_slot) return 'Needs an idea';
   const t = String(row.title || '').replace(/^Tale #\d+:\s*/, '');
   return row.exists ? t : t.split(/\s+[\u2014-]\s+/)[0];
 }
@@ -7271,6 +7274,13 @@ async function loadOlderTales() {
   }
 }
 
+function conceptListLeftText() {
+  const s = state.status || {};
+  const empty = s.concept_list_empty || 0;
+  const left = Math.max(0, (s.concept_list_remaining || 0) - empty);
+  return esc(`${left} left in the concept list${empty ? `, ${empty} empty` : ''}`);
+}
+
 // Ideas to write in one go: a week of Tales. Due soon: an idea that goes out
 // within two weeks still needs its script, its video and a look.
 const WRITE_BATCH = 7, IDEA_DUE_DAYS = 14;
@@ -7307,6 +7317,8 @@ function taleNeeds() {
   if (toRender.length) out.push({ group: 'render', text: `${toRender.length} Tale${toRender.length === 1 ? '' : 's'} ready to render`, sub: fmtRanges(toRender.map(r => r.number)), order: 2 });
   const due = ideasDueSoon();
   if (due.length) out.push({ group: 'write', text: `${due.length} idea${due.length === 1 ? '' : 's'} due within ${IDEA_DUE_DAYS} days, no script`, sub: fmtRanges(due), order: 1.5 });
+  const empty = rows.filter(r => taleStage(r) === 'empty');
+  if (empty.length) out.push({ group: 'empty', text: `${empty.length} empty slot${empty.length === 1 ? '' : 's'}, need${empty.length === 1 ? 's' : ''} an idea`, sub: fmtRanges(empty.map(r => r.number)), order: 1.4 });
   const approved = rows.filter(r => taleStage(r) === 'ready');
   if (approved.length) out.push({ group: 'upload', text: `${approved.length} approved, ready to upload`, sub: fmtRanges(approved.map(r => r.number)), order: 3 });
   return out;
@@ -7316,7 +7328,8 @@ function renderTaleFilters() {
   const el = document.getElementById('tl-filters');
   if (!el) return;
   const rows = (state.tales && state.tales.rows) || [];
-  const count = key => key === 'all' ? rows.length : key === 'todo' ? rows.filter(r => taleStage(r) !== 'published').length : rows.filter(r => taleStage(r) === key).length;
+  const inFilter = (st, key) => st === key || (key === 'idea' && st === 'empty');
+  const count = key => key === 'all' ? rows.length : key === 'todo' ? rows.filter(r => taleStage(r) !== 'published').length : rows.filter(r => inFilter(taleStage(r), key)).length;
   el.hidden = !taleFilters().length;
   el.innerHTML = taleFilters().map(([key, label]) => `<button type="button" class="chip" data-tl-filter="${key}" aria-pressed="${state.tales.filter === key}">${label}${rows.length ? ` <span class="chip-n">${count(key)}</span>` : ''}</button>`).join('');
 }
@@ -7329,7 +7342,7 @@ function renderTalesList() {
   const rows = t.rows.filter(r => {
     const st = taleStage(r);
     if (t.filter === 'todo' && st === 'published') return false;
-    if (!['todo', 'all'].includes(t.filter) && st !== t.filter) return false;
+    if (!['todo', 'all'].includes(t.filter) && st !== t.filter && !(t.filter === 'idea' && st === 'empty')) return false;
     return !q || String(r.number).includes(q.replace('#', '')) || taleTitle(r).toLowerCase().includes(q);
   });
   const managing = projectKind() === 'manage';
@@ -7398,7 +7411,7 @@ function renderTalesList() {
       <button type="button" class="btn-primary" data-tl-review${t.pick.size ? '' : ' disabled'}>${writing ? `Write ${t.pick.size || ''} script${t.pick.size === 1 ? '' : 's'}` : `Review ${t.pick.size || ''} and render`}</button>
     </div>` : ''}
     <details class="tl-ideas"${managing ? ' hidden' : ''}>
-      <summary>Add ideas <span class="muted">${esc(String((state.status || {}).concept_list_remaining ?? ''))} left in the concept list</span></summary>
+      <summary>Add ideas <span class="muted">${conceptListLeftText()}</span></summary>
       ${ideasCardHtml()}
       <button type="button" onclick="openConceptListModal()">Edit the concept list</button>
     </details>`;
@@ -7435,6 +7448,7 @@ app.addEventListener('click', async (ev) => {
   const g = ev.target.closest('[data-tl-group]');
   if (g) {
     if (g.dataset.tlGroup === 'upload') goToPlace('upload');
+    else if (g.dataset.tlGroup === 'empty') { state.tales.filter = 'idea'; state.tales.pick = null; renderTalesList(); const d = document.querySelector('.tl-ideas'); if (d) { d.open = true; d.scrollIntoView({ block: 'start' }); } }
     else if (g.dataset.tlGroup === 'write') { state.tales.filter = 'idea'; state.tales.pick = new Set(ideasDueSoon()); renderTalesList(); document.getElementById('tl-body').scrollTop = 0; }
     else { state.tales.filter = 'render'; state.tales.pick = new Set(); renderTalesList(); document.getElementById('tl-body').scrollTop = 0; }
     return;
@@ -7638,7 +7652,7 @@ function taleVideoHtml(row) {
   }
   return taleVideo(row.number)
     ? '<section class="tp-video card sidebar-player" id="sidebar-player-card" aria-label="Video"></section>'
-    : `<section class="tp-video tp-novideo" aria-label="Video"><p class="muted m-0">${stage === 'idea' ? 'No script yet. Write the script, then render.' : stage === 'published' ? 'Uploaded, with no copy on the server. Add its YouTube link above to play it here.' : 'No video yet. It appears here once rendered.'}</p></section>`;
+    : `<section class="tp-video tp-novideo" aria-label="Video"><p class="muted m-0">${stage === 'empty' ? 'No idea yet. Add ideas, or type one in Edit the concept list.' : stage === 'idea' ? 'No script yet. Write the script, then render.' : stage === 'published' ? 'Uploaded, with no copy on the server. Add its YouTube link above to play it here.' : 'No video yet. It appears here once rendered.'}</p></section>`;
 }
 
 // Where an uploaded Tale is on YouTube. Uploads record it; older ones may
@@ -12026,6 +12040,7 @@ async function openConceptListModal() {
   const render = (loading) => {
     const stray = entries.filter(e => e.taken_by);
     const visible = entries.filter(e => e.taken_by || showUsed || !e.has_spec);
+    const removable = e => !e.taken_by && !e.empty && !e.published && !e.has_video;
     const rows = visible.map(e => e.taken_by ? `
       <tr class="cl-stray">
         <td>#${e.number} <span class="badge badge-warn" title="${esc(e.taken_by)} already went out as #${e.number}">taken</span></td>
@@ -12036,15 +12051,16 @@ async function openConceptListModal() {
       <tr>
         <td>#${e.number}${e.has_spec ? ' <span class="badge badge-ok" title="A spec already exists for this number -- editing this list entry has no effect on it.">used</span>' : ''}</td>
         <td>
-          <input type="text" class="w-full cl-raw" data-number="${e.number}" value="${esc(e.raw)}">
+          <input type="text" class="w-full cl-raw" data-number="${e.number}" value="${esc(e.raw)}"${e.empty ? ' placeholder="Empty: type an idea"' : ''}>
         </td>
-        <td><button type="button" class="cl-save" data-number="${e.number}">Save</button></td>
+        <td class="cl-actions"><button type="button" class="cl-save" data-number="${e.number}">Save</button>${removable(e)
+          ? `<button type="button" class="cl-remove" data-number="${e.number}">Remove</button>` : ''}</td>
       </tr>`).join('');
     overlay.innerHTML = `
       <div class="max-w-44r card mf-confirm-card">
         <p class="mf-confirm-message">Manage concept list</p>
         <p class="text-sm muted">Ideas from concepts.md, one per number. Numbers are publish
-          dates, so an idea can't be deleted: type a new one over it.</p>
+          dates, so removing an idea leaves its number empty until a new idea fills it.</p>
         ${stray.length ? `<div class="cl-stray-note"><p class="text-sm">${stray.length === 1 ? '1 idea sits' : `${stray.length} ideas sit`}
           on numbers your channel's videos already use, so ${stray.length === 1 ? 'it' : 'they'} can't be made there.
           Move ${stray.length === 1 ? 'it' : 'them'} to the end of the plan, or remove ${stray.length === 1 ? 'it' : 'them'}.</p>
@@ -12083,7 +12099,9 @@ async function openConceptListModal() {
     overlay.querySelectorAll('.cl-remove').forEach(btn => {
       btn.onclick = () => {
         const e = entries.find(x => x.number === Number(btn.dataset.number));
-        if (confirm(`Remove idea #${e.number}, "${e.title}"? A copy of the list is kept.`)) {
+        const msg = e.taken_by ? `Remove idea #${e.number}, "${e.title}"? A copy of the list is kept.`
+          : `Remove idea #${e.number}, "${e.title}"? #${e.number} stays in the plan, empty, until a new idea fills it.${e.has_spec ? ' Its script goes too.' : ''} A copy is kept.`;
+        if (confirm(msg)) {
           act(btn, '/api/concept-list/remove', { number: e.number });
         }
       };
