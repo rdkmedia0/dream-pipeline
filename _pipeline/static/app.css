@@ -1722,3 +1722,4 @@ body.new-shell:not(.chat-open) .sidebar { display: none; }
 .tp-link-edit { margin: -6px 0 12px; }
 .tp-link-edit .tp-link { margin: 4px 0 6px; }
 .nb-table td.is-few { color: var(--muted-fg); }
+.nb-review-when.is-stale { color: var(--warning); }

@@ -637,19 +637,73 @@ def build_style_correlation(cache_videos, video_id_to_workflow):
     }
 
 
-def top_titles(cache_data, n=8):
-    """Ranks cached videos by views, returns the top n as compact
-    {"video_id","title","tags","views"} dicts -- for feeding into a
-    prompt (concept/spec trend mode) without the full per-video stat
-    blob. video_id is included so a caller can look up whether that
-    video's local spec still exists on disk for richer context (see
-    dream_step._project_top_titles) -- callers that don't need it can
-    just ignore or drop the key."""
-    videos = cache_data.get("videos") or []
-    ranked = sorted(videos, key=lambda v: v.get("views", 0), reverse=True)[:n]
-    return [{"video_id": v.get("video_id", ""), "title": v.get("title", ""),
-              "tags": v.get("tags") or [], "views": v.get("views", 0)}
-            for v in ranked]
+def summary_from_index(cache, index):
+    """The Numbers page's summary for any project, from its cache and its
+    own index.json (so another project's can be built too, not only the
+    one currently open)."""
+    to_number = {e["youtube_video_id"]: e.get("number") for e in index if e.get("youtube_video_id")}
+    to_workflow = {e["youtube_video_id"]: e["workflow"]
+                   for e in index if e.get("youtube_video_id") and e.get("workflow")}
+    return build_numbers_summary(cache.get("videos") or [], to_number, to_workflow)
+
+
+BEST_VIDEOS = 8
+
+
+def best_videos(summary, n=BEST_VIDEOS):
+    """(ranked_by, videos): the videos the AI review, Add ideas and script
+    writing all treat as this channel's best, picked one way for every
+    project. By stay rate among videos with STAY_MIN_VIEWS or more views,
+    the Numbers page's own rule; lifetime views would favour the oldest
+    and the few that went viral. With fewer than MIN_GROUP_SIZE such
+    videos, by views in the first 7 days instead, which at least compares
+    videos at the same age."""
+    tales = summary.get("tales") or []
+    trusted = [t for t in tales if t.get("stay_rate") is not None
+               and (t.get("views") or 0) >= STAY_MIN_VIEWS]
+    if len(trusted) >= MIN_GROUP_SIZE:
+        ranked_by = "stay_rate"
+        ranked = sorted(trusted, key=lambda t: (t["stay_rate"], t.get("views_d7") or 0), reverse=True)
+    else:
+        ranked_by = "views_d7"
+        ranked = sorted(tales, key=lambda t: (t.get("views_d7") is not None, t.get("views_d7") or 0,
+                                              t.get("views") or 0), reverse=True)
+    keep = ("video_id", "number", "title", "stay_rate", "views", "views_d7", "age_days")
+    return ranked_by, [{k: t.get(k) for k in keep} for t in ranked[:n]]
+
+
+def review_is_current(cache):
+    """Whether the saved AI review was made from the numbers as they are
+    now (after the last Refresh). Both times are the same local
+    "%Y-%m-%dT%H:%M:%S" form, so they compare as text."""
+    review = cache.get("ai_review") or {}
+    return bool(review.get("generated_at") and cache.get("fetched_at")
+                and review["generated_at"] >= cache["fetched_at"])
+
+
+def performance_brief(cache, summary, n=BEST_VIDEOS):
+    """What a request that uses performance trends is told about one
+    project: the Numbers page's own figures and its saved AI review, so
+    ideas and scripts follow the same findings the user reads there, and
+    no new AI call is needed to get them."""
+    ranked_by, best = best_videos(summary, n)
+    review = cache.get("ai_review")
+
+    def counted(groups):
+        return [g for g in (groups or []) if g.get("enough")][:5]
+    return {
+        "numbers_refreshed": cache.get("fetched_at"),
+        "ranked_by": ranked_by,
+        "stay_min_views": STAY_MIN_VIEWS,
+        "min_group_size": MIN_GROUP_SIZE,
+        "headline": summary.get("headline"),
+        "best_videos": best,
+        "by_tag": counted(summary.get("by_tag")),
+        "by_workflow": counted(summary.get("by_workflow")),
+        "review": ({k: review.get(k) for k in ("generated_at", "summary", "whats_working", "suggestions")}
+                   if review else None),
+        "review_current": review_is_current(cache),
+    }
 
 
 def _empty_cache():
@@ -772,6 +826,8 @@ def run_ai_review(cache_data, project_name):
     correlation = cache_data.get("correlation", {})
     summary = cache_data.get("summary")
 
+    ranked_by, best = best_videos(summary) if summary else (None, None)
+
     def top(metric, n=5):
         ranked = sorted(videos, key=lambda v: v.get(metric, 0), reverse=True)[:n]
         return [{"title": v["title"], "video_id": v["video_id"], metric: v.get(metric)}
@@ -813,10 +869,16 @@ def run_ai_review(cache_data, project_name):
                                    if summary else None),
         "by_workflow": [] if summary else correlation.get("by_workflow", []),
         "by_tag": [] if summary else correlation.get("by_tag", []),
-        "top_by_views": top("views"),
-        "top_by_likes": top("likes"),
-        "top_by_comments": top("comments"),
-        "top_by_engagement_rate": top("engagement_rate"),
+        # The same best videos Add ideas and script writing are given, so
+        # the review and what it feeds agree.
+        "best_videos": best,
+        "best_ranked_by": ranked_by,
+        **({} if summary else {
+            "top_by_views": top("views"),
+            "top_by_likes": top("likes"),
+            "top_by_comments": top("comments"),
+            "top_by_engagement_rate": top("engagement_rate"),
+        }),
     }
 
     prompt = (
@@ -839,7 +901,8 @@ def run_ai_review(cache_data, project_name):
         "momentum is up or down -- these are real dates and numbers, not estimates.\n\n"
         "The channel's main measure is stay rate (engaged views / views, YouTube Studio's "
         "\"Stayed to watch\"); judge videos and groups by it first, and by views at day 7 "
-        "rather than lifetime views. A group whose \"enough\" is false has fewer than "
+        "rather than lifetime views. best_videos are this channel's best by best_ranked_by "
+        "(stay_rate: among videos with at least stay_min_views views). A group whose \"enough\" is false has fewer than "
         "min_group_size videos: mention it only as an anecdote, never as a finding. Stay "
         "rates are medians over videos with at least stay_min_views views; a group whose "
         "\"stay_enough\" is false has too few such videos for its stay rate to count.\n\n"

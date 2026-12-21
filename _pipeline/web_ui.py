@@ -1191,7 +1191,7 @@ def h_concepts_trend_availability(qs, body):
     refreshed."""
     project = _project_from_qs(qs)
     return {
-        "current_has_data": bool(ds._project_top_titles(project)),
+        "current_has_data": bool(ds._project_performance(project)),
         "other_projects_with_data": ds.list_projects_with_analytics_data(exclude=project),
     }
 
@@ -2228,11 +2228,8 @@ def _with_numbers_summary(cache):
     support straight away, and the Tale numbers follow index.json."""
     import youtube_analytics
     index = ds.load_json(ds.DATA_DIR / "index.json", [])
-    to_number = {e["youtube_video_id"]: e.get("number") for e in index if e.get("youtube_video_id")}
-    to_workflow = {e["youtube_video_id"]: e["workflow"]
-                   for e in index if e.get("youtube_video_id") and e.get("workflow")}
-    return {**cache, "summary": youtube_analytics.build_numbers_summary(
-        cache.get("videos") or [], to_number, to_workflow)}
+    return {**cache, "summary": youtube_analytics.summary_from_index(cache, index),
+            "ai_review_current": youtube_analytics.review_is_current(cache)}
 
 
 def h_youtube_analytics_refresh(qs, body):
@@ -3102,7 +3099,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.10.2</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.10.3</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
@@ -11169,7 +11166,7 @@ function renderAnalyticsTab() {
       + nbChartCard('scatter', 'Stay rate and views', `One dot per ${esc(videoLabel())} with ${NUMBERS_FEW_VIEWS} or more views. Dashed lines are the medians.`)
       + nbChartCard('bynumber', 'Stay rate over time', `Dots are single ${esc(videoLabel(true))}; the line is the median of each 7 in a row.`)
       + '</div>' + numbersGroupsHtml(sm) : ''}
-    ${hasData ? analyticsAiReviewHtml(a.ai_review, hasData) : ''}
+    ${hasData ? analyticsAiReviewHtml(a.ai_review, hasData, a.ai_review_current) : ''}
     <p class="nb-note">Views, likes and comments are live. Stay rate, the first-days figures and the charts come from YouTube's reports, 1 to 3 days behind.
       <span class="mf-help" title="Live counts match Studio to the minute. Reports are YouTube's day-by-day figures; the last 3 days can still change. The two are never added together.">?</span></p>`;
   drawNumbersCharts();
@@ -11499,17 +11496,26 @@ window.addEventListener('resize', () => {
   nbResizeTimer = setTimeout(() => { if (document.querySelector('[data-nb-chart]')) drawNumbersCharts(); }, 150);
 });
 
-function analyticsAiReviewHtml(review, hasData) {
-  return `<section class="card nb-card">
+function analyticsAiReviewHtml(review, hasData, current) {
+  return `<section class="card nb-card" data-review-current="${current ? 1 : 0}">
     <div class="nb-card-head"><h3>AI review</h3>
       <button id="analytics-ai-review-btn" type="button" onclick="runAiReview()" ${hasData ? '' : 'disabled title="Refresh first"'}>${review ? 'Review again' : 'Get AI review'}</button>
     </div>
-    <div id="analytics-ai-review-body">${review ? analyticsAiReviewBodyHtml(review) : '<p class="nb-note">Reads these numbers and suggests what to try next.</p>'}</div>
+    <div id="analytics-ai-review-body">${review ? analyticsAiReviewBodyHtml(review, current) : '<p class="nb-note">Reads these numbers and suggests what to try next. Add ideas uses it when performance trends is on.</p>'}</div>
   </section>`;
 }
 
-function analyticsAiReviewBodyHtml(review) {
-  return `<div class="my-4 muted">Generated: ${esc(review.generated_at)}</div>
+// The review is saved here and reused by Add ideas and script writing
+// (performance trends), so the page says whether it still matches the
+// numbers: a new review costs an AI call, and one is only worth making
+// after a Refresh.
+function analyticsAiReviewBodyHtml(review, current) {
+  const when = review.generated_at ? new Date(review.generated_at).toLocaleString('en-GB',
+    { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : '';
+  const note = current
+    ? `Made ${esc(when)} from these numbers. Add ideas and script writing use it when performance trends is on.`
+    : `Made ${esc(when)}. The numbers were refreshed after it. Add ideas with performance trends makes a new review first.`;
+  return `<p class="nb-note nb-review-when${current ? '' : ' is-stale'}">${note}</p>
     <p>${esc(review.summary || '')}</p>
     <div><strong>What's working</strong><ul>${(review.whats_working || []).map(s => `<li>${esc(s)}</li>`).join('')}</ul></div>
     <div><strong>Suggestions</strong><ul>${(review.suggestions || []).map(s => `<li>${esc(s)}</li>`).join('')}</ul></div>`;
@@ -11554,15 +11560,15 @@ async function runAiReview() {
   const btn = document.getElementById('analytics-ai-review-btn');
   const bodyEl = document.getElementById('analytics-ai-review-body');
   if (btn) { btn.disabled = true; btn.textContent = 'Reviewing...'; }
-  if (bodyEl) bodyEl.innerHTML = '<div class="muted">Asking Gemini to review the data...</div>';
+  if (bodyEl) bodyEl.innerHTML = '<div class="muted">Reviewing the numbers...</div>';
   try {
     const review = await api('POST', '/api/youtube/analytics-ai-review', { project: state.project });
-    if (state.analytics) state.analytics.ai_review = review;
-    if (bodyEl) bodyEl.innerHTML = analyticsAiReviewBodyHtml(review);
+    if (state.analytics) { state.analytics.ai_review = review; state.analytics.ai_review_current = true; }
+    if (bodyEl) bodyEl.innerHTML = analyticsAiReviewBodyHtml(review, true);
   } catch (e) {
     if (bodyEl) bodyEl.innerHTML = `<pre>ERROR: ${esc(e.message)}</pre>`;
   } finally {
-    if (btn) { btn.disabled = false; btn.textContent = 'Get AI Review'; }
+    if (btn) { btn.disabled = false; btn.textContent = state.analytics?.ai_review ? 'Review again' : 'Get AI review'; }
   }
 }
 

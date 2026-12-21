@@ -1841,9 +1841,10 @@ def _spec_trend_clause(trend_context):
     if not trend_context:
         return ""
     return (
-        " trend_context lists this channel's own real top-performing video "
-        "titles/tags (and, when available, their premise/script excerpt) from "
-        "YouTube Analytics -- use it ONLY as style/tag/word-choice signal for "
+        " trend_context gives this channel's own performance from its Numbers "
+        "page: best_videos by stay rate (and, when available, their premise/"
+        "script excerpt), the tags that count, and the saved AI review's "
+        "findings -- use it ONLY as style/tag/word-choice signal for "
         "whatever you're already writing. It must NEVER change, redirect, or "
         "merge into this row's own concept -- locked_fields/master_list_entry "
         "above are the fixed subject of this specific video and always win."
@@ -3044,60 +3045,63 @@ def list_projects_with_analytics_data(exclude=None):
     return sorted(out)
 
 
-def _project_top_titles(project_name, n=8, include_script_excerpts=True):
-    """Top-performing video titles/tags for one project (current or
-    another), or None if that project has no analytics data cached yet.
-    Reads the cache file directly by path rather than through the
-    module-level DATA_DIR global, so this also works for projects other
-    than the currently active one.
+def _project_performance(project_name, n=8, include_script_excerpts=True):
+    """One project's performance as the Numbers page reads it (any
+    project, not only the open one -- read by path, not through
+    DATA_DIR), or None if it has no Refresh yet. Built by
+    youtube_analytics.performance_brief, the same for every project: best
+    videos by stay rate among those with enough views, the groups big
+    enough to count, and the saved AI review with whether it is still
+    current. Never makes an AI call itself.
 
-    include_script_excerpts controls the heavier enrichment: index.json's
-    own "premise" field (durable, never deleted) plus an excerpt of the
-    actual rendered script's POSITIVE PROMPT section from that video's
-    own .txt file (see generate_dream.write_txt) when that video's render
-    folder hasn't been cleaned up -- spec_NNN.json itself is routinely
-    deleted after upload, so this durable per-video record is the only
-    place genuine past creative writing survives for an already-published
-    video. False skips the index.json/.txt reads entirely and returns
-    title/tags/views only -- for callers that want a lighter, faster
-    check (e.g. spec_trend_mode_enabled's quiet per-generation lookup)."""
+    include_script_excerpts adds, for each best video the tool made
+    itself, its premise from index.json and the start of its script from
+    the video's own .txt (spec_NNN.json is routinely deleted after
+    upload, so these are the only record of its writing left)."""
     import youtube_analytics
     project_dir = projects_root() / project_name
-    cache_path = project_dir / "_data" / "youtube" / "analytics_cache.json"
-    if not cache_path.exists():
-        return None
-    cache = load_json(cache_path, {})
+    cache = youtube_analytics.load_cache(project_dir / "_data" / "youtube")
     if not cache.get("fetched_at") or not cache.get("videos"):
         return None
-    top = youtube_analytics.top_titles(cache, n=n)
+    index = load_json(project_dir / "_data" / "index.json", [])
+    brief = youtube_analytics.performance_brief(cache, youtube_analytics.summary_from_index(cache, index), n=n)
+    entry_by_video_id = {e["youtube_video_id"]: e for e in index if e.get("youtube_video_id")}
+    for item in brief["best_videos"]:
+        entry = entry_by_video_id.get(item.pop("video_id", None) or "")
+        if not include_script_excerpts or not entry:
+            continue
+        if entry.get("premise"):
+            item["premise"] = entry["premise"]
+        folder = entry.get("folder")
+        txt_path = project_dir / folder / f"{folder}.txt" if folder else None
+        if txt_path and txt_path.exists():
+            text = txt_path.read_text(encoding="utf-8")
+            marker = "POSITIVE PROMPT:\n\n"
+            if marker in text:
+                excerpt = text.split(marker, 1)[1].split("\n\nNEGATIVE PROMPT:", 1)[0]
+                item["script_excerpt"] = excerpt[:1200]
+    return {"project": project_name, **brief}
 
-    if include_script_excerpts:
-        index = load_json(project_dir / "_data" / "index.json", [])
-        entry_by_video_id = {e["youtube_video_id"]: e for e in index if e.get("youtube_video_id")}
-        for item in top:
-            entry = entry_by_video_id.get(item.pop("video_id", ""))
-            if not entry:
-                continue
-            if entry.get("premise"):
-                item["premise"] = entry["premise"]
-            folder = entry.get("folder")
-            txt_path = project_dir / folder / f"{folder}.txt" if folder else None
-            if txt_path and txt_path.exists():
-                text = txt_path.read_text(encoding="utf-8")
-                marker = "POSITIVE PROMPT:\n\n"
-                if marker in text:
-                    excerpt = text.split(marker, 1)[1].split("\n\nNEGATIVE PROMPT:", 1)[0]
-                    item["script_excerpt"] = excerpt[:1200]
-    else:
-        for item in top:
-            item.pop("video_id", None)
 
-    return {
-        "project": project_name,
-        "top_titles": top,
-        "by_workflow": (cache.get("correlation") or {}).get("by_workflow", [])[:5],
-        "by_tag": (cache.get("correlation") or {}).get("by_tag", [])[:5],
-    }
+def ensure_current_review(project_name):
+    """Runs the Numbers page's AI review for a project and saves it there,
+    but only when it has numbers and no review made since its last
+    Refresh. Add ideas with performance trends calls this, so the
+    findings it uses are the ones the user can read on Numbers, and a
+    second request reuses them instead of paying for the same review
+    again. Returns True if a review was made."""
+    import youtube_analytics
+    project_dir = projects_root() / project_name
+    youtube_dir = project_dir / "_data" / "youtube"
+    cache = youtube_analytics.load_cache(youtube_dir)
+    if not cache.get("fetched_at") or not cache.get("videos") or youtube_analytics.review_is_current(cache):
+        return False
+    index = load_json(project_dir / "_data" / "index.json", [])
+    summary = youtube_analytics.summary_from_index(cache, index)
+    cache["ai_review"] = youtube_analytics.run_ai_review({**cache, "summary": summary}, project_name)
+    youtube_analytics.save_cache(youtube_dir, cache)
+    print(f"[dream_step] made and saved {project_name}'s AI review on Numbers", flush=True)
+    return True
 
 
 def build_trend_context(project_name, trend_projects=None, include_script_excerpts=True):
@@ -3110,7 +3114,7 @@ def build_trend_context(project_name, trend_projects=None, include_script_excerp
     it as a quiet, always-on enhancement (spec_trend_mode_enabled) should
     just skip trend context entirely on None, no error."""
     names = [project_name] + [p for p in (trend_projects or []) if p != project_name]
-    per_project = [ctx for ctx in (_project_top_titles(name, include_script_excerpts=include_script_excerpts)
+    per_project = [ctx for ctx in (_project_performance(name, include_script_excerpts=include_script_excerpts)
                                      for name in names) if ctx]
     if not per_project:
         return None
@@ -3162,6 +3166,9 @@ def build_concepts_request_payload(project_name, count, web_search_available,
 
     trend_context = None
     if use_trends:
+        # One review per project per Refresh, saved on its Numbers page.
+        for name in [project_name] + [p for p in (trend_projects or []) if p != project_name]:
+            ensure_current_review(name)
         trend_context = build_trend_context(project_name, trend_projects)
         if trend_context is None:
             raise SystemExit(
@@ -3172,11 +3179,14 @@ def build_concepts_request_payload(project_name, count, web_search_available,
                 "trend mode for this request.")
 
     trend_clause = (
-        " trend_context lists this channel's own real top-performing video titles/tags "
-        "from YouTube Analytics (and, if selected, other projects' too -- each entry "
-        "tagged with its source project). Use it to favor patterns that have actually "
-        "performed well here (subject matter, tag themes, workflow style) instead of "
-        "guessing blind. When two listed top performers -- from the same project or "
+        " trend_context gives this channel's own performance from its Numbers page "
+        "(and, if selected, other projects' too -- each tagged with its project): "
+        "best_videos ranked by ranked_by (stay_rate: viewers who stayed, among videos "
+        "with at least stay_min_views views), the tags and workflows with enough "
+        "videos to count, and review, the saved AI review's findings and suggestions. "
+        "Use it to favor what has actually kept viewers watching here (subject matter, "
+        "tag themes, workflow style) instead of guessing blind, and act on the review's "
+        "suggestions where they fit this project's premise. When two listed top performers -- from the same project or "
         "different ones -- could genuinely combine into one strong new concept, merging "
         "them into a single idea is encouraged; only do this when it actually produces "
         "something good, never force an awkward mashup just to use two entries."
