@@ -1166,6 +1166,8 @@ body.new-shell:not(.chat-open) .sidebar { display: none; }
 @media (hover: hover) and (pointer: fine) { .more-menu button:hover { background: var(--border-soft); } }
 .more-hint { font-size: 12px; font-weight: 400; color: var(--muted-fg); }
 .more-menu hr { border: 0; border-top: 1px solid var(--border-soft); margin: 4px 6px; }
+.project-switcher { transform-origin: top left; }
+.project-switcher [aria-current] { background: var(--accent-soft); }
 @keyframes more-in { from { opacity: 0; transform: scale(0.97); } }
 
 /* The other places (Numbers, Publish, Creative rules, Help): one card. */

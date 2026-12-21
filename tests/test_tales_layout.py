@@ -208,12 +208,14 @@ class RenderingFromTalesTest(unittest.TestCase):
 
 
 class ProjectMarkTest(unittest.TestCase):
-    """The rail's top square shows the project and opens Projects."""
+    """The rail's top square shows the project and switches to another one."""
 
     def test_it_is_a_button_to_projects(self):
         page = PAGE
-        self.assertIn('class="nav-mark" data-nav="projects"', page)
-        self.assertIn("if (key === 'projects')", page)
+        self.assertIn('class="nav-mark" data-nav="switch"', page)
+        self.assertIn("if (key === 'switch') { toggleProjectSwitcher(btn); return; }", page)
+        self.assertIn('data-more="switch" data-switch-to=', page)
+        self.assertIn("await selectProject(to);", page)
         self.assertIn("projectInitials(state.project)", page)
 
 

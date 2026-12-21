@@ -3204,7 +3204,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.10.12</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.10.13</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
@@ -7028,7 +7028,7 @@ function renderMainNav() {
   };
   const moreCurrent = !chatShown && (state.view === 'creative' || state.view === 'help');
   nav.innerHTML = `
-    <button type="button" class="nav-mark" data-nav="projects" title="Switch project" aria-label="Project: ${esc(state.project || '')}. Switch project">${esc(projectInitials(state.project))}</button>
+    <button type="button" class="nav-mark" data-nav="switch" title="Switch project" aria-haspopup="menu" aria-expanded="false" aria-label="Project: ${esc(state.project || '')}. Switch project">${esc(projectInitials(state.project))}</button>
     ${place('tales', esc(videoLabel(true)))}${place('analytics', 'Numbers')}${place('upload', 'Publish')}
     <button type="button" class="nav-item" data-nav="chat" aria-pressed="${chatShown}">${navSvg('chat')}<span>Chat</span></button>
     <span class="nav-gap"></span>
@@ -7040,14 +7040,37 @@ document.getElementById('main-nav').addEventListener('click', (ev) => {
   if (!btn) return;
   const key = btn.dataset.nav;
   if (key === 'more') { toggleMoreMenu(btn); return; }
+  if (key === 'switch') { toggleProjectSwitcher(btn); return; }
   closeMoreMenu();
   if (key === 'chat') { toggleChat(); return; }
-  if (key === 'projects') {
-    leaveTaleOk().then(ok => { if (ok) { document.body.classList.remove('chat-open'); goToProjectList(); } });
-    return;
-  }
   goToPlace(key);
 });
+
+// The rail's top square: a list of the projects, to switch between them.
+// Starting or managing projects stays in More > Projects. Uses the More
+// menu's look and its closing (outside click, Escape).
+async function toggleProjectSwitcher(btn) {
+  if (document.getElementById('more-menu')) { closeMoreMenu(); return; }
+  let projects;
+  try { ({ projects } = await api('GET', '/api/projects')); } catch (e) { alert(e.message); return; }
+  const menu = document.createElement('div');
+  menu.id = 'more-menu';
+  menu.className = 'more-menu project-switcher';
+  menu.setAttribute('role', 'menu');
+  menu.setAttribute('aria-label', 'Switch project');
+  menu.innerHTML = projects.map(p => {
+    const here = p === state.project;
+    return `<button type="button" role="menuitem" data-more="switch" data-switch-to="${esc(p)}"${here ? ' aria-current="true"' : ''}>
+      <span>${esc(p)}</span>${here ? '<span class="more-hint">Open now</span>' : ''}</button>`;
+  }).join('');
+  document.body.appendChild(menu);
+  btn.setAttribute('aria-expanded', 'true');
+  const at = btn.getBoundingClientRect();
+  menu.style.left = `${at.right + 8}px`;
+  menu.style.top = `${at.top}px`;
+  menu.style.bottom = 'auto';
+  (menu.querySelector('[aria-current]') || menu.querySelector('button')).focus({ preventScroll: true });
+}
 
 // The rail's top button: which project this is, at a glance, and the way
 // to another one. "DreamCatchAi" -> "DC", "Animal Talk Demo" -> "AT".
@@ -7121,16 +7144,23 @@ function closeMoreMenu() {
   const menu = document.getElementById('more-menu');
   if (!menu) return;
   menu.remove();
-  const btn = document.querySelector('[data-nav="more"]');
-  if (btn) btn.setAttribute('aria-expanded', 'false');
+  document.querySelectorAll('[data-nav="more"], [data-nav="switch"]').forEach(b => b.setAttribute('aria-expanded', 'false'));
 }
 document.addEventListener('click', async (ev) => {
   const menu = document.getElementById('more-menu');
   if (!menu) return;
   const item = ev.target.closest('[data-more]');
-  if (!item) { if (!ev.target.closest('#more-menu, [data-nav="more"]')) closeMoreMenu(); return; }
+  if (!item) { if (!ev.target.closest('#more-menu, [data-nav="more"], [data-nav="switch"]')) closeMoreMenu(); return; }
   const action = item.dataset.more;
   closeMoreMenu();
+  if (action === 'switch') {
+    const to = item.dataset.switchTo;
+    if (to === state.project || !await leaveTaleOk()) return;
+    state.cameFrom = state.project;
+    history.replaceState(null, '', location.pathname);
+    await selectProject(to);
+    return;
+  }
   if (action === 'settings') { openSettings(); return; }
   if (action === 'classic') { setLayout('classic'); return; }
   if (!await leaveTaleOk()) return;
