@@ -122,9 +122,14 @@ class WriteSeveralTest(unittest.TestCase):
         body = PAGE[start:PAGE.index("\n}", start)]
         self.assertIn("if (write) handleManagePrimaryClick();", body)   # goes through the billing confirm
 
-    def test_picking_ideas_never_offers_all_of_them(self):
-        self.assertIn("const WRITE_BATCH = 7", PAGE)
-        self.assertIn("const all = t.filter === 'idea' ? nextIdeas()", PAGE)
+    def test_select_ticks_one_several_or_all(self):
+        # One, several or all: Select starts with none ticked, All ticks
+        # every row shown (ideas and empty slots), and each action asks
+        # first with the count, so ticking costs nothing by itself.
+        self.assertIn("t.pick = t.pick ? null : new Set();", PAGE)
+        self.assertIn("const stages = t.filter === 'idea' ? ['idea', 'empty'] : [t.filter];", PAGE)
+        self.assertIn("`All ${pickableNumbers().length}`", PAGE)
+        self.assertNotIn("WRITE_BATCH", PAGE)
 
     def test_the_review_page_reloads_its_own_tales(self):
         self.assertIn("reviewing ? (state.tales.reviewNumbers || []).join(',')", PAGE)

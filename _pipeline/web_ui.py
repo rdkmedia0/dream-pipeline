@@ -3142,7 +3142,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.10.8</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.10.9</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
@@ -7298,9 +7298,9 @@ function conceptListLeftText() {
   return esc(`${left} left in the concept list${empty ? `, ${empty} empty` : ''}`);
 }
 
-// Ideas to write in one go: a week of Tales. Due soon: an idea that goes out
-// within two weeks still needs its script, its video and a look.
-const WRITE_BATCH = 7, IDEA_DUE_DAYS = 14;
+// Due soon: an idea that goes out within two weeks still needs its
+// script, its video and a look.
+const IDEA_DUE_DAYS = 14;
 // Ideas still to come: a past date has gone out already (or been missed),
 // so writing for it now helps nobody.
 function upcomingIdeas() {
@@ -7311,8 +7311,13 @@ function upcomingIdeas() {
     return !d || d >= today;
   });
 }
-function nextIdeas() {
-  return upcomingIdeas().slice(0, WRITE_BATCH).map(r => r.number);
+// What Select's All ticks: every row the list shows. Ideas include empty
+// slots (New ideas fills them). Each action asks first and says how many,
+// so ticking all is never a cost by itself.
+function pickableNumbers() {
+  const t = state.tales;
+  const stages = t.filter === 'idea' ? ['idea', 'empty'] : [t.filter];
+  return t.rows.filter(r => stages.includes(taleStage(r))).map(r => r.number);
 }
 function ideasDueSoon() {
   const soon = Date.now() + IDEA_DUE_DAYS * 864e5;
@@ -7405,7 +7410,7 @@ function renderTalesList() {
   body.innerHTML = `${needHtml}${importHtml}
     <div class="tl-section-row"><h3 class="tl-section">${managing ? 'On YouTube' : t.filter === 'todo' ? 'The plan' : esc((TALE_FILTERS.find(f => f[0] === t.filter) || [, ''])[1])}</h3>${pickBtn || planNote}</div>${fillNote}
     ${t.ideaNote ? `<p class="tl-fill-note muted" role="status">${esc(t.ideaNote)}</p>` : ''}
-    ${picking ? `<p class="tl-fill-note muted">${writing ? 'Tick ideas to write their scripts, swap them for new ones, or remove them.' : `Tick the ${esc(videoLabel(true))} to render together. You read each script on the next page before anything starts.`}</p>` : ''}
+    ${picking ? `<p class="tl-fill-note muted">${writing ? 'Tick one, several or All, then write their scripts, swap them for new ones, or remove them.' : `Tick the ${esc(videoLabel(true))} to render together. You read each script on the next page before anything starts.`}</p>` : ''}
     <div class="tl-rows">${rows.length ? rows.map(r => {
       const st = TALE_STAGES[taleStage(r)];
       if (picking) {
@@ -7425,7 +7430,7 @@ function renderTalesList() {
       </button>`;
     }).join('') : taleListEmptyHtml(managing)}</div>
     ${picking ? `<div class="tl-pickbar${writing ? ' is-ideas' : ''}">
-      <button type="button" data-tl-pick-all>${t.pick.size ? 'None' : writing ? `Next ${Math.min(WRITE_BATCH, rows.length)}` : 'All'}</button>
+      <button type="button" data-tl-pick-all>${t.pick.size ? 'None' : `All ${pickableNumbers().length}`}</button>
       ${writing ? `<button type="button" data-tl-idea-new${t.pick.size ? '' : ' disabled'}>New ideas</button>
       <button type="button" class="tl-danger" data-tl-idea-remove${t.pick.size ? '' : ' disabled'}>Remove</button>` : ''}
       <button type="button" class="btn-primary" data-tl-review${t.pick.size ? '' : ' disabled'}>${writing ? `Write ${t.pick.size || ''} script${t.pick.size === 1 ? '' : 's'}` : `Review ${t.pick.size || ''} and render`}</button>
@@ -7449,7 +7454,7 @@ app.addEventListener('click', async (ev) => {
   const f = ev.target.closest('[data-tl-filter]');
   if (f) { state.tales.filter = f.dataset.tlFilter; state.tales.pick = null; state.tales.ideaNote = ''; renderTalesList(); return; }
   const t = state.tales;
-  if (ev.target.closest('[data-tl-pick]')) { t.pick = t.pick ? null : t.filter === 'idea' ? new Set(nextIdeas()) : new Set(); renderTalesList(); return; }
+  if (ev.target.closest('[data-tl-pick]')) { t.pick = t.pick ? null : new Set(); renderTalesList(); return; }
   const pr = ev.target.closest('[data-tl-pick-row]');
   if (pr) {
     const n = Number(pr.dataset.tlPickRow);
@@ -7458,9 +7463,7 @@ app.addEventListener('click', async (ev) => {
     return;
   }
   if (ev.target.closest('[data-tl-pick-all]')) {
-    // Ideas offer the next week's worth, never all of them: each is a billed call.
-    const all = t.filter === 'idea' ? nextIdeas() : t.rows.filter(r => taleStage(r) === 'render').map(r => r.number);
-    t.pick = new Set(t.pick.size ? [] : all);
+    t.pick = new Set(t.pick.size ? [] : pickableNumbers());
     renderTalesList();
     return;
   }
