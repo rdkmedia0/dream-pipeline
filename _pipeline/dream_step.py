@@ -3124,8 +3124,11 @@ def build_concepts_request_payload(project_name, count, web_search_available,
     wikipedia_search access via Ollama's own tool-calling -- web_search_
     available=True is accurate for every current
     caller; the False branch stays available for any future caller that
-    genuinely has no tool access. Numbering starts at 1 for a brand-new
-    project, or continues after the highest number already in the list.
+    genuinely has no tool access. Numbering continues after the highest
+    number the project already uses anywhere (plan_end_number): a project
+    set up from a channel has its imported videos as #1..#N and an empty
+    concepts.md, and counting only concepts.md put new ideas on #1..#5,
+    where they showed as used and never reached the Ideas list.
 
     use_trends (optional, off by default) feeds real YouTube Analytics
     top-performer data into the request instead of relying purely on
@@ -3138,8 +3141,12 @@ def build_concepts_request_payload(project_name, count, web_search_available,
     plain research would defeat the point of asking for trend mode."""
     concept_list_path = find_concept_list_path()
     existing_text = concept_list_path.read_text(encoding="utf-8") if concept_list_path.exists() else ""
-    existing_numbers = [int(m) for m in re.findall(r"(?m)^Tale #(\d+):", existing_text)]
-    start_at = (max(existing_numbers) + 1) if existing_numbers else 1
+    start_at = plan_end_number()
+    # The channel's own titles, newest last: for a project set up from a
+    # channel these are the only record of what it has already made.
+    made = sorted((e for e in _index_lines() if isinstance(e.get("number"), int) and e.get("title")),
+                  key=lambda e: e["number"])
+    recent_titles = [f'#{e["number"]} {e["title"]}' for e in made[-40:]]
 
     research_clause = (
         "Use web search to research what performs well in this content genre, then "
@@ -3174,22 +3181,26 @@ def build_concepts_request_payload(project_name, count, web_search_available,
     return {
         "project": project_name, "count": count, "start_at": start_at,
         "existing_list_tail": existing_text[-2000:] if existing_text else None,
+        "recent_titles": recent_titles or None,
         "reviewed_examples": reviewed_examples or None,
         "creative_guidance": creative_guidance_pointer(),
         "trend_context": trend_context,
-        "schema_hint": [{"number": "int", "title": "string", "animal": "string",
-                          "role": "string", "line": "string -- one sample line"}],
+        # No animal/role fields: those were ChatAiMals' own format, and a
+        # channel about something else (dreams) got animal characters from
+        # them. What a concept contains is creative_guidance's business.
+        "schema_hint": [{"number": "int", "title": "string",
+                          "idea": "string -- one sentence: who or what the video is about",
+                          "line": "string -- one sample line"}],
         "instructions": (
             f"{research_clause}write exactly {count} concept entries as a JSON array "
             f"matching schema_hint, numbered {start_at} through {start_at + count - 1}. "
-            f"Each needs a distinct animal AND human-role pairing (check "
-            f"existing_list_tail for near-duplicates to avoid). "
-            + ("Also check reviewed_examples -- these are Tales a human has actually "
+            f"Each must be distinct from the others and from existing_list_tail and "
+            f"recent_titles (this channel's videos so far). "
+            + ("Also check reviewed_examples -- videos a human has actually "
                "approved, the real creative bar, not just whatever's been drafted -- for "
-               "two things: (1) don't repeat an animal+role pairing or joke-type that "
-               "already shipped there, and (2) match the comedic tightness/tone those "
-               "examples demonstrate (short, quotable punchlines; a specific mapped voice "
-               "played with real commitment) rather than just the broader style described "
+               "two things: (1) don't repeat a character, setup or joke that "
+               "already shipped there, and (2) match the tightness and tone those "
+               "examples show rather than just the broader style described "
                "in creative_guidance. " if reviewed_examples else
                "reviewed_examples is empty -- nothing's been reviewed/approved yet for "
                "this channel, so rely on creative_guidance alone. ") +
@@ -3214,10 +3225,23 @@ def commit_concepts_response(project_name, count, response):
             f"request.\nTO FIX: get a corrected response matching that shape.")
 
     concept_list_path = find_concept_list_path()
+    # Numbered here, not by the model: numbers are publish dates, so an
+    # entry must never land on a number that is already taken.
+    start_at = plan_end_number()
     lines = []
-    for entry in response:
-        lines.append(f"Tale #{entry['number']}: {entry['title']} — "
-                      f"A {entry['animal']} {entry['role']}. \"{entry['line']}\"")
+    for offset, entry in enumerate(response):
+        entry = entry if isinstance(entry, dict) else {}
+        idea = str(entry.get("idea") or "").strip()
+        if not idea and entry.get("animal"):   # the older animal/role shape
+            idea = f"A {entry['animal']} {entry.get('role', '')}".strip()
+        title = str(entry.get("title") or "").strip()
+        if not title or not idea:
+            raise SystemExit(
+                f"[dream_step] concepts response entry {offset + 1} has no title or idea.\n"
+                f"EXPECTED: every entry has title, idea and line.\n"
+                f"TO FIX: ask again; nothing was written.")
+        lines.append(f"Tale #{start_at + offset}: {title} — "
+                     f"{idea.rstrip('.')}. \"{str(entry.get('line') or '').strip()}\"")
     with concept_list_path.open("a", encoding="utf-8") as f:
         if concept_list_path.stat().st_size > 0:
             f.write("\n")

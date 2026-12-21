@@ -1203,7 +1203,7 @@ def h_concepts(qs, body):
     trend_projects = body.get("trend_projects") or []
     payload = ds.build_concepts_request_payload(project, count, web_search_available=True,
                                                  use_trends=use_trends, trend_projects=trend_projects)
-    # Concepts are title/premise/animal/role/line only -- no positive_prompt
+    # Concepts are number/title/idea/line only -- no positive_prompt
     # involved, so format_rules.md's mechanical prompt-format rules have
     # nothing to compose here.
     prompt = ds._render_creative_prompt(payload, include_format_rules=False)
@@ -3102,7 +3102,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.10.1</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.10.2</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
