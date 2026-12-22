@@ -246,8 +246,9 @@ class PreviousImageButtonsTest(unittest.TestCase):
         i = PAGE.index('<img src="${address(p)}" alt="The previous image">')
         j = PAGE.index('</figure>', i)
         under = PAGE[i:j]
-        self.assertIn('id="earlier-use" class="btn-primary">Use previous</button>', under)
-        self.assertIn('id="earlier-delete">Delete previous</button>', under)
+        # "This should just say use and delete": where they sit says which picture.
+        self.assertIn('id="earlier-use" class="btn-primary" aria-label="Use the previous picture">Use</button>', under)
+        self.assertIn('id="earlier-delete" aria-label="Delete the previous picture">Delete</button>', under)
         self.assertNotIn("earlier-close", under)
         self.assertNotIn(">Use this one<", PAGE)
 
