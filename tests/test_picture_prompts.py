@@ -300,9 +300,15 @@ class ReferenceSaysWhatItDoesTest(unittest.TestCase):
         self.assertIn("chip('mf-ref-tick', 'pin', 'Reference', REF_NOTE,", PAGE)
         self.assertIn('<p class="mf-ref-note">${REF_NOTE}</p>', PAGE)
         css = (Path(web_ui.__file__).parent / "static" / "app.css").read_text(encoding="utf-8")
-        # Its space is kept when it is off, so nothing below it moves.
-        self.assertIn(".mf-slot:has(.mf-ref-tick:checked) .mf-ref-note { visibility: visible; }", css)
-        self.assertIn(".mf-ref-note { visibility: hidden;", css)
+        # Off, it takes no room. Side by side it is on the picture itself
+        # ("maybe the text could appear on the image itself") and the three
+        # frames share rows, so the prompts stay level.
+        self.assertIn(".mf-slot:has(.mf-ref-tick:checked) .mf-ref-note { display: block; }", css)
+        self.assertIn(".mf-ref-note { display: none;", css)
+        self.assertIn('<span class="mf-pic-ref-long">${REF_NOTE}</span>', PAGE)
+        self.assertIn("#tale-page .mf-wf-fml .mf-pic-ref-long { display: inline; }", css)
+        self.assertIn("#tale-page .mf-wf-fml .mf-slot { display: grid; grid-template-rows: subgrid; grid-template-columns: minmax(0, 1fr); grid-row: span 6;", css)
+        self.assertIn("#tale-page .mf-wf-fml .mf-slot > .mf-ctl { display: contents; }", css)
         self.assertIn("const refNote = fml ? `<p class=\"mf-ref-note\">${REF_NOTE}</p>` : '';", PAGE)
 
     def test_no_remove_all_pictures(self):

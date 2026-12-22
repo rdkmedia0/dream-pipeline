@@ -3206,7 +3206,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.13.15</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.13.16</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
@@ -9860,7 +9860,7 @@ function manageSlotHtml(number, workflow, slot, hasImage, promptValue, promptFie
   // opening each frame (on a phone only one frame's chips are in view).
   const marks = fml
     ? `<span class="mf-pic-marks" aria-hidden="true"><i class="mf-mark-draw">${mfIcon('draw', 12)}</i><i class="mf-mark-write">${mfIcon('write', 12)}</i></span>
-       <span class="mf-pic-ref" aria-hidden="true">Reference</span>`
+       <span class="mf-pic-ref" aria-hidden="true"><span class="mf-pic-ref-short">Reference</span><span class="mf-pic-ref-long">${REF_NOTE}</span></span>`
     : '';
   const pic = `<div class="mf-pic${hasImage ? '' : ' mf-pic-empty'}" onclick="slotPictureClick(${number}, '${slot}', this)">
       ${hasImage
@@ -9881,11 +9881,11 @@ function manageSlotHtml(number, workflow, slot, hasImage, promptValue, promptFie
         `${isRef ? ' checked' : ''} onchange="setRefSlot(${number}, '${slot}', this.checked)"`) : '')
     : writeChip;
   // Said in words while it is on, not only in the tooltip: a phone has no
-  // hover, and a first-time user can't guess what Reference does. Every
-  // frame keeps the line's space, shown or not, so switching Reference on
-  // doesn't push the prompt down or put the three frames out of line (the
-  // user, 22 December: "there should be space for it rather than pushing
-  // the box down").
+  // hover, and a first-time user can't guess what Reference does. Side
+  // by side the sentence is on the picture itself, so it takes no room
+  // (the user, 22 December: "maybe the text could appear on the image
+  // itself"); on a phone the pictures are thumbnails, so they say just
+  // Reference and this line is in the frame's settings below them.
   const refNote = fml ? `<p class="mf-ref-note">${REF_NOTE}</p>` : '';
   // The prompt box always exists, even with a picture: Write prompt fills
   // it, and a render reads it. Two lines until it is tapped.

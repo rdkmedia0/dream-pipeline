@@ -898,8 +898,9 @@ button.badge { border: none; min-height: 0; line-height: inherit; cursor: pointe
 .mf-slot:has(.mf-write-tick:checked) .mf-mark-write { display: inline-flex; }
 .mf-pic-ref { display: none; position: absolute; left: 50%; bottom: 46px; transform: translateX(-50%); padding: 2px 8px; border-radius: 999px; background: var(--accent); color: var(--accent-fg); font-size: 11px; white-space: nowrap; pointer-events: none; }
 .mf-slot:has(.mf-ref-tick:checked) .mf-pic-ref { display: block; }
-.mf-ref-note { visibility: hidden; margin: 0; font-size: 12px; line-height: 1.4; color: var(--accent); }
-.mf-slot:has(.mf-ref-tick:checked) .mf-ref-note { visibility: visible; }
+.mf-pic-ref-long { display: none; }
+.mf-ref-note { display: none; margin: 0; font-size: 12px; line-height: 1.4; color: var(--accent); }
+.mf-slot:has(.mf-ref-tick:checked) .mf-ref-note { display: block; }
 .mf-ctl { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
 .mf-ctl-head { display: none; }
 .mf-ctl-row { display: flex; flex-wrap: wrap; gap: 8px; }
@@ -1534,6 +1535,24 @@ body.new-shell:not(.chat-open) .sidebar { display: none; }
 #tale-page .mf-wf-fml { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px 12px; }
 #tale-page .mf-wf-fml > button { grid-column: 1 / -1; }
 #tale-page .mf-wf-i2v { display: flex; flex-direction: column; gap: 10px; }
+/* Side by side, F, M and L share their rows (subgrid): name, picture,
+   chips, prompt, weight, file. A row is as tall as its tallest frame, so
+   the prompts stay level even when one frame's chips wrap and another's
+   don't. The Reference sentence is on the picture here, not in a row. */
+@container (width > 720px) {
+  #tale-page .mf-wf-fml { row-gap: 0; }
+  #tale-page .mf-wf-fml .mf-slot { display: grid; grid-template-rows: subgrid; grid-template-columns: minmax(0, 1fr); grid-row: span 6; row-gap: 0; gap: 0; align-content: start; min-width: 0; }
+  #tale-page .mf-wf-fml .mf-slot > .mf-ctl { display: contents; }
+  #tale-page .mf-wf-fml .mf-slot > .mf-frame-name,
+  #tale-page .mf-wf-fml .mf-slot > .mf-pic,
+  #tale-page .mf-wf-fml .mf-ctl > * { margin: 0 0 8px; align-self: start; min-width: 0; }
+  #tale-page .mf-wf-fml .mf-ctl > .mf-ctl-row { margin-bottom: 16px; }
+  #tale-page .mf-wf-fml .mf-ctl > textarea.mf-slot-prompt { align-self: stretch; }
+  #tale-page .mf-wf-fml .mf-ref-note { display: none; }
+  #tale-page .mf-wf-fml .mf-pic-ref { left: 8px; right: 8px; transform: none; padding: 6px 10px; border-radius: 10px; font-size: 12px; line-height: 1.35; text-align: center; white-space: normal; box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.7); }
+  #tale-page .mf-wf-fml .mf-pic-ref-short { display: none; }
+  #tale-page .mf-wf-fml .mf-pic-ref-long { display: inline; }
+}
 #tale-page .mf-wf-i2v .mf-slot { display: grid; grid-template-columns: minmax(120px, 200px) minmax(0, 1fr); gap: 8px 16px; align-items: start; }
 #tale-page .mf-wf-i2v .mf-frame-name { display: none; }
 @container (width <= 720px) {
