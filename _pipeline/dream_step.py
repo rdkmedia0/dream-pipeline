@@ -4470,56 +4470,6 @@ def delete_slot_image(number, slot):
     return changed
 
 
-def generate_reference_image_to_slot(number, slot, query, scene_prompt=None):
-    """The manage table's "Online photo" button (Gemini-only since
-    2026-08-09 -- see gemini_image.py's own docstring on why the free
-    CC0-photo lookup and Hugging Face were both removed): generates a
-    reference image via Gemini and saves it through save_uploaded_image,
-    the exact same staging location a human dragging a file onto that
-    slot uses -- so everything downstream (find_reference_images,
-    migrate_uploaded_images, rendering) treats it identically to a
-    manual upload, no separate code path needed. Overwrite-if-one-
-    already-exists is the caller's call to confirm with the human
-    BEFORE calling this (the web UI does, via confirmModal) -- this
-    function just does it, unconditionally, same as save_uploaded_image
-    always has.
-
-    scene_prompt: the row's own still-image description for this slot
-    (i2v_generate_image_prompt / fml2v_keyframe_prompts["first"]) if the
-    web UI had one to send -- used verbatim (prefixed with an explicit
-    size instruction) instead of a generic "a photo of the animal"
-    description, same fix as generate_dream.py's draw_first_from_prompt
-    and for the same confirmed-live reason: a generic species-only
-    prompt gives Gemini no framing/pose guidance and real renders came
-    back with parts of the subject cut off. Falls back to a generic
-    (still size-prefixed) description when no scene prompt is available
-    yet (e.g. a brand new row with nothing typed in that field).
-
-    No "try a different one" exclusion logic needed here (unlike the
-    old photo-search version) -- each Gemini call is already a fresh
-    generation, a repeat click naturally gets a different result on its
-    own. Raises RuntimeError (propagated from
-    gemini_image.generate_reference_image) if Gemini isn't configured
-    or the call fails -- this is a real, possibly-billed API call, not
-    a free lookup, so failures surface plainly rather than silently
-    falling back to anything."""
-    import gemini_image
-    scene_prompt = (scene_prompt or "").strip() or (
-        f"A photorealistic photo of a {query}, accurate anatomy and "
-        f"coloring, natural habitat, high detail.")
-    prompt = f"512x896 portrait image: {scene_prompt}"
-    tmp_path = DATA_DIR / f"_gemini_tmp_{number}_{slot}.png"
-    model = load_config().get("gemini_model") or gemini_image.MODEL
-    try:
-        gemini_image.generate_reference_image(prompt, tmp_path)
-        record_picture(tmp_path, by="gemini", model=model, prompt=scene_prompt)
-        data = tmp_path.read_bytes()
-    finally:
-        tmp_path.unlink(missing_ok=True)
-    path = replace_slot_image(number, slot, data, ".png")
-    return {"path": str(path), "query": query, "model": model}
-
-
 def generate_keyframe_image_to_slot(number, workflow, slot, prompt_text):
     """Manage's "Generate now" for one keyframe slot: one new picture from
     the slot's prompt, which REPLACES the slot's picture (replace_slot_image

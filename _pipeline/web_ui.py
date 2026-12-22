@@ -1651,23 +1651,12 @@ def h_manage_delete_earlier_picture(qs, body):
     return {"ok": True}
 
 
-def h_manage_reference_photo(qs, body):
-    _project_from_body(body)
-    number = int(body["number"])
-    slot = body["slot"]
-    query = (body.get("query") or "").strip() or ds.guess_animal_query(body.get("title") or "")
-    if not query:
-        raise ValueError("no title (or explicit query) given to generate a reference image for")
-    scene_prompt = (body.get("scene_prompt") or "").strip() or None
-    return ds.generate_reference_image_to_slot(number, slot, query, scene_prompt=scene_prompt)
-
-
 def h_manage_generate_keyframe_image(qs, body):
     """Manage's "Generate now" for one keyframe slot -- one new picture
     that replaces the slot's picture (see ds.generate_keyframe_image_to_slot
     for which picture it is drawn from). prompt_text is
     whatever's LIVE in that slot's textarea right now, even if unsaved
-    -- same as h_manage_reference_photo's scene_prompt, so a human can
+    -- so a human can
     tweak the prompt and try it immediately without a separate Save
     first."""
     _project_from_body(body)
@@ -1962,7 +1951,7 @@ def h_gemini_text_models(qs, body):
     """Settings' Gemini text-model "Refresh models" -- same read-only,
     unbilled metadata lookup as h_gemini_models, but for creative_backend
     ="gemini" (plain-text spec/keyframe generation) rather than the
-    'Online photo' image models."""
+    image models."""
     import gemini_text
     try:
         models = gemini_text.list_text_models()
@@ -2861,7 +2850,6 @@ ROUTES = {
     ("POST", "/api/manage/clear-content"): h_manage_clear_content,
     ("POST", "/api/manage/keyframes"): h_keyframes_row_save,
     ("POST", "/api/manage/image"): h_image_upload,
-    ("POST", "/api/manage/reference-photo"): h_manage_reference_photo,
     ("POST", "/api/manage/generate-keyframe-image"): h_manage_generate_keyframe_image,
     ("POST", "/api/manage/draft-keyframe-prompts"): h_draft_keyframe_prompts,
     ("POST", "/api/manage/clear-staged-image"): h_manage_clear_staged_image,
@@ -3217,7 +3205,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.13.4</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.13.5</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
@@ -9068,8 +9056,7 @@ async function loadManageTable() {
   const scrollY = window.scrollY;
   wrap.innerHTML = '<div class="muted">loading...</div>';
   try {
-    // Checked once, cached -- whether "Online photo" (Gemini-only,
-    // no free fallback source anymore) should even be offered. Not
+    // Checked once, cached -- whether a Gemini key is saved and on. Not
     // re-checked on every table reload; Settings' own Save/Remove
     // flows already refresh this cache directly (see saveGeminiKey/
     // clearGeminiKey) so it can't go stale mid-session.
@@ -9079,16 +9066,6 @@ async function loadManageTable() {
         state.geminiEnabled = !!keyStatus.present && !!keyStatus.enabled;
       } catch (e) { state.geminiEnabled = false; }
     }
-    // Not cached like geminiEnabled above -- Settings' kf_backend can be
-    // changed at any time and there's no cheap invalidation hook for it
-    // here, so just re-fetch fresh on every table load (cheap, and this
-    // isn't a hot path). Used by manageSlotHtml to decide whether
-    // "Online photo" still adds anything beyond what Generate already
-    // does for the first frame -- see its own comment.
-    try {
-      const cfg = await api('GET', '/api/config');
-      state.kfBackend = cfg.kf_backend || 'all_local';
-    } catch (e) { state.kfBackend = 'all_local'; }
     const data = await api('GET', `/api/manage-rows?project=${encodeURIComponent(state.project)}&numbers=${encodeURIComponent(numbersStr)}`);
     state.manageRows = data.rows;
     if (taleMode) for (const row of data.rows) {
@@ -9517,7 +9494,7 @@ function renderManageTable() {
             </div>
           </th>
           ${th('AI direction', 'Optional creative direction for the AI, used whenever a blank field on this row is auto-composed.', textFilter('note'))}
-          ${th('Image(s)', 'Reference image(s) for i2v/fml. Auto-generate missing content only writes the PROMPT text for a blank slot -- the actual image is generated during Render video itself. A slot with a prompt but no image yet already counts as ready. You can also upload your own image, type a description yourself, or (first frame only) generate one via Gemini with "Online photo..." if configured in Settings.')}
+          ${th('Image(s)', 'Reference image(s) for i2v/fml. Auto-generate missing content only writes the PROMPT text for a blank slot -- the actual image is generated during Render video itself. A slot with a prompt but no image yet already counts as ready. You can also upload your own image, type a description yourself, or draw one now with Generate.')}
         </tr>
       </thead>
       <tbody>${state.manageRows.map(manageRowHtml).join('')}</tbody>
@@ -9788,13 +9765,6 @@ function manageSlotsInnerHtml(row, type) {
       guideStrengths[slot], (row.pictures || {})[slot])).join('') + writeAllBtn + generateBtn;
 }
 
-// "Online photo" only applies to the FIRST frame of a workflow ('image'
-// for i2v, 'first' for fml2v) -- 'middle'/'last' are always local I2I
-// pose-deltas off that first frame (see gemini_image.py's own
-// docstring on why: there's no "the same numbat, but mid-sniff" prompt
-// to make), so offering the button there would just be a dead end.
-const ONLINE_PHOTO_ELIGIBLE_SLOTS = new Set(['image', 'first']);
-
 const FML2V_SLOTS = ['first', 'middle', 'last'];
 const SLOT_LETTER = { first: 'F', middle: 'M', last: 'L' };
 const SLOT_NAME = { image: 'picture', first: 'first picture (F)', middle: 'middle picture (M)', last: 'last picture (L)' };
@@ -9853,8 +9823,7 @@ function manageSlotHtml(number, workflow, slot, hasImage, promptValue, promptFie
   // already satisfies this slot -- if it only rendered in the "no image
   // yet" case, ticking K on a row that already had an image would have
   // nowhere to put the freshly-composed text (setSlotPromptValue
-  // silently no-ops if the textarea isn't there), and "Online photo"'s
-  // own scene-prompt lookup would find nothing to send. Collapsed behind
+  // silently no-ops if the textarea isn't there). Collapsed behind
   // a <details> disclosure when an image is already showing, so the
   // thumbnail stays the visual default without permanently eating
   // column space.
@@ -9867,35 +9836,12 @@ function manageSlotHtml(number, workflow, slot, hasImage, promptValue, promptFie
   const promptSection = hasImage
     ? `<details class="mt-2"><summary class="text-xs pointer">Edit prompt</summary>${promptField_html}</details>`
     : promptField_html;
-  // Hidden entirely (not just disabled) when no Gemini key is
-  // configured -- there's no free fallback source anymore (see
-  // gemini_image.py's docstring on why the CC0-photo lookup and
-  // Hugging Face were both removed), so offering a button that would
-  // just error on click is worse than not showing it. ALSO hidden when
-  // Settings' kf_backend already sends this slot's own Generate
-  // through Gemini (kf_backend in all_gemini/first_gemini_rest_local --
-  // see generate_dream.py's force_first_gemini) -- Online photo's whole
-  // point is giving the LOCAL checkpoint a correct real-world reference
-  // it can't otherwise produce (see gemini_image.py's module docstring:
-  // a flying squirrel's patagium came out right straight from Gemini,
-  // wrong from every local/CC0 source tried). If Gemini is already
-  // generating this slot directly, Generate already gets that same
-  // accuracy without a separate reference-photo step first -- offering
-  // both here would just be two buttons doing overlapping work.
-  const firstFrameIsGemini = ['all_gemini', 'first_gemini_rest_local'].includes(state.kfBackend);
-  const onlineBtn = (ONLINE_PHOTO_ELIGIBLE_SLOTS.has(slot) && state.geminiEnabled && !firstFrameIsGemini)
-    ? `<button type="button" class="text-xs w-full mt-2 mf-online-photo-btn"
-         onclick="fetchSlotReferencePhoto(${number}, '${slot}')"
-         title="Generate a reference image via Gemini (a real, billed API call) as a seed instead of a blank placeholder -- for animals the local model tends to draw wrong. Replaces this slot's picture, which the next render then uses.">
-         Online photo (Gemini)&hellip;
-       </button>`
-    : '';
-  // Renders from the slot's own prompt via whichever backend Settings'
-  // kf_backend says for this role -- independent of "Online photo"
-  // above (a different feature, a real-world subject photo lookup).
-  // middle/last need the first frame as their I2I/image-edit base, so
-  // hidden entirely (not just disabled) until one exists -- same
-  // precedent as onlineBtn being hidden rather than offered-then-errors.
+  // Online photo was here until v1.13.5: Generate now already draws F
+  // with whatever Settings (or the Tale) says, Gemini included, and says
+  // which before it starts, so the user saw two buttons for one picture.
+  // Renders from the slot's own prompt via whichever service draws this
+  // frame (ds.picture_service). middle/last need the first frame as their
+  // I2I/image-edit base.
   // fml2v: a tick under the picture, used by the row's one "Generate
   // now" button (manageSlotsHtml). i2v has a single slot, so it keeps
   // its own button.
@@ -9918,7 +9864,6 @@ function manageSlotHtml(number, workflow, slot, hasImage, promptValue, promptFie
       ${promptSection}
       ${weightInput}
       <input type="file" accept="image/*" class="text-xxs" onchange="uploadSlotImage(${number}, '${slot}', this)" title="Choose a picture for this slot. It replaces the current one, which stays under Earlier, and the next render uses it.">
-      ${onlineBtn}
       ${workflow === 'fml2v' ? '' : generateBtn}
     </div>`;
 }
@@ -10098,57 +10043,10 @@ async function renameSlotImage(number, workflow, fromSlot, toSlot) {
   } catch (e) { alert(e.message); }
 }
 
-// Confirms when the slot already has a picture (via confirmModal, not
-// native confirm() -- see its own comment on why: this app's automated
-// browser driver silently no-ops native confirm()) -- each click is a
-// real, billed Gemini API call, and its result overwrites that picture.
-async function fetchSlotReferencePhoto(number, slot) {
-  const row = (state.manageRows || []).find(r => r.number === number);
-  if (slotHasPicture(row, slot)) {
-    const ok = await confirmModal(
-      `This will generate a new picture via Gemini (a real, billed API call) and ` +
-      `replace the ${SLOT_NAME[slot]} of #${number}, which stays under Earlier. Continue?`);
-    if (!ok) return;
-  }
-  const tr = document.querySelector(`tr[data-number="${number}"]`);
-  const title = getCellValue(tr, 'title');
-  // Prefer the row's actual still-image scene description over a
-  // generic species-only prompt, since a generic prompt gives Gemini no
-  // framing guidance and can come back with the subject cut off -- the
-  // live textarea (an unsaved edit) if the slot has no image yet and
-  // it's visible, otherwise whatever's already stored for this slot.
-  const liveTextarea = tr.querySelector(`.mf-slot[data-slot="${slot}"] .mf-slot-prompt`);
-  const scenePrompt = liveTextarea ? liveTextarea.value.trim()
-    : (slot === 'image' ? (row.i2v_prompt || '') : (row.fml_prompts[slot] || ''));
-  const btn = tr.querySelector(`.mf-slot[data-slot="${slot}"] .mf-online-photo-btn`);
-  if (btn) { btn.disabled = true; btn.textContent = 'Generating...'; }
-  try {
-    const result = await api('POST', '/api/manage/reference-photo', {
-      project: state.project, number, slot, title, scene_prompt: scenePrompt,
-    });
-    const data = await api('GET', `/api/manage-rows?project=${encodeURIComponent(state.project)}&numbers=${number}`);
-    const idx = state.manageRows.findIndex(r => r.number === number);
-    if (idx >= 0) state.manageRows[idx] = data.rows[0];
-    renderManageRowSlots(number);
-    const results = document.getElementById('manage-results');
-    if (results) {
-      results.innerHTML = `<pre>#${number} (${slot}): generated via Gemini (${esc(result.model)}) ` +
-        `for "${esc(result.query)}"</pre>`;
-    }
-  } catch (e) {
-    alert(e.message);
-  } finally {
-    if (btn) { btn.disabled = false; btn.textContent = 'Online photo (Gemini)…'; }
-  }
-}
-
-// Independent from "Online photo" (that one's a real-world subject photo
-// lookup, not a prompt-driven render). This renders directly from the
-// slot's own keyframe prompt via whichever backend Settings' kf_backend
+// Renders directly from the slot's own keyframe prompt via whichever backend Settings' kf_backend
 // says for this role (local ComfyUI or Gemini image-edit) -- never a
 // per-click override, so it can't drift from what an actual render would
-// do. Always the LIVE (possibly unsaved) textarea value, matching
-// fetchSlotReferencePhoto's own scene-prompt handling. The result
+// do. Always the LIVE (possibly unsaved) textarea value. The result
 // replaces the slot's picture. i2v's single slot only -- fml2v rows use
 // generateTickedKeyframes.
 async function generateSlotKeyframeImage(number, slot, type) {

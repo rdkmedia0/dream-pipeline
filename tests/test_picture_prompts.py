@@ -122,5 +122,20 @@ class WorkflowHowTest(unittest.TestCase):
         self.assertIn('aria-label="Weight: how closely the video keeps to this picture, 0 to 1"', PAGE)
 
 
+class OneGenerateTest(unittest.TestCase):
+    """The user (22 December): "what is the point of having both of the
+    generate buttons, i think the single generate now is enough since it
+    generates the selected frame". Online photo drew F with Gemini; Generate
+    now draws it with whatever draws F (Settings or the Tale), Gemini
+    included, and says which before it starts."""
+
+    def test_no_online_photo(self):
+        self.assertNotIn("mf-online-photo-btn", PAGE)
+        self.assertNotIn("fetchSlotReferencePhoto", PAGE)
+        self.assertNotIn("/api/manage/reference-photo", PAGE)
+        self.assertFalse(hasattr(ds, "generate_reference_image_to_slot"))
+        self.assertIn('onclick="generateTickedKeyframes(${row.number})"', PAGE)
+
+
 if __name__ == "__main__":
     unittest.main()
