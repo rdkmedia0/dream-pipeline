@@ -1120,6 +1120,29 @@ def project_guide_strengths_saved():
             if isinstance(raw.get(role), (int, float))}
 
 
+# The frames a new Tale starts with (Creative tab, v1.13.3): Text only,
+# one first frame, or first, middle and last. A Tale's own choice, once its
+# script is saved, always wins. Projects that never set it keep Text only,
+# as before.
+DEFAULT_WORKFLOWS = ("fp8_t2v", "i2v", "fml2v")
+
+
+def project_default_workflow():
+    try:
+        raw = json.loads(_video_defaults_path().read_text(encoding="utf-8")).get("default_workflow")
+    except (OSError, ValueError, AttributeError):
+        return "fp8_t2v"
+    return raw if raw in DEFAULT_WORKFLOWS else "fp8_t2v"
+
+
+def clean_default_workflow(value):
+    value = (value or "fp8_t2v").strip()
+    value = TYPE_TO_WORKFLOW.get(value, value)
+    if value not in DEFAULT_WORKFLOWS:
+        raise ValueError("Default frames must be Text only, First frame or First, middle, last.")
+    return value
+
+
 def project_guide_strengths():
     """The weight each picture of a 3-picture Tale starts at: the project's,
     or the tool's own for one it has not set."""
@@ -1177,6 +1200,7 @@ def creative_fields():
         "style1": styles[0] if len(styles) > 0 else "",
         "style2": styles[1] if len(styles) > 1 else "",
         "guide_strengths": project_guide_strengths(),
+        "default_workflow": project_default_workflow(),
         # When this tab was last saved, for its "All saved" line.
         "saved_at": int(max(saved)) if saved else None,
         "duration_s": duration_s,
@@ -1632,6 +1656,7 @@ def build_spec_request_payload(number, note=None, workflow=None):
                                    f"\"last\" as a delta off \"first\": 'Maintain "
                                    f"everything, but make X happen'. Write this FRESH to "
                                    f"match the new story/direction.")
+    _ask_first_frame_prompt(number, workflow, schema_hint, {})
 
     trend_context = _quiet_spec_trend_context()
     trend_clause = _spec_trend_clause(trend_context)
@@ -1698,6 +1723,23 @@ def _spec_trend_clause(trend_context):
     )
 
 
+I2V_PROMPT_HINT = ("string -- still-image description of the opening frame (appearance/pose/"
+                   "setting, NOT animation). Plain descriptive text ONLY -- do NOT prefix it "
+                   "with \"[Scene Setup]:\" or any other section label from positive_prompt's "
+                   "format; this is a separate, standalone field.")
+
+
+def _ask_first_frame_prompt(number, workflow, schema_hint, locked_fields):
+    """A 1-picture Tale's script request also asks for the picture's prompt
+    (v1.13.3, the user: "When the user generates the script via ai, it
+    should automatically populate the chosen frame prompts also"), the way
+    a 3-picture Tale's already asks for its three. Not once the picture is
+    there, as for three pictures."""
+    if workflow == "i2v" and "i2v_generate_image_prompt" not in locked_fields \
+            and len(find_reference_images(number)) != 1:
+        schema_hint["i2v_generate_image_prompt"] = I2V_PROMPT_HINT
+
+
 def build_row_spec_payload(number, locked_fields, note, workflow, show_existing_for_note=False):
     """Field-level variant of build_spec_request_payload for the web UI's
     manage table: instead of an all-or-nothing "note vs existing content"
@@ -1750,6 +1792,7 @@ def build_row_spec_payload(number, locked_fields, note, workflow, show_existing_
                                    f"\"last\" as a delta off \"first\": 'Maintain "
                                    f"everything, but make X happen'. Write this FRESH to "
                                    f"match the story, consistent with locked_fields below.")
+    _ask_first_frame_prompt(number, workflow, schema_hint, locked_fields)
     if not schema_hint:
         return None
 
@@ -2077,6 +2120,12 @@ def write_row_keyframes(number, workflow, fields, verbose=False, text_only=False
         has_pictures = fml2v_images_satisfied(number)
     if has_pictures and all(text == (saved.get(slot) or "").strip() for slot, text in typed.items()):
         return  # already satisfied, nothing new to record
+    # Every box empty and a full set saved: the script write just before
+    # this wrote them (it asks for the picture prompts too), and the page's
+    # boxes were read before it ran. Asking again paid twice and replaced
+    # them. To have them written again: Write all prompts.
+    if not typed and all((saved.get(slot) or "").strip() for slot in slots):
+        return
 
     if len(typed) == len(slots):
         merge_and_write_spec(number, {"i2v_generate_image_prompt": typed["image"]} if workflow == "i2v"
@@ -2537,7 +2586,8 @@ def get_manage_row(number):
     for it, not nothing."""
     spec_path = DATA_DIR / f"spec_{number:03d}.json"
     spec = json.loads(spec_path.read_text(encoding="utf-8")) if spec_path.exists() else {}
-    workflow = spec.get("workflow") or "fp8_t2v"
+    # No script yet: the project's default frames (Creative tab).
+    workflow = spec.get("workflow") or project_default_workflow()
     index = load_json(INDEX_PATH, [])
     entry = next((e for e in index if isinstance(e, dict) and e.get("number") == number), None)
 
@@ -6945,12 +6995,14 @@ def save_creative_page(project_name, fields, sections, guide_strengths):
     resolution = clean_resolution(fields.get("resolution"))
     rules_text = _checked_golden_rules_text(sections or {})
     strengths = clean_guide_strengths(guide_strengths)
+    default_workflow = clean_default_workflow(fields.get("default_workflow") or project_default_workflow())
     (DATA_DIR / "CREATIVE.md").write_text(
         compose_creative_md(project_name, genre, styles, duration_s, resolution,
                             fields.get("concept_directive")), encoding="utf-8")
     _project_golden_rules_path().write_text(rules_text, encoding="utf-8")
     _video_defaults_path().write_text(
-        json.dumps({"fml2v_guide_strengths": strengths}, indent=2) + "\n", encoding="utf-8")
+        json.dumps({"default_workflow": default_workflow, "fml2v_guide_strengths": strengths},
+                   indent=2) + "\n", encoding="utf-8")
     return creative_fields()
 
 

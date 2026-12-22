@@ -1830,6 +1830,9 @@ body.new-shell:not(.chat-open) .sidebar { display: none; }
    to a row on a 375 px phone, one row on a wide screen. */
 .cp-chips { display: grid; grid-template-columns: repeat(auto-fill, minmax(56px, 1fr)); gap: 6px; }
 .cp-chip { position: relative; display: flex; min-width: 0; }
+/* Default frames: three equal chips whose labels may wrap, not 56px cells. */
+.cp-chips.cp-chips-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.cp-chips-3 .cp-chip span { white-space: normal; text-align: center; line-height: 1.2; }
 .cp-chip input { position: absolute; opacity: 0; width: 1px; height: 1px; margin: 0; pointer-events: none; }
 .cp-chip span {
   flex: 1; display: flex; align-items: center; justify-content: center; min-height: 40px; padding: 0 4px;

@@ -1544,7 +1544,8 @@ def _write_scripts_job(job_id, rows, verbose):
             JOBS[job_id]["current_number"] = number
             if JOBS[job_id].get("cancelled"):
                 break
-        workflow = ds.TYPE_TO_WORKFLOW.get((row.get("type") or "t2v").strip().lower(), "fp8_t2v")
+        # No type sent: the project's default frames (Creative tab).
+        workflow = ds.TYPE_TO_WORKFLOW.get((row.get("type") or "").strip().lower()) or ds.project_default_workflow()
         print(f"#{number}: writing...")
         error = None
         try:
@@ -3216,7 +3217,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.13.2</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.13.3</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
@@ -12523,6 +12524,9 @@ async function runAiReview() {
 // so a later Save on another project's page wrote the new one's files.
 const creativePage = { data: null, project: null, onboarding: false, saved: null, note: '', sentence: '', justSaved: false, lastLength: 24, emptyReasons: {} };
 const CP_WEIGHTS = [['first', 'First'], ['middle', 'Middle'], ['last', 'Last']];
+// Default frames (v1.13.3): what a new Tale starts with. Only the
+// 3-picture graph has weights, so they show only for it.
+const CP_FRAMES = [['fp8_t2v', 'Text only'], ['i2v', 'First frame'], ['fml2v', 'First, middle, last']];
 const CP_CHEVRON = '<svg class="cp-chev" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>';
 const CP_NEXT = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>';
 const CP_CROSS = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>';
@@ -12588,6 +12592,7 @@ const CP_TIPS = {
   directive: "What each idea needs, such as one animal and one problem it can't fix. Sent with every idea and script. If empty, ideas follow only the genre and rules.",
   length: 'How long each video is. Scripts are timed to it, and each finished video is checked against it.',
   size: 'Width and height of the video in pixels. Tall suits Shorts. Bigger takes longer to render.',
+  frames: 'What a new Tale starts from. Writing its script also writes these picture prompts. A Tale can change it.',
   weights: 'How closely a 3-picture video keeps to each picture. Higher is closer. Not sent to the AI. A Tale can set its own.',
 };
 const CP_USES = [['ideas', 'ideas'], ['scripts', 'scripts'], ['pictures', 'picture descriptions']];
@@ -12694,7 +12699,13 @@ function creativePageHtml(d) {
         <select id="cp-size">${sizes.map(r => `<option value="${esc(r)}"${r === d.resolution ? ' selected' : ''}>${esc(cpSizeLabel(r))}</option>`).join('')}<option value="custom"${sizeCustom ? ' selected' : ''}>Custom</option></select></div>
       <label class="cp-field" id="cp-size-custom-wrap"${sizeCustom ? '' : ' hidden'}><span class="cp-label">Width x height, in pixels</span>
         <input id="cp-size-custom" value="${sizeCustom ? esc(d.resolution || '') : ''}" placeholder="1440x2560" autocomplete="off" spellcheck="false"></label>
-      <div class="cp-field" role="group" aria-labelledby="cp-w-label">
+      <div class="cp-field" role="radiogroup" aria-labelledby="cp-frames-label">
+        <div class="cp-label-row"><span class="cp-label" id="cp-frames-label">Default frames</span>${cpQ('frames', 'Default frames')}</div>${cpTip('frames', CP_TIPS.frames)}
+        <div class="cp-chips cp-chips-3">
+          ${CP_FRAMES.map(([v, label]) => `<label class="cp-chip"><input type="radio" name="cp-frames" value="${v}"${v === (d.default_workflow || 'fp8_t2v') ? ' checked' : ''}><span>${label}</span></label>`).join('')}
+        </div>
+      </div>
+      <div class="cp-field" role="group" aria-labelledby="cp-w-label" id="cp-weights"${d.default_workflow === 'fml2v' ? '' : ' hidden'}>
         <div class="cp-label-row"><span class="cp-label" id="cp-w-label">3-picture weights</span>${cpQ('weights', '3-picture weights')}</div>${cpTip('weights', CP_TIPS.weights)}
         ${CP_WEIGHTS.map(([k, label]) => `<label class="cp-weight"><span>${label}</span>
           <input type="range" id="cp-w-${k}" min="0" max="1" step="0.05" value="${Number(w[k])}" aria-label="${label} picture weight">
@@ -12857,6 +12868,7 @@ function cpCollect() {
       concept_directive: q('#cp-directive').value,
       duration_s,
       resolution: size === 'custom' ? q('#cp-size-custom').value.trim() : size,
+      default_workflow: (root.querySelector('input[name="cp-frames"]:checked') || {}).value || 'fp8_t2v',
     },
     sections: collectGoldenRulesSections(),
     guide_strengths: Object.fromEntries(CP_WEIGHTS.map(([k]) => [k, Number(q(`#cp-w-${k}`).value)])),
@@ -12870,7 +12882,7 @@ function cpChanges(now, was) {
   const pairs = [
     [f.genre, g.genre], [f.styles.join('\n'), g.styles.join('\n')],
     [f.concept_directive.trim(), g.concept_directive.trim()],
-    [f.duration_s, g.duration_s], [f.resolution, g.resolution],
+    [f.duration_s, g.duration_s], [f.resolution, g.resolution], [f.default_workflow, g.default_workflow],
     ...CP_WEIGHTS.map(([k]) => [now.guide_strengths[k], was.guide_strengths[k]]),
     ...Object.keys(was.sections).map(k => [(now.sections[k] || '').trim(), (was.sections[k] || '').trim()]),
   ];
@@ -12899,6 +12911,7 @@ function updateCreativeState() {
   const d = creativePage.data;
   const now = cpCollect();
   CP_WEIGHTS.forEach(([k]) => { document.getElementById(`cp-w-${k}-out`).textContent = now.guide_strengths[k].toFixed(2); });
+  document.getElementById('cp-weights').hidden = now.fields.default_workflow !== 'fml2v';
   const len = now.fields.duration_s;
   const maxLen = d.max_duration_s || 43200;
   if (!root.querySelector('input[name="cp-length"][value="custom"]:checked') && len) creativePage.lastLength = len;
