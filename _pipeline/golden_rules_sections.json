@@ -2,7 +2,7 @@
   {
     "key": "premise_atmosphere_tone",
     "label": "Premise, atmosphere & tone",
-    "hint": "What a good video is for this channel: its tone, its humour, what is in and out of bounds.",
+    "hint": "What makes a good video on this channel: tone, humour and what is off limits.",
     "for": [
       "ideas",
       "scripts"
@@ -11,7 +11,7 @@
   {
     "key": "variety_exclusions",
     "label": "Variety & exclusions",
-    "hint": "What must change from one video to the next, and what never to use.",
+    "hint": "What changes from one video to the next, and what is never used.",
     "for": [
       "ideas",
       "scripts"
@@ -20,7 +20,7 @@
   {
     "key": "dialogue_audio",
     "label": "Dialogue & audio",
-    "hint": "Who speaks and how: on camera or voice-over, how lines sound, quote marks or not.",
+    "hint": "Who speaks and how they sound, on camera or as a voice-over, and whether lines take quote marks.",
     "for": [
       "scripts"
     ]
@@ -28,7 +28,7 @@
   {
     "key": "structure_action_timing",
     "label": "Structure, action & timing",
-    "hint": "How a video is shot and paced: one shot or several, the camera, how it ends.",
+    "hint": "How a video is shot and paced: how many shots, the camera and the ending.",
     "for": [
       "scripts"
     ]
@@ -36,7 +36,7 @@
   {
     "key": "anatomy",
     "label": "Anatomy accuracy",
-    "hint": "How characters look and keep looking. Facts about one video's character go in its script.",
+    "hint": "How characters look and keep looking from frame to frame. One video's own character goes in its script.",
     "for": [
       "scripts",
       "pictures"
@@ -45,7 +45,7 @@
   {
     "key": "fml2v_prompts",
     "label": "fml2v prompt structure",
-    "hint": "How the three pictures of a 3-picture video are described.",
+    "hint": "How the 3 pictures of a 3-picture video are described.",
     "for": [
       "scripts",
       "pictures"
@@ -54,9 +54,10 @@
   {
     "key": "negative_prompt_baseline",
     "label": "Negative-prompt baseline",
-    "hint": "Words every negative prompt starts with, comma-separated.",
+    "hint": "Comma-separated words every negative prompt starts with, for what a video must never show.",
     "for": [
       "scripts"
-    ]
+    ],
+    "if_empty": "If empty, the AI writes each negative prompt from scratch."
   }
 ]

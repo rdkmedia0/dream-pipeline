@@ -1787,6 +1787,31 @@ body.new-shell:not(.chat-open) .sidebar { display: none; }
 .cp-set > legend { padding: 0; margin-bottom: 8px; }
 .cp-label { font-size: 15px; font-weight: 600; }
 .cp-help { margin: 0; font-size: 13px; font-weight: 400; color: var(--muted-fg); }
+/* Help on each field (v1.13.0): a ? beside the label opens a few words
+   under it. The button is 44 px to tap; the circle drawn in it is 20. */
+.cp-label-row { display: flex; align-items: center; gap: 2px; min-height: 24px; }
+.cp-q {
+  flex: none; width: 44px; height: 44px; margin: -10px -8px -10px -4px; padding: 0; display: inline-grid; place-items: center;
+  border: 0; border-radius: 50%; background: none; color: var(--muted-fg); box-shadow: none;
+}
+.cp-q > span, .cp-q-glyph {
+  width: 20px; height: 20px; box-sizing: border-box; display: inline-grid; place-items: center;
+  border: 1.5px solid currentColor; border-radius: 50%; font-size: 12px; font-weight: 700; line-height: 1;
+}
+.cp-q-glyph { width: 18px; height: 18px; font-size: 11px; vertical-align: -3px; color: var(--muted-fg); }
+.cp-q[aria-expanded="true"] { color: var(--accent); }
+.cp-q:active { transform: none; }
+@media (hover: hover) and (pointer: fine) { .cp-q:hover { background: none; color: var(--fg); } }
+.cp-q:focus-visible { outline: 2px solid var(--accent); outline-offset: -6px; }
+.cp-tip {
+  margin: 0; padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px;
+  background: var(--border-soft); color: var(--fg); font-size: 14px; line-height: 1.45;
+}
+.cp-tip[hidden] { display: none; }
+.cp-optional { margin-left: auto; padding: 2px 8px; border: 1px solid var(--border); border-radius: 999px; font-size: 12px; font-weight: 400; color: var(--muted-fg); }
+.cp-how { gap: 10px; }
+.cp-how-h { margin: 0; font-size: 16px; font-weight: 700; }
+.cp-how-steps { margin: 0; padding-left: 22px; display: flex; flex-direction: column; gap: 8px; font-size: 15px; line-height: 1.45; }
 .cp-error { color: color-mix(in srgb, var(--danger) 75%, var(--fg)); }
 .cp input:not([type="radio"]):not([type="checkbox"]):not([type="range"]), .cp select, .cp textarea,
 .cp-sheet textarea { margin: 0; min-height: 44px; padding: 10px 12px; border-radius: 8px; font-size: 15px; line-height: 1.45; }
@@ -1832,14 +1857,19 @@ body.new-shell:not(.chat-open) .sidebar { display: none; }
 /* The rules: each opens on its own, so one being edited stays open while
    another is read. */
 .cp-rules { display: flex; flex-direction: column; }
-.cp-rule { border-top: 1px solid var(--border-soft); }
-.cp-rule summary { display: flex; align-items: flex-start; gap: 10px; min-height: 64px; padding: 12px 0; list-style: none; cursor: pointer; border-radius: 4px; }
+/* The ? sits beside the summary, not in it: a button inside the summary
+   would be a button inside a button. */
+.cp-rule-wrap { position: relative; border-top: 1px solid var(--border-soft); }
+.cp-rule-wrap > .cp-q { position: absolute; top: 0; right: -12px; margin: 0; }
+.cp-rule-wrap > .cp-tip { margin: -4px 0 12px; }
+.cp-rule summary { display: flex; align-items: flex-start; gap: 10px; min-height: 64px; padding: 12px 34px 12px 0; list-style: none; cursor: pointer; border-radius: 4px; }
 .cp-rule summary::-webkit-details-marker { display: none; }
 .cp-rule summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .cp-rule-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
 .cp-rule-label { font-size: 15px; font-weight: 600; }
 .cp-rule-preview { font-size: 13px; line-height: 1.4; color: var(--muted-fg); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
 .cp-rule-preview.is-empty { font-style: italic; }
+.cp-rule-preview.is-reason { color: color-mix(in srgb, var(--warning, #c98a1b) 80%, var(--fg)); }
 .cp-rule[open] .cp-rule-preview { display: none; }
 .cp-rule-count { flex: none; padding-top: 2px; font-size: 12px; color: var(--muted-fg); font-variant-numeric: tabular-nums; }
 .cp-chev { flex: none; margin-top: 1px; color: var(--muted-fg); transition: transform 0.2s cubic-bezier(0.23, 1, 0.32, 1); }
@@ -1859,10 +1889,12 @@ body.new-shell:not(.chat-open) .sidebar { display: none; }
 @media (hover: hover) and (pointer: fine) { .cp-row:hover { background: none; } .cp-row:hover b { color: var(--accent); } }
 /* Save stays in reach: the bar sticks to the bottom of the screen. */
 .cp-bar {
-  position: sticky; bottom: 12px; z-index: 6; display: flex; align-items: center; gap: 8px; padding: 10px 12px;
+  position: sticky; bottom: 12px; z-index: 6; display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 8px; padding: 10px 12px;
   background: var(--card-bg); border: 1px solid var(--border); border-radius: 12px; box-shadow: var(--shadow-md);
 }
-.cp-bar-text { flex: 1; min-width: 0; font-size: 14px; color: var(--muted-fg); }
+/* Too little room beside the buttons (a new project's three, on a phone):
+   the text takes a line of its own above them. */
+.cp-bar-text { flex: 1 1 10rem; min-width: 0; font-size: 14px; color: var(--muted-fg); }
 .cp-bar-text.is-dirty { color: var(--fg); }
 .cp-bar-text.is-bad { color: color-mix(in srgb, var(--danger) 75%, var(--fg)); font-weight: 600; }
 .cp-bar button { flex: none; width: auto; min-height: 44px; padding: 0 16px; border-radius: 8px; font-size: 14px; }
@@ -1888,6 +1920,8 @@ body.new-shell:not(.chat-open) .sidebar { display: none; }
   .cp { gap: 10px; }
   .cp-card { padding: 14px; }
   .cp-bar { bottom: calc(var(--bar, 0px) + 8px); margin: 0 -4px; }
+  /* Three buttons (a new project's Skip, Undo and Save): the text above them, all on one line. */
+  .cp-bar:has(> button:not([hidden]) ~ button:not([hidden]) ~ button:not([hidden])) .cp-bar-text { flex-basis: 100%; }
   /* 16 px text in a field, or the phone zooms in on it. */
   .cp input:not([type="radio"]):not([type="checkbox"]):not([type="range"]), .cp select, .cp textarea, .cp-sheet textarea { font-size: 16px; }
   .cp-sheet-wrap { align-items: flex-end; padding: 0; }
@@ -1896,4 +1930,95 @@ body.new-shell:not(.chat-open) .sidebar { display: none; }
     padding: 10px 16px calc(20px + env(safe-area-inset-bottom, 0px));
   }
   .cp-grip { display: block; align-self: center; width: 40px; height: 5px; border-radius: 3px; background: var(--border); }
+}
+
+/* ---- Publish (v1.13.0): the Creative page's cards, bar and sheets, plus
+   the ready list, YouTube's counts and the settings' own controls. ---- */
+.pb-sub { display: flex; flex-wrap: wrap; align-items: center; gap: 0 6px; }
+.pb-sub > span + span:not(:empty)::before { content: '·'; margin-right: 6px; }
+#pb-channel-line { display: inline-flex; align-items: center; gap: 6px; }
+#pb-channel-line .pb-link { min-height: 0; font-size: 14px; }
+.pb-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--muted-fg); }
+.pb-dot.is-ok { background: var(--success); }
+.pb-dot.is-warn { background: var(--warning); }
+.pb-dot.is-bad { background: var(--danger); }
+.pb-link {
+  flex: none; width: auto; min-height: 44px; padding: 0 2px; border: 0; border-radius: 4px; background: none; box-shadow: none;
+  color: var(--accent); font-size: 14px; font-weight: 600;
+}
+.pb-link:active { transform: none; }
+@media (hover: hover) and (pointer: fine) { .pb-link:hover { background: none; text-decoration: underline; } }
+.pb-retry:empty { display: none; }
+.pb-list { display: flex; flex-direction: column; }
+/* A ticked row: the whole row is the tap target, the box sits in a 44 px square. */
+.pb-tale { display: flex; align-items: center; gap: 12px; min-height: 60px; padding: 8px 0; border-top: 1px solid var(--border-soft); cursor: pointer; font-weight: 400; }
+.pb-tale input { flex: none; width: 22px; height: 22px; margin: 0 0 0 0; accent-color: var(--accent); }
+.pb-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.pb-title { font-size: 15px; font-weight: 600; line-height: 1.3; overflow-wrap: anywhere; }
+.pb-when { font-size: 13px; color: var(--muted-fg); font-variant-numeric: tabular-nums; }
+.pb-gap { display: flex; align-items: center; gap: 12px; min-height: 56px; padding: 8px 0; border-top: 1px solid var(--border-soft); }
+.pb-gap > svg { flex: none; width: 22px; color: color-mix(in srgb, var(--warning) 85%, var(--fg)); }
+.pb-gap-title { font-size: 14px; font-weight: 600; color: color-mix(in srgb, var(--warning) 80%, var(--fg)); }
+.pb-stats { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; padding: 4px 0 10px; }
+.pb-stat { display: flex; flex-direction: column; gap: 2px; padding: 10px 12px; border: 1px solid var(--border-soft); border-radius: 10px; background: var(--bg); min-width: 0; }
+.pb-stat b { font-size: 22px; font-weight: 700; font-variant-numeric: tabular-nums; }
+.pb-stat span { font-size: 13px; line-height: 1.35; color: var(--muted-fg); overflow-wrap: anywhere; }
+.pb-stat:only-child { grid-column: 1 / -1; }
+.cp-bar button:disabled { opacity: 0.5; }
+/* The confirm sheet's list: one line per video and its date. */
+.pb-sheet-list { margin: 0; padding: 0; list-style: none; border: 1px solid var(--border-soft); border-radius: 10px; max-height: 40vh; overflow-y: auto; }
+.pb-sheet-list li { display: flex; justify-content: space-between; gap: 12px; padding: 10px 12px; font-size: 14px; font-variant-numeric: tabular-nums; }
+.pb-sheet-list li + li { border-top: 1px solid var(--border-soft); }
+.pb-sheet-list li span:first-child { font-weight: 600; }
+.pb-sheet-list li span:last-child { color: var(--muted-fg); text-align: right; min-width: 0; overflow-wrap: anywhere; }
+.pb-range { display: flex; align-items: center; gap: 8px; padding-left: 34px; font-size: 15px; }
+.pb-range label { display: inline-flex; align-items: center; gap: 4px; min-height: 44px; }
+.cp-sheet .pb-range input, .pb-from input[type="number"] { width: 5rem; min-height: 44px; margin: 0; padding: 8px 10px; border-radius: 8px; font-size: 15px; text-align: right; font-variant-numeric: tabular-nums; }
+/* Settings */
+.pb-back {
+  display: inline-flex; align-items: center; gap: 4px; width: auto; min-height: 44px; margin: -0.6rem 0 0 -6px; padding: 0 8px 0 2px;
+  border: 0; background: none; box-shadow: none; color: var(--accent); font-size: 15px; font-weight: 600;
+}
+.pb-back:active { transform: none; }
+@media (hover: hover) and (pointer: fine) { .pb-back:hover { background: none; text-decoration: underline; } }
+.pb-status { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; font-size: 15px; }
+.pb-status-text { flex: 1 1 12rem; min-width: 0; display: inline-flex; align-items: center; gap: 8px; overflow-wrap: anywhere; }
+.pb-status > button { width: auto; min-height: 44px; padding: 0 16px; border-radius: 8px; font-size: 14px; }
+.pb-status-note { flex-basis: 100%; }
+.pb-oauth { display: flex; flex-direction: column; gap: 8px; width: 100%; }
+.pb-oauth button { align-self: flex-start; width: auto; min-height: 44px; padding: 0 16px; }
+.pb-stack { display: flex; flex-direction: column; gap: 18px; }
+.pb-stack[hidden] { display: none; }
+.pb-days { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 4px; }
+.pb-day {
+  min-width: 0; min-height: 44px; padding: 0; border: 1px solid var(--border); border-radius: 10px; background: var(--card-bg); box-shadow: none;
+  color: var(--fg); font-size: 14px; font-weight: 600;
+}
+.pb-day[aria-pressed="true"] { background: var(--fg); border-color: var(--fg); color: var(--bg); }
+.pb-day:active { transform: none; }
+@media (hover: hover) and (pointer: fine) { .pb-day[aria-pressed="false"]:hover { background: var(--border-soft); } }
+.pb-two { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.pb-from { display: flex; align-items: center; gap: 8px; font-size: 15px; color: var(--muted-fg); }
+.pb-from input[type="date"] { flex: 1; min-width: 0; }
+.pb-next { margin: 0; padding: 10px 12px; border-radius: 10px; background: var(--border-soft); font-size: 14px; line-height: 1.45; }
+.pb-next[hidden] { display: none; }
+.pb-switch-row { min-height: 44px; }
+.pb-switch-row .pb-switch[type="checkbox"] { margin-left: auto; }
+.pb-switch-label { display: inline-flex; align-items: center; gap: 10px; min-height: 44px; margin: 0; font-size: 14px; font-weight: 600; color: var(--muted-fg); cursor: pointer; }
+/* An on/off switch, from a checkbox, so it stays a form control to the
+   keyboard and a screen reader. [type] outranks the plain checkbox rule. */
+.pb-switch[type="checkbox"] {
+  appearance: none; -webkit-appearance: none; flex: none; position: relative; width: 46px; height: 28px; margin: 0; padding: 0;
+  border: 0; border-radius: 999px; background: var(--border); cursor: pointer; box-shadow: none; transition: background 0.15s ease;
+}
+.pb-switch::after {
+  content: ''; position: absolute; top: 3px; left: 3px; width: 22px; height: 22px; border-radius: 50%; background: #fff;
+  box-shadow: 0 1px 3px rgba(0,0,0,0.3); transition: transform 0.18s cubic-bezier(0.23, 1, 0.32, 1);
+}
+.pb-switch:checked { background: var(--accent); }
+.pb-switch:checked::after { transform: translateX(18px); }
+.pb-switch:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+@media (prefers-reduced-motion: reduce) { .pb-switch, .pb-switch::after { transition: none; } }
+@media (max-width: 900px) {
+  .cp-sheet .pb-range input, .pb-from input[type="number"] { font-size: 16px; }
 }

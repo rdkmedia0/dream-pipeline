@@ -870,10 +870,12 @@ def h_creative_page_get(qs, body):
     AI a draft would call (Gemini is paid per call)."""
     _project_from_qs(qs)
     uses = ds.golden_rules_section_uses()
+    if_empty = ds.golden_rules_section_if_empty()
     return {
         **h_creative_fields_get(qs, body),
         "sections": ds.golden_rules_sections(),
-        "section_defs": [{"key": k, "label": l, "hint": h, "uses": sorted(uses.get(k, ()))}
+        "section_defs": [{"key": k, "label": l, "hint": h, "uses": sorted(uses.get(k, ())),
+                          "if_empty": if_empty.get(k, "")}
                          for k, l, h in ds.golden_rules_section_defs()],
         "word_limit": ds.GOLDEN_RULES_WORD_LIMIT,
         "max_duration_s": ds.MAX_DURATION_S,
@@ -3201,7 +3203,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.12.0</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.13.0</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
@@ -6921,8 +6923,8 @@ function renderMenu(activeKey) {
     const view = VIEWS.find(v => v.key === activeKey);
     const title = { analytics: 'Numbers', upload: 'Publish', creative: 'Creative' }[activeKey];
     const scrollY = window.scrollY;
-    // Creative's sections are cards of their own, on the page (v1.12.0).
-    app.innerHTML = `<div class="card place-card${activeKey === 'creative' ? ' place-bare' : ''}"><h2 class="place-title">${title}</h2>${view.body(s)}</div><div id="results"></div>`;
+    // Creative's and Publish's sections are cards of their own, on the page.
+    app.innerHTML = `<div class="card place-card${activeKey === 'creative' || activeKey === 'upload' ? ' place-bare' : ''}"><h2 class="place-title">${title}</h2>${view.body(s)}</div><div id="results"></div>`;
     window.scrollTo(0, scrollY);
     if (activeKey === 'upload') loadUploadTab(scrollY);
     if (activeKey === 'creative') loadCreativeEditor();
@@ -7253,17 +7255,23 @@ function taleTitle(row) {
 function talePublishDate(n) {
   const own = state.tales && state.tales.rows && (state.tales.rows.find(r => r.number === n) || {}).published_at;
   if (own) { const d = new Date(own); if (!isNaN(d)) return d; }
-  const sch = state.schedule;
+  const cache = state.scheduleCache || (state.scheduleCache = {});
+  if (cache[n]) return cache[n];
+  const d = scheduleDate(state.schedule, n);
+  if (d) cache[n] = d;
+  return d;
+}
+// The same count for any schedule, so Publish settings can show the date
+// a change would give before it is saved.
+function scheduleDate(sch, n) {
   if (!sch || sch.enabled === false || !sch.anchor_date || n < (sch.anchor_number || 1)) return null;
   const days = new Set((sch.days_of_week || []).map(d => ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'].indexOf(String(d).trim().toLowerCase())));
   if (!days.size || days.has(-1)) return null;
-  const cache = state.scheduleCache || (state.scheduleCache = {});
-  if (cache[n]) return cache[n];
   const [y, m, dd] = sch.anchor_date.split('-').map(Number);
   const d = new Date(Date.UTC(y, m - 1, dd));
   let count = 0, index = n - (sch.anchor_number || 1);
   for (let guard = 0; guard < 4000; guard++) {
-    if (days.has(d.getUTCDay())) { if (count === index) return (cache[n] = new Date(d)); count++; }
+    if (days.has(d.getUTCDay())) { if (count === index) return new Date(d); count++; }
     d.setUTCDate(d.getUTCDate() + 1);
   }
   return null;
@@ -7731,6 +7739,8 @@ async function removeLocalVideo(n) {
 async function leaveTaleOk() {
   if (state.view === 'creative' && creativePageChanges()
       && !await confirmModal('The Creative page has changes that are not saved. Leave without saving them?', 'Leave without saving')) return false;
+  if (publishSettingsChanges()
+      && !await confirmModal('The Publish settings have changes that are not saved. Leave without saving them?', 'Leave without saving')) return false;
   if (state.view !== 'tales' || !state.tales || !state.tales.open) return true;
   const ideaForm = document.querySelector('#tale-page [data-tale-idea]');
   const openRow = (state.manageRows || [])[0];
@@ -8124,265 +8134,725 @@ function uploadForm() {
   return `<div id="upload-tab-content"><div class="muted">loading upload template...</div></div>`;
 }
 
+// ---- Publish (v1.13.0) ------------------------------------------------
+// What is ready to upload comes first, as videos to tick, each with the
+// date it goes out, and the gaps between them that have no video yet;
+// then what is on YouTube; then the settings, set once, as one line each,
+// opened on a page of their own with one Save. Uploading is the same as
+// before (runUploadNumbers): it still stops and asks about a renamed
+// file, a video already on YouTube, or YouTube's daily upload limit. It
+// used to start from a typed number range under the whole template.
+const publishPage = { project: null, template: null, error: null, rows: [], picked: new Set(), view: 'main', saved: null, justSaved: false, channel: null, showResults: 0 };
+
+const PB_CATEGORIES = [['1', 'Film & Animation'], ['2', 'Autos & Vehicles'], ['10', 'Music'], ['15', 'Pets & Animals'], ['17', 'Sports'],
+  ['19', 'Travel & Events'], ['20', 'Gaming'], ['22', 'People & Blogs'], ['23', 'Comedy'], ['24', 'Entertainment'], ['25', 'News & Politics'],
+  ['26', 'Howto & Style'], ['27', 'Education'], ['28', 'Science & Technology'], ['29', 'Nonprofits & Activism']];
+const PB_LANGUAGES = [['en', 'English'], ['en-GB', 'English (UK)'], ['de', 'German'], ['fr', 'French'], ['es', 'Spanish'], ['it', 'Italian'],
+  ['pt', 'Portuguese'], ['nl', 'Dutch'], ['pl', 'Polish'], ['sv', 'Swedish'], ['ja', 'Japanese'], ['ko', 'Korean'], ['zh', 'Chinese'], ['hi', 'Hindi'], ['ar', 'Arabic']];
+const PB_DAYS = [['Monday', 'Mo'], ['Tuesday', 'Tu'], ['Wednesday', 'We'], ['Thursday', 'Th'], ['Friday', 'Fr'], ['Saturday', 'Sa'], ['Sunday', 'Su']];
+// Run through humanizer, like the Creative page's.
+const PB_TIPS = {
+  channel: 'The YouTube channel this project uploads to. An upload to any other channel is refused.',
+  days: 'The days a video goes out. Each one takes the next free day in number order.',
+  time: 'When each video goes public, in the time zone beside it.',
+  from: "The video and date the schedule starts from. Every later video's date is counted from here.",
+  privacy: 'With no schedule, each video goes up at once with this privacy.',
+  label: 'The word before the number in each title, as in Tale #12. Changing it renames nothing already uploaded.',
+  category: "YouTube's category for every upload.",
+  language: 'The language of the titles and descriptions.',
+  kids: "YouTube's 'made for kids' setting, required by law. It turns off comments and personalised ads. Set it by what the videos are.",
+  ai: "YouTube's label for realistic AI video. It's needed when a video shows a real person doing something they didn't, changes a real event, or shows a realistic scene that never happened.",
+  footer: 'Added to the end of every description.',
+  credit: 'Adds a line naming Dream Pipeline and the video model.',
+  model: 'Leave it empty to name the model from the render workflow.',
+  tags: "Added to every video's own tags. Viewers don't see them.",
+};
+const PB_LINKS = { kids: 'https://support.google.com/youtube/answer/9528076', ai: 'https://support.google.com/youtube/answer/14328491' };
+const PB_WARN = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9.5"/><path d="M12 7v6M12 16.5v.5"/></svg>';
+const PB_BACK = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 6-6 6 6 6"/></svg>';
+
+function pbTip(key) {
+  const link = PB_LINKS[key] ? ` <a href="${PB_LINKS[key]}" target="_blank" rel="noopener">YouTube's rules</a>` : '';
+  return `<p class="cp-tip" id="cp-tip-pb-${key}" hidden>${esc(PB_TIPS[key])}${link}</p>`;
+}
+function pbQ(key, label) { return cpQ(`pb-${key}`, label); }
+function pbSchedule() { return (publishPage.template && publishPage.template.schedule) || null; }
+function pbScheduleOn() { const s = pbSchedule(); return !!(s && s.enabled !== false); }
+function pbTime(sch) { return String(((sch || pbSchedule()) || {}).time_of_day_local || '00:00').slice(0, 5); }
+function pbDay(d) { return d ? d.toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short', timeZone: 'UTC' }) : ''; }
+function pbWhen(n) { const d = talePublishDate(n); return d ? `${pbDay(d)}, ${pbTime()}` : ''; }
+function pbNums(nums) {
+  if (!nums.length) return '';
+  const run = nums.every((n, i) => !i || n === nums[i - 1] + 1);
+  return run && nums.length > 1 ? `#${nums[0]} to #${nums[nums.length - 1]}` : numberRanges(nums);
+}
+function pbTitle(n) {
+  const row = publishPage.rows.find(r => r.number === n);
+  return row ? taleTitle(row) : `${videoLabel()} #${n}`;
+}
+
+// Whether n's publish moment is still ahead, by the schedule's own clock.
+function pbStillAhead(n, now = new Date()) {
+  const own = (publishPage.rows.find(r => r.number === n) || {}).published_at;
+  if (own) { const t = new Date(own); if (!isNaN(t)) return t > now; }
+  const d = talePublishDate(n);
+  if (!d) return false;
+  const tz = (pbSchedule() || {}).timezone || 'UTC';
+  let today, clock;
+  try {
+    today = new Intl.DateTimeFormat('en-CA', { timeZone: tz }).format(now);
+    clock = new Intl.DateTimeFormat('en-GB', { timeZone: tz, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(now);
+  } catch (e) { today = now.toISOString().slice(0, 10); clock = now.toISOString().slice(11, 16); }
+  const day = d.toISOString().slice(0, 10);
+  return day > today || (day === today && clock < pbTime());
+}
+
+// The ready list: approved videos not on YouTube, in number order, with
+// every gap between them (and before the first) that has no approved
+// video, since a gap reaching its date breaks the run of dates.
+function pbItems() {
+  const uploaded = new Set((state.status || {}).uploaded || []);
+  const nums = [...new Set((state.videos || []).filter(v => v.video_file && v.number != null).map(v => v.number))].filter(n => !uploaded.has(n));
+  const ready = nums.filter(n => (taleVideo(n) || {}).location === 'reviewed').sort((a, b) => a - b);
+  const watch = new Set(nums.filter(n => (taleVideo(n) || {}).location === 'active'));
+  if (!ready.length) return { ready, items: [], uploaded };
+  const below = [...uploaded].filter(n => n < ready[0]);
+  const start = below.length ? Math.max(...below) + 1 : ready[0];
+  const last = ready[ready.length - 1];
+  const items = [];
+  let gap = null;
+  for (let n = start; n <= last; n++) {
+    if (uploaded.has(n)) { gap = null; continue; }
+    if (ready.includes(n)) { items.push({ kind: 'tale', n }); gap = null; continue; }
+    const why = watch.has(n) ? 'watch' : 'none';
+    if (gap && gap.why === why) gap.to = n;
+    else { gap = { kind: 'gap', why, from: n, to: n }; items.push(gap); }
+  }
+  return { ready, items, uploaded, start, last };
+}
+
+function pbScheduleLine(t) {
+  const s = (t && t.schedule) || {};
+  if (s.enabled === false) return `Off. Videos go up ${(t.privacy_status || 'private')} at once`;
+  const days = (s.days_of_week || []).map(d => String(d).trim().toLowerCase());
+  const has = name => days.includes(name.toLowerCase());
+  const which = PB_DAYS.every(([d]) => has(d)) ? 'Every day'
+    : PB_DAYS.slice(0, 5).every(([d]) => has(d)) && !has('Saturday') && !has('Sunday') ? 'Weekdays'
+    : PB_DAYS.filter(([d]) => has(d)).map(([d]) => d.slice(0, 3)).join(', ') || 'No days';
+  const city = String(s.timezone || 'UTC').split('/').pop().replace(/_/g, ' ');
+  return `${which} at ${pbTime(s)}, ${city} time`;
+}
+function pbDetailsLine(t) {
+  const cat = (PB_CATEGORIES.find(([id]) => id === String(t.category_id)) || [, `Category ${t.category_id}`])[1];
+  const lang = (PB_LANGUAGES.find(([c]) => c === t.default_language) || [, t.default_language || 'no language'])[1];
+  return `${cat} · ${lang} · ${t.made_for_kids ? 'made for kids' : 'not for kids'} · AI label ${t.contains_synthetic_media ? 'on' : 'off'}`;
+}
+function pbDescriptionLine(t) {
+  const tags = (t.default_tags || []).length;
+  return [t.description_footer ? 'Footer' : 'No footer', t.credit_dream_pipeline === false ? 'no credit' : 'Dream Pipeline credit',
+    tags ? `${tags} extra tag${tags === 1 ? '' : 's'}` : 'no extra tags'].join(' · ');
+}
+
 async function loadUploadTab(preservedScrollY) {
   const container = document.getElementById('upload-tab-content');
   if (!container) return;
-  // renderMenu's own scrollY restore (right before this runs) only
-  // covers ITS synchronous replace -- this fills the real content in
-  // asynchronously, growing the page well after that restore already
-  // ran, from the still-short "loading upload template..." placeholder.
-  // Same clamp-then-doesn't-un-clamp issue loadManageTable's identical
-  // fix addresses: restore again once the real content is actually in.
-  // preservedScrollY (passed by renderMenu) is the value from BEFORE
-  // any of this started -- capturing window.scrollY fresh here instead
-  // would just re-read the value renderMenu's OWN restore already
-  // clamped down, one step too late. Falls back to a fresh capture when
-  // called directly (e.g. nothing else calls this today, but keeps the
-  // function correct on its own terms rather than silently depending on
-  // always being called through renderMenu).
+  // renderMenu restores the scroll before this content arrives; restore
+  // it again once it is in (see loadManageTable).
   const scrollY = preservedScrollY !== undefined ? preservedScrollY : window.scrollY;
-  let data;
+  if (publishPage.project !== state.project) Object.assign(publishPage, { project: state.project, picked: new Set(), view: 'main', channel: null });
+  let tpl, rows;
   try {
-    data = await api('GET', `/api/upload-template?project=${encodeURIComponent(state.project)}`);
+    [tpl] = await Promise.all([api('GET', `/api/upload-template?project=${encodeURIComponent(state.project)}`), reloadVideos()]);
+    publishPage.template = tpl.template || null;
+    publishPage.error = tpl.error || null;
+    state.schedule = (tpl.template && tpl.template.schedule) || null;
+    state.scheduleCache = {};
+    const { start, last } = pbItems();
+    rows = start ? await api('GET', `/api/manage-rows?project=${encodeURIComponent(state.project)}&numbers=${start}-${last}`) : { rows: [] };
   } catch (e) {
-    container.innerHTML = `<pre>ERROR loading upload template: ${e.message}</pre>`;
+    container.innerHTML = `<p class="cp-error">Could not load this page: ${esc(e.message)}</p>`;
     return;
   }
-  // Only ONE connection status belongs on this page: this project's own,
-  // real, per-channel verification (projectChannelSection) -- the
-  // separate shared-app-credential banner (youtubeClientConnectionSection)
-  // stays in Settings only now, where it actually belongs (it's about
-  // whether a client_secret is saved at all, not which channel a given
-  // project reaches). Showing both here was the original confusion:
-  // a green global banner reading "connected as channel: X" next to a
-  // project that has nothing to do with channel X.
-  container.innerHTML = projectChannelSection() +
-    uploadTemplateSection(data.template, data.error) +
-    (data.error ? '<div class="muted">Fix the template above before uploading.</div>' : uploadActionForm()) +
-    '<div id="upload-retry-status"></div>';
-  window.scrollTo(0, scrollY);
+  if (!document.getElementById('upload-tab-content')) return;
+  publishPage.rows = rows.rows || [];
+  if (state.connectOnLoad || publishPage.error) publishPage.view = 'settings';
+  renderPublish();
+  // Just after an upload or an update, its log under the page is what to
+  // see, not where the page was.
+  if (publishPage.showResults > Date.now() - 30000) { publishPage.showResults = 0; pbShowResults(); } else window.scrollTo(0, scrollY);
   if (state.connectOnLoad) { state.connectOnLoad = false; startConnectProjectChannel(); } else loadProjectChannelStatus();
   refreshUploadRetryStatus();
 }
 
-// get_authenticated_service() (upload_dream.py) reuses whatever
-// already-verified session this connection check itself found (Settings'
-// Test connection/Reauthorize, or any other project's prior upload) for
-// a new project's first upload too -- so this one status is an accurate
-// predictor of whether an upload can proceed without a browser prompt,
-// not just a hint. Auto-checked on every Upload tab load when a
-// client_secret is saved, reusing the same non-forcing check Settings'
-// auto-test uses (cache first, never pops a browser on its own).
-function youtubeClientConnectionSection() {
-  return `<div class="card">
-    <h4>Connection Status</h4>
-    <div id="yt-upload-client-status" class="field-status">checking...</div>
+function renderPublish(keepSaved) {
+  const container = document.getElementById('upload-tab-content');
+  if (!container) return;
+  const settings = publishPage.view === 'settings';
+  const title = document.querySelector('.place-title');
+  if (title) title.textContent = settings ? 'Publish settings' : 'Publish';
+  container.innerHTML = settings ? publishSettingsHtml() : publishMainHtml();
+  wirePublish(container);
+  if (settings) {
+    if (!keepSaved) publishPage.saved = pbCollect();
+    pbsUpdateState();
+    container.querySelectorAll('textarea.cp-grow').forEach(cpGrow);
+  } else {
+    publishPage.saved = null;
+    pbUpdateBar();
+  }
+  if (publishPage.channel) pbShowChannel(publishPage.channel);
+}
+
+function publishMainHtml() {
+  const t = publishPage.template || {};
+  const { ready, items, uploaded } = pbItems();
+  const on = pbScheduleOn();
+  const picked = ready.filter(n => publishPage.picked.has(n));
+  const tale = n => `<label class="pb-tale"><input type="checkbox" data-pb-n="${n}"${picked.includes(n) ? ' checked' : ''}>
+      <span class="pb-text"><span class="pb-title">${esc(pbTitle(n))}</span><span class="pb-when">#${n} · ${on ? `goes out ${esc(pbWhen(n))}` : `goes up ${esc(t.privacy_status || 'private')}`}</span></span></label>`;
+  const gap = g => {
+    const label = g.from === g.to ? `#${g.from}` : g.to === g.from + 1 ? `#${g.from} and #${g.to}` : `#${g.from} to #${g.to}`;
+    const d = on ? talePublishDate(g.from) : null;
+    return `<div class="pb-gap">${PB_WARN}<span class="pb-text"><span class="pb-gap-title">${label}: ${g.why === 'watch' ? 'video to watch' : 'no video yet'}</span>${d ? `<span class="pb-when">#${g.from} goes out ${esc(pbDay(d))}.</span>` : ''}</span>
+      <button type="button" class="pb-link" data-pb="open" data-n="${g.from}">Open</button></div>`;
+  };
+  const up = [...uploaded].sort((a, b) => a - b);
+  const ahead = on ? up.filter(n => pbStillAhead(n)) : [];
+  const out = up.filter(n => !ahead.includes(n));
+  const stat = (n, words) => `<div class="pb-stat"><b>${n}</b><span>${words}</span></div>`;
+  const row = (act, name, help) => `<button type="button" class="cp-row" data-pb="${act}"><span><b>${name}</b><span class="cp-help">${help}</span></span>${CP_NEXT}</button>`;
+  const setRow = (id, name, value) => `<button type="button" class="cp-row" data-pb="settings"><span><b>${name}</b><span class="cp-help" id="${id}">${esc(value)}</span></span>${CP_NEXT}</button>`;
+  const allOn = ready.length && picked.length === ready.length;
+  return `
+  <p class="cp-sub pb-sub"><span>${esc(state.project)}</span><span id="pb-channel-line"></span></p>
+  <div class="cp pb">
+    <div id="upload-retry-status" class="pb-retry"></div>
+    <section class="cp-card cp-list" aria-labelledby="pb-h-ready">
+      <div class="cp-head"><h3 class="cp-h" id="pb-h-ready">Ready to upload · ${ready.length}</h3>${ready.length > 1 ? `<button type="button" class="pb-link" data-pb="all">${allOn ? 'Select none' : 'Select all'}</button>` : ''}</div>
+      <p class="cp-help">${ready.length ? `Approved and not on YouTube yet.${on ? ' Each one goes out on its date.' : ''}` : `Nothing approved yet. A video you approve in ${esc(videoLabel(true))} shows here.`}</p>
+      ${items.length ? `<div class="pb-list">${items.map(it => it.kind === 'tale' ? tale(it.n) : gap(it)).join('')}</div>` : ''}
+    </section>
+    <section class="cp-card cp-list" aria-labelledby="pb-h-yt">
+      <h3 class="cp-h" id="pb-h-yt">On YouTube</h3>
+      ${up.length ? `<div class="pb-stats">${on ? stat(ahead.length, ahead.length ? `scheduled, ${esc(pbNums(ahead))}. Next: ${esc(pbDay(talePublishDate(ahead[0])))}` : 'scheduled') + stat(out.length, out.length ? `public, ${esc(pbNums(out))}` : 'public') : stat(up.length, `on YouTube, ${esc(pbNums(up))}`)}</div>
+      ${row('details', 'Update details', 'Sends the title, description, tags and labels again. The video and its date stay.')}
+      ${ahead.length ? row('move', "Move to the schedule's dates", 'Gives scheduled videos the dates the schedule gives now. Public videos stay.') : ''}`
+      : '<p class="cp-help">Nothing uploaded yet.</p>'}
+    </section>
+    <section class="cp-card cp-list" aria-labelledby="pb-h-set">
+      <h3 class="cp-h" id="pb-h-set">Settings</h3>
+      <p class="cp-help">Set once, used for every upload.</p>
+      ${publishPage.error ? `<button type="button" class="cp-row" data-pb="settings"><span><b>Set up publishing</b><span class="cp-help">The channel, schedule and video details, set once.</span></span>${CP_NEXT}</button>` : `
+      ${setRow('pb-set-channel', 'Channel', t.channel_handle || 'Not set')}
+      ${setRow('pb-set-schedule', 'Schedule', pbScheduleLine(t))}
+      ${setRow('pb-set-details', 'Video details', pbDetailsLine(t))}
+      ${setRow('pb-set-description', 'Description', pbDescriptionLine(t))}`}
+    </section>
+    ${ready.length ? `<div class="cp-bar" id="pb-bar">
+      <span id="pb-bar-text" class="cp-bar-text" role="status"></span>
+      <button type="button" class="btn-primary" data-pb="upload" id="pb-upload">Upload</button>
+    </div>` : ''}
   </div>`;
 }
 
-// Distinct from the section above: that one only proves the shared app
-// credentials work for SOME channel. This one confirms, with a real API
-// call, that whatever's connected actually reaches THIS project's own
-// channel_handle -- each project has its own handle, so each Upload page
-// verifies its own, rather than trusting a token borrowed from elsewhere.
-function projectChannelSection() {
-  return `<div class="card">
-    <h4>This project's channel</h4>
-    <div id="yt-project-channel-status" class="field-status">checking...</div>
+function pbPicked() {
+  const { ready } = pbItems();
+  return ready.filter(n => publishPage.picked.has(n));
+}
+
+function pbUpdateBar() {
+  const bar = document.getElementById('pb-bar-text');
+  if (!bar) return;
+  const picked = pbPicked();
+  const k = picked.length;
+  const shown = picked.slice(0, 6).map(n => `#${n}`).join(', ') + (k > 6 ? ` and ${k - 6} more` : '');
+  bar.textContent = k ? `${k} ticked: ${shown}` : `Tick the ${videoLabel(true)} to upload.`;
+  bar.classList.toggle('is-dirty', k > 0);
+  const btn = document.getElementById('pb-upload');
+  btn.textContent = k ? `Upload ${k}` : 'Upload';
+  btn.disabled = !k || !!publishPage.error;
+  const all = document.querySelector('[data-pb="all"]');
+  if (all) all.textContent = k && k === pbItems().ready.length ? 'Select none' : 'Select all';
+}
+
+function wirePublish(container) {
+  if (container.dataset.wired) return;
+  container.dataset.wired = '1';
+  container.addEventListener('change', ev => {
+    const t = ev.target;
+    if (t.dataset.pbN) {
+      const n = Number(t.dataset.pbN);
+      if (t.checked) publishPage.picked.add(n); else publishPage.picked.delete(n);
+      pbUpdateBar();
+      return;
+    }
+    if (t.id === 'pb-sch-on') {
+      document.getElementById('pb-sch-fields').hidden = !t.checked;
+      document.getElementById('pb-privacy-wrap').hidden = t.checked;
+    }
+    if (t.id === 'pb-credit') document.getElementById('pb-model-wrap').hidden = !t.checked;
+    if (publishPage.view === 'settings') pbsUpdateState();
+  });
+  container.addEventListener('input', ev => {
+    if (ev.target.classList.contains('cp-grow')) cpGrow(ev.target);
+    if (publishPage.view === 'settings') pbsUpdateState();
+  });
+  container.addEventListener('keydown', ev => {
+    if (ev.key === 'Escape' && container.querySelector('.cp-tip:not([hidden])')) {
+      const open = container.querySelector('.cp-q[aria-expanded="true"]');
+      cpToggleTip(open);
+      open.focus();
+    }
+  });
+  container.addEventListener('click', ev => {
+    const day = ev.target.closest('.pb-day');
+    if (day) { day.setAttribute('aria-pressed', day.getAttribute('aria-pressed') === 'true' ? 'false' : 'true'); pbsUpdateState(); return; }
+    const tip = ev.target.closest('[data-cp="tip"]');
+    if (tip) { cpToggleTip(tip); return; }
+    const b = ev.target.closest('[data-pb]');
+    if (!b) return;
+    const act = b.dataset.pb;
+    if (act === 'all') {
+      const { ready } = pbItems();
+      const all = ready.every(n => publishPage.picked.has(n));
+      publishPage.picked = new Set(all ? [] : ready);
+      container.querySelectorAll('input[data-pb-n]').forEach(i => { i.checked = !all; });
+      pbUpdateBar();
+    } else if (act === 'upload') pbConfirmUpload();
+    else if (act === 'open') openTaleFromNumbers(Number(b.dataset.n));
+    else if (act === 'details') pbChooseAndUpdate(false);
+    else if (act === 'move') pbChooseAndUpdate(true);
+    else if (act === 'settings') pbOpenSettings();
+    else if (act === 'back') pbBack();
+    else if (act === 'save') pbsSave();
+    else if (act === 'undo') pbsUndo();
+  });
+}
+
+// A dialog on a wide screen, a sheet from the bottom on a phone (the same
+// look as Creative's Draft with AI). read(overlay) returns the answer, or
+// { error } to keep it open; null is Cancel.
+function pbSheet(title, bodyHtml, okLabel, read, onInput) {
+  return new Promise(resolve => {
+    const opener = document.activeElement;
+    const overlay = document.createElement('div');
+    overlay.className = 'mf-confirm-overlay cp-sheet-wrap';
+    overlay.innerHTML = `<div class="cp-sheet" role="dialog" aria-modal="true" aria-labelledby="pb-sheet-title">
+      <span class="cp-grip" aria-hidden="true"></span>
+      <h2 id="pb-sheet-title">${esc(title)}</h2>
+      ${bodyHtml}
+      <p class="cp-sheet-error" role="alert" hidden></p>
+      <div class="cp-sheet-actions"><button type="button" data-act="cancel">Cancel</button><button type="button" class="btn-primary" data-act="ok">${esc(okLabel)}</button></div>
+    </div>`;
+    document.body.appendChild(overlay);
+    const onKey = ev => { if (ev.key === 'Escape') done(null); };
+    const done = value => {
+      overlay.remove();
+      document.removeEventListener('keydown', onKey);
+      if (opener && opener.isConnected) opener.focus();
+      resolve(value);
+    };
+    document.addEventListener('keydown', onKey);
+    if (onInput) { overlay.addEventListener('input', () => onInput(overlay)); overlay.addEventListener('change', () => onInput(overlay)); onInput(overlay); }
+    overlay.addEventListener('click', ev => {
+      if (ev.target === overlay) { done(null); return; }
+      const b = ev.target.closest('[data-act]');
+      if (!b) return;
+      if (b.dataset.act === 'cancel') { done(null); return; }
+      const answer = read ? read(overlay) : true;
+      if (answer && answer.error) {
+        const err = overlay.querySelector('.cp-sheet-error');
+        err.textContent = answer.error;
+        err.hidden = false;
+        return;
+      }
+      done(answer);
+    });
+    if (!phoneLayout.matches) overlay.querySelector('[data-act="ok"]').focus();
+  });
+}
+
+async function pbConfirmUpload() {
+  const picked = pbPicked();
+  if (!picked.length || publishPage.error) return;
+  const t = publishPage.template || {};
+  const on = pbScheduleOn();
+  const word = videoLabel(picked.length !== 1);
+  const list = picked.map(n => `<li><span>#${n}</span><span>${esc(on ? pbWhen(n) : pbTitle(n))}</span></li>`).join('');
+  const ok = await pbSheet(`Upload ${picked.length} ${word} to ${t.channel_handle || 'YouTube'}?`,
+    `<ul class="pb-sheet-list">${list}</ul>
+     <p class="cp-help">${on ? 'They go up private. YouTube makes each one public at its time.' : `They go up ${esc(t.privacy_status || 'private')} now.`}</p>`,
+    `Upload ${picked.length}`);
+  if (!ok) return;
+  const bar = document.getElementById('pb-bar-text');
+  const btn = document.getElementById('pb-upload');
+  if (bar) bar.textContent = `Uploading ${pbNums(picked)}…`;
+  if (btn) { btn.disabled = true; btn.innerHTML = '<span class="mf-spinner"></span>Uploading…'; }
+  publishPage.showResults = Date.now();
+  try {
+    await runUploadNumbers(picked.join(','), false);
+    picked.forEach(n => publishPage.picked.delete(n));
+  } catch (e) {
+    showResult(`<pre>ERROR: ${esc(e.message)}</pre>`);
+    pbUpdateBar();
+  }
+  pbShowResults();
+}
+
+// The log of an upload or an update goes under the page; bring it into view.
+function pbShowResults() {
+  const r = document.getElementById('results');
+  if (r && r.textContent.trim()) r.scrollIntoView({ block: 'start' });
+}
+
+// Update details, or move to the schedule's dates: choose which videos on
+// YouTube, then send. Moving also sends the details again (upload_dream's
+// --reschedule rides on --update-metadata).
+async function pbChooseAndUpdate(move) {
+  const up = [...new Set((state.status || {}).uploaded || [])].sort((a, b) => a - b);
+  const ahead = pbScheduleOn() ? up.filter(n => pbStillAhead(n)) : [];
+  const choices = [
+    ahead.length && ['ahead', `Scheduled: ${pbNums(ahead)} (${ahead.length})`],
+    !move && ['all', `All on YouTube (${up.length})`],
+    ['range', 'These:'],
+  ].filter(Boolean);
+  const first = ahead.length ? ahead : up;
+  const body = `<fieldset class="cp-field cp-set cp-ticks"><legend class="cp-label">Which videos</legend>
+      ${choices.map(([v, label], i) => `<label><input type="radio" name="pb-which" value="${v}"${i ? '' : ' checked'}>${esc(label)}</label>`).join('')}
+      <div class="pb-range"><label>#<input type="number" id="pb-r-from" min="1" inputmode="numeric" value="${first[0] || 1}" aria-label="From"></label>
+        <span>to</span><label>#<input type="number" id="pb-r-to" min="1" inputmode="numeric" value="${first[first.length - 1] || 1}" aria-label="To"></label></div>
+    </fieldset>
+    <p class="cp-help">${move
+      ? 'Each scheduled video moves to the date the schedule gives now, and its details are sent again. A public video stays as it is, and a date already past is skipped.'
+      : 'Sends the title, description, tags and labels again. The video and its date stay.'} Each video uses 50 of the 10,000 API units YouTube allows a day.</p>`;
+  const pick = overlay => {
+    const which = overlay.querySelector('input[name="pb-which"]:checked').value;
+    if (which === 'ahead') return ahead;
+    if (which === 'all') return up;
+    const from = Number(overlay.querySelector('#pb-r-from').value), to = Number(overlay.querySelector('#pb-r-to').value);
+    return up.filter(n => n >= from && n <= to && (!move || ahead.includes(n)));
+  };
+  const verb = move ? 'Move' : 'Update';
+  const nums = await pbSheet(move ? "Move to the schedule's dates" : 'Update details on YouTube', body, verb, overlay => {
+    const list = pick(overlay);
+    return list.length ? list : { error: move ? 'None of those is scheduled on YouTube.' : 'None of those is on YouTube.' };
+  }, overlay => {
+    const range = overlay.querySelector('input[name="pb-which"][value="range"]');
+    overlay.querySelectorAll('.pb-range input').forEach(i => { i.onfocus = () => { range.checked = true; }; });
+    const n = pick(overlay).length;
+    overlay.querySelector('[data-act="ok"]').textContent = n ? `${verb} ${n}` : verb;
+  });
+  if (!nums) return;
+  publishPage.showResults = Date.now();
+  showResult(`<span class="badge">working</span> ${move ? 'moving' : 'updating'} ${esc(pbNums(nums))}…`);
+  pbShowResults();
+  try {
+    const data = await api('POST', '/api/upload/update-metadata', { project: state.project, numbers: nums.join(','), reschedule: move });
+    state.status = await api('GET', `/api/status?project=${encodeURIComponent(state.project)}`);
+    renderMenu('upload');
+    showResult(`<pre>${esc(data.log)}</pre>`);
+  } catch (e) { showResult(`<pre>ERROR: ${esc(e.message)}</pre>`); }
+  pbShowResults();
+}
+
+// ---- Publish settings: one page, one Save ----
+
+function pbOpenSettings() {
+  publishPage.view = 'settings';
+  publishPage.justSaved = false;
+  renderPublish();
+  window.scrollTo(0, 0);
+  loadProjectChannelStatus();
+}
+
+async function pbBack() {
+  if (publishSettingsChanges() && !await confirmModal('The Publish settings have changes that are not saved. Leave without saving them?', 'Leave without saving')) return;
+  publishPage.view = 'main';
+  renderPublish();
+  window.scrollTo(0, 0);
+}
+
+function publishSettingsChanges() {
+  if (state.view !== 'upload' || publishPage.view !== 'settings' || !publishPage.saved || !document.getElementById('pbs-save')) return 0;
+  const now = pbCollect(), was = publishPage.saved;
+  return Object.keys(was).filter(k => String(now[k]) !== String(was[k])).length;
+}
+
+function pbTimezones(current) {
+  let zones = [];
+  try { zones = Intl.supportedValuesOf('timeZone'); } catch (e) { zones = []; }
+  if (current && !zones.includes(current)) zones = [current, ...zones];
+  return zones;
+}
+
+function publishSettingsHtml() {
+  const t = publishPage.template || {};
+  const s = t.schedule || {};
+  // A new project's schedule starts off, so its first uploads go up
+  // private until the days and date are set.
+  const on = !!t.schedule && s.enabled !== false;
+  const days = (s.days_of_week || []).map(d => String(d).trim().toLowerCase());
+  const zones = pbTimezones(s.timezone || 'Europe/Zurich');
+  const cat = String(t.category_id || '24');
+  const cats = PB_CATEGORIES.some(([id]) => id === cat) ? PB_CATEGORIES : [[cat, `Category ${cat}`], ...PB_CATEGORIES];
+  const lang = t.default_language || 'en';
+  const langs = PB_LANGUAGES.some(([c]) => c === lang) ? PB_LANGUAGES : [[lang, lang], ...PB_LANGUAGES];
+  const opt = (v, label, sel) => `<option value="${esc(v)}"${String(v) === String(sel) ? ' selected' : ''}>${esc(label)}</option>`;
+  const labelRow = (forId, label, key, extra = '') => `<div class="cp-label-row"><label class="cp-label" for="${forId}">${label}</label>${pbQ(key, label)}${extra}</div>${pbTip(key)}`;
+  const sw = (id, label, key, checked) => `<div class="cp-field"><div class="cp-label-row pb-switch-row"><label class="cp-label" for="${id}">${label}</label>${pbQ(key, label)}
+      <input type="checkbox" role="switch" class="pb-switch" id="${id}"${checked ? ' checked' : ''}></div>${pbTip(key)}</div>`;
+  const credit = t.credit_dream_pipeline !== false;
+  return `
+  <button type="button" class="pb-back" data-pb="back">${PB_BACK}Publish</button>
+  <p class="cp-sub">${esc(state.project)} · used for every upload</p>
+  <div class="cp pb">
+    ${publishPage.error ? `<section class="cp-card cp-how" aria-labelledby="pb-h-setup">
+      <h3 class="cp-how-h" id="pb-h-setup">Set up publishing</h3>
+      <p class="cp-help">Fill these in once and save. Nothing goes to YouTube until you tick videos and upload them.</p>
+      ${publishPage.template ? `<p class="cp-error">${esc(publishPage.error)}</p>` : ''}
+    </section>` : ''}
+    <section class="cp-card" aria-labelledby="pb-h-channel">
+      <h3 class="cp-h" id="pb-h-channel">Channel</h3>
+      <div id="yt-project-channel-status" class="pb-status" role="status">Checking the channel…</div>
+      <div class="cp-field">${labelRow('pb-handle', 'Channel handle', 'channel')}
+        <input id="pb-handle" value="${esc(t.channel_handle || (state.status || {}).channel_handle || '')}" placeholder="@yourchannel" autocapitalize="off" spellcheck="false" autocomplete="off"></div>
+    </section>
+
+    <section class="cp-card" aria-labelledby="pb-h-schedule">
+      <div class="cp-head"><h3 class="cp-h" id="pb-h-schedule">Schedule</h3>
+        <label class="pb-switch-label"><input type="checkbox" role="switch" class="pb-switch" id="pb-sch-on" aria-label="Schedule"${on ? ' checked' : ''}></label></div>
+      <div id="pb-sch-fields" class="pb-stack"${on ? '' : ' hidden'}>
+        <div class="cp-field" role="group" aria-labelledby="pb-days-label">
+          <div class="cp-label-row"><span class="cp-label" id="pb-days-label">Goes out on</span>${pbQ('days', 'Goes out on')}</div>${pbTip('days')}
+          <div class="pb-days">${PB_DAYS.map(([name, short]) => `<button type="button" class="pb-day" data-day="${name}" aria-pressed="${days.includes(name.toLowerCase())}" aria-label="${name}">${short}</button>`).join('')}</div>
+        </div>
+        <div class="pb-two">
+          <div class="cp-field">${labelRow('pb-time', 'Time', 'time')}<input type="time" id="pb-time" step="60" value="${esc(pbTime(s))}"></div>
+          <div class="cp-field"><div class="cp-label-row"><label class="cp-label" for="pb-tz">Time zone</label></div>
+            ${zones.length ? `<select id="pb-tz">${zones.map(z => opt(z, z.replace(/_/g, ' '), s.timezone || 'Europe/Zurich')).join('')}</select>` : `<input id="pb-tz" value="${esc(s.timezone || 'Europe/Zurich')}">`}</div>
+        </div>
+        <div class="cp-field" role="group" aria-labelledby="pb-from-label">
+          <div class="cp-label-row"><span class="cp-label" id="pb-from-label">Counts from</span>${pbQ('from', 'Counts from')}</div>${pbTip('from')}
+          <div class="pb-from">#<input type="number" id="pb-anchor-n" min="1" inputmode="numeric" value="${esc(s.anchor_number ?? 1)}" aria-label="Number">on<input type="date" id="pb-anchor-date" value="${esc(s.anchor_date || '')}" aria-label="Date"></div>
+        </div>
+        <p class="pb-next" id="pb-next"></p>
+      </div>
+      <div class="cp-field" id="pb-privacy-wrap"${on ? ' hidden' : ''}>${labelRow('pb-privacy', 'Privacy', 'privacy')}
+        <select id="pb-privacy">${[['private', 'Private'], ['unlisted', 'Unlisted'], ['public', 'Public']].map(([v, l]) => opt(v, l, t.privacy_status || 'private')).join('')}</select></div>
+    </section>
+
+    <section class="cp-card" aria-labelledby="pb-h-details">
+      <h3 class="cp-h" id="pb-h-details">Video details</h3>
+      <div class="cp-field">${labelRow('pb-label', 'Each video is called', 'label')}
+        <input id="pb-label" value="${esc(t.episode_label || videoLabel())}" autocomplete="off"></div>
+      <div class="pb-two">
+        <div class="cp-field">${labelRow('pb-category', 'Category', 'category')}<select id="pb-category">${cats.map(([id, l]) => opt(id, l, cat)).join('')}</select></div>
+        <div class="cp-field">${labelRow('pb-language', 'Language', 'language')}<select id="pb-language">${langs.map(([c, l]) => opt(c, l, lang)).join('')}</select></div>
+      </div>
+      ${sw('pb-kids', 'Made for kids', 'kids', t.made_for_kids)}
+      ${sw('pb-ai', 'AI label', 'ai', t.contains_synthetic_media)}
+    </section>
+
+    <section class="cp-card cp-list" aria-labelledby="pb-h-desc">
+      <h3 class="cp-h" id="pb-h-desc">Description</h3>
+      <div class="cp-field">${labelRow('pb-footer', 'Footer', 'footer')}
+        <textarea id="pb-footer" class="cp-grow" rows="3">${esc(t.description_footer || '')}</textarea></div>
+      ${sw('pb-credit', 'Credit Dream Pipeline', 'credit', credit)}
+      <div class="cp-field" id="pb-model-wrap"${credit ? '' : ' hidden'}>${labelRow('pb-model', 'Model in the credit', 'model')}
+        <input id="pb-model" value="${esc(t.credit_model || '')}" placeholder="Found from the workflow" autocomplete="off"></div>
+      <div class="cp-field">${labelRow('pb-tags', 'Extra tags', 'tags')}
+        <input id="pb-tags" value="${esc((t.default_tags || []).join(', '))}" placeholder="Comma-separated" autocomplete="off"></div>
+    </section>
+
+    <div class="cp-bar" id="pbs-bar">
+      <span id="pbs-bar-text" class="cp-bar-text" role="status"></span>
+      <button type="button" data-pb="undo" id="pbs-undo" hidden>Undo</button>
+      <button type="button" class="btn-primary" data-pb="save" id="pbs-save">Save</button>
+    </div>
   </div>`;
 }
+
+// The settings as Save sends them (write_upload_template's fields). Fields
+// the page doesn't show are sent as they are, so a save keeps them.
+function pbCollect() {
+  const q = id => document.getElementById(id);
+  const t = publishPage.template || {};
+  const time = (q('pb-time').value || '').slice(0, 5);
+  return {
+    channel_handle: q('pb-handle').value.trim(),
+    episode_label: q('pb-label').value.trim(),
+    category_id: q('pb-category').value,
+    privacy_status: q('pb-privacy').value,
+    default_language: q('pb-language').value,
+    made_for_kids: q('pb-kids').checked,
+    contains_synthetic_media: q('pb-ai').checked,
+    description_footer: q('pb-footer').value,
+    credit_dream_pipeline: q('pb-credit').checked,
+    credit_model: q('pb-model').value.trim(),
+    default_tags: q('pb-tags').value.split(',').map(s => s.trim()).filter(Boolean).join(', '),
+    schedule_enabled: q('pb-sch-on').checked,
+    schedule_anchor_number: q('pb-anchor-n').value.trim(),
+    schedule_anchor_date: q('pb-anchor-date').value,
+    schedule_days: [...document.querySelectorAll('.pb-day[aria-pressed="true"]')].map(b => b.dataset.day).join(', '),
+    schedule_time_of_day: time ? `${time}:00` : '',
+    schedule_timezone: q('pb-tz').value.trim(),
+    embeddable: t.embeddable !== false,
+    license: t.license || 'youtube',
+  };
+}
+
+function pbsProblem(f) {
+  if (!f.channel_handle) return 'Add the channel handle.';
+  if (!f.episode_label) return 'Say what each video is called.';
+  if (!f.schedule_enabled) return '';
+  if (!f.schedule_days) return 'Pick at least one day.';
+  if (!f.schedule_time_of_day) return 'Add the time.';
+  if (!(Number(f.schedule_anchor_number) >= 1)) return 'The number it counts from must be 1 or more.';
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(f.schedule_anchor_date)) return 'Add the date it counts from.';
+  if (!f.schedule_timezone) return 'Pick the time zone.';
+  return '';
+}
+
+function pbsUpdateState() {
+  if (!document.getElementById('pbs-save') || !publishPage.saved) return;
+  const f = pbCollect();
+  const problem = pbsProblem(f);
+  const next = document.getElementById('pb-next');
+  if (next) {
+    const { ready, uploaded } = pbItems();
+    const n = ready[0] || Math.max(0, ...uploaded) + 1;
+    const sch = { enabled: true, anchor_number: Number(f.schedule_anchor_number), anchor_date: f.schedule_anchor_date,
+      days_of_week: f.schedule_days.split(', ').filter(Boolean) };
+    const d = problem ? null : scheduleDate(sch, n);
+    next.textContent = d ? `Next to upload: #${n} goes out ${pbDay(d)} at ${f.schedule_time_of_day.slice(0, 5)}. Saving moves nothing already on YouTube.` : '';
+    next.hidden = !d;
+  }
+  const n = publishSettingsChanges();
+  const bar = document.getElementById('pbs-bar-text');
+  bar.textContent = problem || (n ? `${n === 1 ? '1 change' : `${n} changes`} not saved` : publishPage.justSaved ? 'Saved just now' : publishPage.error ? 'Not saved yet' : 'All saved');
+  bar.classList.toggle('is-bad', !!problem);
+  bar.classList.toggle('is-dirty', !problem && n > 0);
+  document.getElementById('pbs-undo').hidden = !n;
+  document.getElementById('pbs-save').disabled = !!problem || !(n || publishPage.error);
+}
+
+async function pbsSave() {
+  const btn = document.getElementById('pbs-save');
+  if (!btn || btn.disabled) return;
+  btn.disabled = true;
+  btn.textContent = 'Saving…';
+  try {
+    const data = await api('POST', '/api/upload-template', { project: state.project, fields: pbCollect() });
+    publishPage.template = data.template;
+    publishPage.error = null;
+    state.schedule = data.template.schedule || null;
+    state.scheduleCache = {};
+    state.status = await api('GET', `/api/status?project=${encodeURIComponent(state.project)}`);
+  } catch (e) {
+    btn.textContent = 'Save';
+    pbsUpdateState();
+    const bar = document.getElementById('pbs-bar-text');
+    bar.textContent = e.message;
+    bar.classList.add('is-bad');
+    return;
+  }
+  publishPage.justSaved = true;
+  renderPublish();
+}
+
+async function pbsUndo() {
+  const n = publishSettingsChanges();
+  if (!n || !await confirmModal(`Undo ${n === 1 ? 'the change' : `all ${n} changes`} since the last save?`, 'Undo')) return;
+  renderPublish();
+}
+
+window.addEventListener('beforeunload', ev => {
+  if (publishSettingsChanges()) { ev.preventDefault(); ev.returnValue = ''; }
+});
+
+// ---- The project's own channel: checked with a real API call, so it
+// proves this project reaches ITS channel, not just that some sign-in
+// works. Shown in a line on Publish and in full on its settings. ----
 
 async function loadProjectChannelStatus() {
-  const el = document.getElementById('yt-project-channel-status');
-  if (!el) return;
   try {
     const data = await api('GET', `/api/youtube/project-channel-status?project=${encodeURIComponent(state.project)}`);
-    renderProjectChannelStatus(el, data);
+    publishPage.channel = data;
+    pbShowChannel(data);
     checkHealth();   // the header's light must not say otherwise
   } catch (e) {
-    el.innerHTML = `ERROR: ${esc(e.message)}`;
+    const el = document.getElementById('yt-project-channel-status');
+    if (el) el.textContent = `Could not check the channel: ${e.message}`;
   }
+}
+
+function pbChannelState(data) {
+  const expected = data.expected_handle ? `@${String(data.expected_handle).replace(/^@/, '')}` : 'the channel';
+  if (data.problem === 'unknown') return { cls: 'is-warn', text: `Not checked: ${data.error}`, short: 'not checked', act: 'Check again', fn: 'loadProjectChannelStatus()' };
+  if (data.problem === 'expired') return { cls: 'is-bad', text: `Sign-in expired for ${expected}`, short: 'sign-in expired', act: 'Reconnect', fn: 'startConnectProjectChannel()' };
+  if (!data.connected || data.matches === false) return { cls: 'is-bad', text: `Not connected. It expects ${expected}.`, short: 'not connected', act: 'Connect', fn: 'startConnectProjectChannel()' };
+  const actual = data.channel_handle ? `@${String(data.channel_handle).replace(/^@/, '')}` : data.channel_title;
+  return { cls: 'is-ok', text: `${actual}, connected${data.channel_title && data.channel_title !== actual ? ` (${data.channel_title})` : ''}`, short: `${actual} connected`, act: 'Reconnect', fn: 'startConnectProjectChannel()' };
+}
+
+function pbShowChannel(data) {
+  const c = pbChannelState(data);
+  const line = document.getElementById('pb-channel-line');
+  if (line) line.innerHTML = `<span class="pb-dot ${c.cls}" aria-hidden="true"></span>${esc(c.short)}${c.cls === 'is-ok' ? '' : ' · <button type="button" class="pb-link" data-pb="settings">Fix</button>'}`;
+  const row = document.getElementById('pb-set-channel');
+  if (row) row.textContent = c.cls === 'is-ok' ? c.text : `${(publishPage.template || {}).channel_handle || 'Channel'} · ${c.short}`;
+  const el = document.getElementById('yt-project-channel-status');
+  if (el) renderProjectChannelStatus(el, data);
 }
 
 function renderProjectChannelStatus(el, data) {
-  const expected = data.expected_handle ? `@${String(data.expected_handle).replace(/^@/, '')}` : '(not set in template)';
-  // Not-connected and wrong-channel both resolve the same way from here
-  // (click Connect channel) -- what happens to be connected for some
-  // OTHER project isn't this project's business, so neither state
-  // mentions it, just what this project still needs.
-  if (data.problem === 'unknown') {
-    el.innerHTML = `<span class="badge badge-warn">NOT CHECKED</span> ${esc(data.error)} ` +
-      `<button onclick="loadProjectChannelStatus()">Check again</button>`;
-    return;
-  }
-  if (data.problem === 'expired') {
-    el.innerHTML = `<span class="badge badge-danger">SIGN-IN EXPIRED</span> for ${esc(expected)} ` +
-      `<button class="btn-primary" onclick="startConnectProjectChannel()">Reconnect</button>`;
-    return;
-  }
-  if (!data.connected || data.matches === false) {
-    el.innerHTML = `<span class="badge badge-danger">NOT CONNECTED</span> expects ${esc(expected)} -- ` +
-      `<button onclick="startConnectProjectChannel()">Connect channel</button> ` +
-      `<span class="muted">(the shared app credentials this uses live in Settings -- add one there first if none is saved yet)</span>`;
-    return;
-  }
-  const actual = data.channel_handle ? `@${String(data.channel_handle).replace(/^@/, '')}` : data.channel_title;
-  el.innerHTML = `<span class="badge badge-ok">OK</span> connected as ${esc(actual)} (${esc(data.channel_title)}) -- ` +
-    `<button onclick="startConnectProjectChannel()">Reconnect</button>`;
+  const c = pbChannelState(data);
+  el.innerHTML = `<span class="pb-status-text"><span class="pb-dot ${c.cls}" aria-hidden="true"></span>${esc(c.text)}</span>
+    <button type="button" onclick="${c.fn}">${c.act}</button>
+    ${c.cls === 'is-bad' && c.act === 'Connect' ? '<span class="cp-help pb-status-note">Uses the YouTube key saved in Settings.</span>' : ''}`;
 }
 
-// Always opens a real fresh browser consent for THIS project specifically
-// (finish_project_channel_connect never silently reuses another
-// project's token) -- runs as a background job since the request would
-// otherwise hang until the human clicks Allow, same pattern as
-// startYoutubeReauthorize/pollYoutubeClientSecretTest above.
+// Always opens a fresh consent for THIS project (finish_project_channel_
+// connect never reuses another project's token). It runs as a job, since
+// the request would otherwise hang until the person clicks Allow.
 async function startConnectProjectChannel() {
+  if (publishPage.view !== 'settings' && document.getElementById('upload-tab-content')) { publishPage.view = 'settings'; renderPublish(); window.scrollTo(0, 0); }
   const el = document.getElementById('yt-project-channel-status');
   try {
     const data = await api('POST', '/api/youtube/project-channel-connect', { project: state.project });
     pollConnectProjectChannel(data.job_id);
   } catch (e) {
-    if (el) el.innerHTML = `ERROR: ${esc(e.message)}`;
+    if (el) el.textContent = `Could not connect: ${e.message}`;
   }
 }
 
 async function pollConnectProjectChannel(jobId) {
   const el = document.getElementById('yt-project-channel-status');
-  if (!el) return; // upload tab closed
+  if (!el) return; // the page was left
   try {
     const job = await api('GET', `/api/job/${jobId}`);
     if (job.status === 'done') { await loadProjectChannelStatus(); return; }
     if (job.status === 'failed') {
-      el.innerHTML = `<span class="badge badge-danger">FAILED</span> ${esc(job.error || 'unknown error')}`;
+      el.innerHTML = `<span class="pb-status-text"><span class="pb-dot is-bad" aria-hidden="true"></span>Not connected: ${esc(job.error || 'unknown error')}</span>
+        <button type="button" onclick="startConnectProjectChannel()">Try again</button>`;
       return;
     }
-    // Same paste-back mechanism as pollYoutubeClientSecretTest -- see
-    // submitYoutubeOauthCode's docstring. Guarded the same way so a
-    // repeat poll doesn't wipe out whatever the human has already typed.
+    // The same paste-back as pollYoutubeClientSecretTest (see
+    // submitYoutubeOauthCode), drawn once so a repeat poll doesn't wipe
+    // what has been typed.
     if (job.auth_url && !el.querySelector('.yt-oauth-paste-input')) {
-      el.innerHTML =
-        `<span class="badge">connecting...</span> <a href="${esc(job.auth_url)}" target="_blank" rel="noopener">click here to authorize</a>, ` +
-        `then paste the URL your browser gets redirected to below (that page will fail to load -- that's expected, just copy its address bar URL):<br>` +
-        `<input type="text" class="w-60 yt-oauth-paste-input" placeholder="paste the redirected URL here">` +
-        `<button type="button" onclick="submitYoutubeOauthCode(this, '${jobId}')">Submit</button>` +
-        `<span class="yt-oauth-paste-result"></span>`;
+      el.innerHTML = `<div class="pb-oauth">
+        <p class="cp-help"><a href="${esc(job.auth_url)}" target="_blank" rel="noopener">Open Google's sign-in</a> and allow access. The page it ends on won't load: copy its address and paste it here.</p>
+        <input type="text" class="yt-oauth-paste-input" placeholder="The address it ended on" autocapitalize="off" spellcheck="false">
+        <button type="button" onclick="submitYoutubeOauthCode(this, '${jobId}')">Connect</button>
+        <span class="yt-oauth-paste-result"></span></div>`;
     } else if (!job.auth_url) {
-      el.innerHTML = `<span class="badge">connecting...</span> starting authorization...`;
+      el.textContent = 'Starting the sign-in…';
     }
     setTimeout(() => pollConnectProjectChannel(jobId), 1500);
   } catch (e) {
-    el.innerHTML = `ERROR: ${esc(e.message)}`;
+    el.textContent = `Could not connect: ${e.message}`;
   }
-}
-
-function uploadTemplateSection(template, error) {
-  const t = template || {};
-  const sch = t.schedule || {};
-  const days = (sch.days_of_week || []).join(', ');
-  const tags = (t.default_tags || []).join(', ');
-  return `
-    <div class="card">
-      <div class="justify-between row">
-        <h4 class="m-0">Upload template</h4>
-        <span class="badge ${error ? 'badge-danger' : 'badge-ok'}">${error ? 'needs setup' : 'ok'}</span>
-      </div>
-      ${error ? `<div class="text-danger muted">${esc(error)}</div>` : ''}
-      <p class="m-0 mb-5 muted">Tap or hover any <span class="mf-help">?</span> for what a field does and a link to YouTube's own page for its current rules -- YouTube changes these, the links stay current.</p>
-      <label>YouTube channel handle <span class="mf-help" title="The @handle of the YouTube channel this project uploads to. Find it in YouTube Studio > Customisation > Basic info, or at the top of the channel page. Used as a safety check: uploads are refused if the Google account you connect belongs to a different channel, so a video can never land on the wrong one.">?</span> <input id="ut-channel_handle" value="${esc(t.channel_handle)}"></label>
-      <label>Episode label (e.g. Tale, Dream) <span class="mf-help" title="The word used in output folder and file names and in every video title, as '<label> #N <title>' (e.g. 'Tale #12 The Otter'). Changing it later renames nothing already rendered or uploaded, so pick it once.">?</span> <input id="ut-episode_label" value="${esc(t.episode_label)}"></label>
-      <label>YouTube category ID <span class="mf-help" title="YouTube's numeric video category, set through the API only (Studio shows the name, not the number). Common IDs: 1 Film & Animation, 15 Pets & Animals, 22 People & Blogs, 23 Comedy, 24 Entertainment, 27 Education, 28 Science & Technology. Current full list per region: https://developers.google.com/youtube/v3/docs/videoCategories/list">?</span> <input id="ut-category_id" value="${esc(t.category_id || '24')}"></label>
-      <label>Default privacy status <span class="mf-help" title="Applies only to numbers NOT covered by the schedule below. Scheduled numbers always upload as Private with a publish time, and YouTube switches them to Public itself at that moment. What each status means: https://support.google.com/youtube/answer/157177">?</span> <select id="ut-privacy_status">
-        <option value="private" ${t.privacy_status === 'private' ? 'selected' : ''}>Private</option>
-        <option value="unlisted" ${t.privacy_status === 'unlisted' ? 'selected' : ''}>Unlisted</option>
-        <option value="public" ${t.privacy_status === 'public' ? 'selected' : ''}>Public</option>
-      </select></label>
-      <label>Default language <span class="mf-help" title="Language of the video's title and description as a BCP-47 code ('en', 'en-GB', 'de'). Helps YouTube pick caption language and show the video to the right audience. https://support.google.com/youtube/answer/4571261">?</span> <input id="ut-default_language" value="${esc(t.default_language || 'en')}"></label>
-      <label class="gap-4 row"><input type="checkbox" id="ut-made_for_kids" class="w-auto" ${t.made_for_kids ? 'checked' : ''}> Made for kids <span class="mf-help" title="YouTube's legally required 'made for kids' (COPPA) audience setting, applied to every upload. Content made for kids gets no comments, notifications or personalised ads; getting it wrong can mean fines from the FTC. Base it on your actual content, not your preference. YouTube's guidance: https://support.google.com/youtube/answer/9528076">?</span></label>
-      <label class="gap-4 row"><input type="checkbox" id="ut-contains_synthetic_media" class="w-auto" ${t.contains_synthetic_media ? 'checked' : ''}> Contains synthetic (AI) media
-        <span class="mf-help" title="YouTube's mandatory AI-content disclosure. YouTube asks whether AI (1) made a real person appear to say or do something they didn't, (2) altered footage of a real event or place, or (3) generated a realistic-looking scene that didn't occur -- realistic AI voices count too. Photorealistic AI video of fictional events is case 3: tick it. Clearly animated or stylised content may leave it unticked. When in doubt, tick it: the label costs nothing, a wrong 'no' can cost the channel. Run Update metadata to push a change to videos already uploaded. Current policy: https://support.google.com/youtube/answer/14328491">?</span></label>
-      <label>Description footer (appended to every upload's description) <span class="mf-help" title="Text added after every video's own description and before the Dream Pipeline credit: a series tagline, a subscribe line, links (write them with https:// so YouTube makes them clickable). Descriptions are capped at 5,000 characters in total. https://support.google.com/youtube/answer/12340300">?</span> <textarea id="ut-description_footer">${esc(t.description_footer)}</textarea></label>
-      <label class="gap-4 row"><input type="checkbox" id="ut-credit_dream_pipeline" class="w-auto" ${t.credit_dream_pipeline === false ? '' : 'checked'}> Credit Dream Pipeline in every description
-        <span class="mf-help" title="Adds two lines after the footer, plus a 'dream pipeline' tag: &quot;Made with Dream Pipeline, a free open-source AI video workflow built on ComfyUI and the <model> video model.&quot; and the project link https://github.com/rdkmedia0/dream-pipeline. <model> is detected from the model files in the workflow this video renders with (LTX, Wan, HunyuanVideo, ...) or omitted if none is recognised. On by default; untick to leave it out. Already-uploaded videos pick the change up on the next Update metadata.">?</span></label>
-      <label>Model named in the credit (leave blank to detect it from the render workflow) <span class="mf-help" title="Only for overriding the model name the credit detects from the render workflow (e.g. you render with a checkpoint it doesn't recognise). Leave blank in the normal case.">?</span> <input id="ut-credit_model" value="${esc(t.credit_model || '')}" placeholder="auto-detected, e.g. LTX"></label>
-      <label>Default tags (comma-separated) <span class="mf-help" title="Added to every video after that video's own spec tags. Tags are never shown to viewers and carry little search weight; the total is capped at 500 characters. https://support.google.com/youtube/answer/146402">?</span> <input id="ut-default_tags" value="${esc(tags)}"></label>
-      <h4>Schedule</h4>
-      <label class="gap-4 row"><input type="checkbox" id="ut-schedule_enabled" class="w-auto" ${sch.enabled !== false ? 'checked' : ''}> Enabled <span class="mf-help" title="On: every upload gets a publish time computed from the anchor below, goes up as Private, and YouTube publishes it automatically at that time. Off: uploads use the Default privacy status above immediately. Scheduled publishing on YouTube: https://support.google.com/youtube/answer/9012226">?</span></label>
-      <p class="m-0 mb-5 muted">Set once, not per video: the anchor is the ONE fixed
-        reference point ("video #[anchor number] publishes on [anchor date]") every other video's date
-        is auto-calculated from, walking forward through your chosen days of week below. Uploading
-        video after video does not move it -- e.g. anchor #1 = 2026-09-01 with a Mon/Thu schedule
-        means #2 auto-lands on the next Mon/Thu after that, #3 the one after, and so on, with nothing
-        to reset in between. Only change the anchor to deliberately shift the whole schedule (e.g. you
-        missed a week and want everything pushed later) or when starting a fresh numbering run.</p>
-      <label>Anchor number (the video number the schedule counts from) <span class="mf-help" title="The video number that publishes on the anchor date. Every later number takes the next slot in the days-of-week rota below, in numeric order, regardless of when you actually upload it.">?</span> <input id="ut-schedule_anchor_number" value="${esc(sch.anchor_number ?? 1)}"></label>
-      <label>Anchor date (YYYY-MM-DD) <span class="mf-help" title="Publication date of the anchor number, YYYY-MM-DD, in the timezone below. Slots are counted forward from here. YouTube refuses a publish time in the past, so an old anchor with many videos already out is fine only if the numbers still to come land on future dates.">?</span> <input id="ut-schedule_anchor_date" value="${esc(sch.anchor_date)}"></label>
-      <label>Days of week it publishes on (comma-separated) <span class="mf-help" title="Weekdays that get a slot, comma-separated full names, e.g. Monday, Thursday. Order doesn't matter.">?</span> <input id="ut-schedule_days" value="${esc(days)}"></label>
-      <label>Time of day (HH:MM:SS, local) <span class="mf-help" title="Local time of day each slot publishes at, 24-hour HH:MM:SS, converted to UTC for YouTube with the timezone below. Studio's own audience reports (YouTube Studio > Analytics > Audience > 'When your viewers are on YouTube') are the place to check what time suits your channel.">?</span> <input id="ut-schedule_time_of_day" value="${esc(sch.time_of_day_local || '00:00:00')}"></label>
-      <label>Timezone <span class="mf-help" title="IANA timezone name the anchor date and time of day are given in, e.g. Europe/Zurich, America/New_York, Asia/Tokyo. Full list: https://en.wikipedia.org/wiki/List_of_tz_database_time_zones">?</span> <input id="ut-schedule_timezone" value="${esc(sch.timezone || 'Europe/Zurich')}"></label>
-      <button class="btn-primary" onclick="saveUploadTemplate()">Save template</button>
-      <div id="ut-result"></div>
-    </div>`;
-}
-
-function uploadActionForm() {
-  return `<div class="card"><label>Number(s) <input id="upload-numbers" placeholder="e.g. 83 or all"></label>
-    <div class="mt-4"><button class="btn-primary" onclick="submitUpload()">Upload</button></div>
-    <p class="mt-3 mb-5 muted"><strong>Upload</strong> sends the rendered video file plus its metadata; with
-      <code>all</code> it takes every rendered-but-not-uploaded number. A number already uploaded is never
-      silently skipped OR re-sent -- Upload stops and asks you to choose Resend (delete the live video, push
-      the current file + metadata fresh) or Metadata only (push just title/description/tags/status, no
-      delete, no re-upload, much cheaper) right there.</p>
-    <div class="items-center gap-6 wrap row">
-      <button onclick="submitUpdateMetadata()">Update metadata</button>
-      <label class="gap-3 w-auto row"><input type="checkbox" id="upload-reschedule" class="w-auto"> Also reschedule</label>
-    </div>
-    <div class="mt-3 mb-5 muted">
-      <strong>Update metadata</strong> rewrites, on YouTube, for videos already uploaded (with <code>all</code>: every one of them):
-      <ul class="m-0 mt-2" style="padding-left:1.2rem">
-        <li>title, description (including the footer and the Dream Pipeline credit), tags, category, language;</li>
-        <li>the made-for-kids and AI-disclosure settings.</li>
-      </ul>
-      It never touches the video file, and never changes <strong>whether</strong> a video is visible or
-      <strong>when</strong> it publishes: public stays public, scheduled keeps its date, the Default privacy
-      status above is not applied. Each video costs 50 API quota units (YouTube allows 10,000 a day).
-      <div class="mt-3"><strong>Also reschedule</strong> (off by default) additionally moves every still-scheduled
-      video in the range to the publish date the Schedule section computes <em>now</em> -- the way to shift a
-      whole queue after changing the anchor date, days or time above (Save template first). Videos that are
-      already public are never touched, and a computed time in the past is skipped. You get a confirmation
-      before anything is sent, and the log shows old &rarr; new per video.</div>
-    </div></div>`;
-}
-
-async function saveUploadTemplate() {
-  const val = id => document.getElementById(id).value;
-  const checked = id => document.getElementById(id).checked;
-  const fields = {
-    channel_handle: val('ut-channel_handle'),
-    episode_label: val('ut-episode_label'),
-    category_id: val('ut-category_id'),
-    privacy_status: val('ut-privacy_status'),
-    default_language: val('ut-default_language'),
-    made_for_kids: checked('ut-made_for_kids'),
-    contains_synthetic_media: checked('ut-contains_synthetic_media'),
-    description_footer: val('ut-description_footer'),
-    credit_dream_pipeline: checked('ut-credit_dream_pipeline'),
-    credit_model: val('ut-credit_model'),
-    default_tags: val('ut-default_tags'),
-    schedule_enabled: checked('ut-schedule_enabled'),
-    schedule_anchor_number: val('ut-schedule_anchor_number'),
-    schedule_anchor_date: val('ut-schedule_anchor_date'),
-    schedule_days: val('ut-schedule_days'),
-    schedule_time_of_day: val('ut-schedule_time_of_day'),
-    schedule_timezone: val('ut-schedule_timezone'),
-  };
-  const result = document.getElementById('ut-result');
-  result.innerHTML = '<span class="badge">saving...</span>';
-  try {
-    await api('POST', '/api/upload-template', { project: state.project, fields });
-    result.innerHTML = '<span class="badge">saved</span>';
-    state.status = await api('GET', `/api/status?project=${encodeURIComponent(state.project)}`);
-    loadUploadTab();
-  } catch (e) { result.innerHTML = `<pre>ERROR: ${e.message}</pre>`; }
 }
 
 // ---------------------------------------------------------------------
@@ -10859,37 +11329,7 @@ function showResult(html) {
   document.getElementById('results').innerHTML = `<div class="card">${html}</div>`;
 }
 
-async function submitUpload() {
-  showResult('<span class="badge">working</span> uploading...');
-  try {
-    await runUploadNumbers(document.getElementById('upload-numbers').value, false);
-  } catch (e) { showResult(`<pre>ERROR: ${e.message}</pre>`); }
-}
-
-// Fixes title/description/tags/status on an ALREADY-uploaded video in
-// place -- no re-upload, no new video, no delete needed. The right fix
-// for e.g. a wrong title going out (see Upload's own "Force re-upload"
-// help text) rather than deleting on YouTube and re-uploading.
-async function submitUpdateMetadata() {
-  const reschedule = document.getElementById('upload-reschedule').checked;
-  if (reschedule) {
-    const ok = await confirmModal(
-      'Also reschedule is ticked: every still-scheduled video in this range will be moved to the ' +
-      'publish date the Schedule section computes now. Public videos are not touched. Continue?');
-    if (!ok) { showResult('<span class="muted">cancelled</span>'); return; }
-  }
-  showResult('<span class="badge">working</span> updating metadata...');
-  try {
-    const data = await api('POST', '/api/upload/update-metadata', {
-      project: state.project, numbers: document.getElementById('upload-numbers').value, reschedule,
-    });
-    state.status = await api('GET', `/api/status?project=${encodeURIComponent(state.project)}`);
-    renderMenu('upload');
-    showResult(`<pre>${esc(data.log)}</pre>`);
-  } catch (e) { showResult(`<pre>ERROR: ${e.message}</pre>`); }
-}
-
-// Split out of submitUpload so a resolved stop (a confirmed rename, a
+// Split out of the upload call (pbConfirmUpload) so a resolved stop (a confirmed rename, a
 // resend, a metadata-only push) can resume the rest of the batch by
 // re-calling this. Always resumes with pending_confirmation's own
 // "remaining_numbers" (see do_upload's docstring), NEVER the original
@@ -11991,7 +12431,7 @@ async function runAiReview() {
 // The page keeps the project it was opened for: a new project's setup is
 // this page too, and state.pendingNewProject used to stay set after it,
 // so a later Save on another project's page wrote the new one's files.
-const creativePage = { data: null, project: null, onboarding: false, saved: null, note: '', sentence: '', justSaved: false, lastLength: 24 };
+const creativePage = { data: null, project: null, onboarding: false, saved: null, note: '', sentence: '', justSaved: false, lastLength: 24, emptyReasons: {} };
 const CP_WEIGHTS = [['first', 'First'], ['middle', 'Middle'], ['last', 'Last']];
 const CP_CHEVRON = '<svg class="cp-chev" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>';
 const CP_NEXT = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>';
@@ -12049,18 +12489,63 @@ function cpLooksTidy() {
   if (add) add.hidden = rows.length >= CP_MAX_LOOKS;
 }
 
+// What each field does, in a few words (v1.13.0, run through humanizer).
+// A rule's help comes from its hint in golden_rules_sections.json, which
+// the AI draft reads too, so the two never say different things.
+const CP_TIPS = {
+  genre: 'The kind of channel in a word or two, such as comedy or cooking. Sent with every idea and script.',
+  looks: 'How the videos look. Each video gets one at random. Sent with every idea, script and picture description.',
+  directive: "What each idea needs, such as one animal and one problem it can't fix. Sent with every idea and script. If empty, ideas follow only the genre and rules.",
+  length: 'How long each video is. Scripts are timed to it, and each finished video is checked against it.',
+  size: 'Width and height of the video in pixels. Tall suits Shorts. Bigger takes longer to render.',
+  weights: 'How closely a 3-picture video keeps to each picture. Higher is closer. Not sent to the AI. A Tale can set its own.',
+};
+const CP_USES = [['ideas', 'ideas'], ['scripts', 'scripts'], ['pictures', 'picture descriptions']];
+
+function cpRuleTip(def) {
+  const uses = CP_USES.filter(([k]) => (def.uses || []).includes(k)).map(([, words]) => words);
+  const sent = uses.length ? ` Sent with ${uses.length > 1 ? `${uses.slice(0, -1).join(', ')} and ${uses[uses.length - 1]}` : uses[0]}.` : '';
+  return `${def.hint}${sent}${def.if_empty ? ` ${def.if_empty}` : ''}`;
+}
+
+// A ? beside a label opens a few words under it; one is open at a time.
+// A tap shows it, so it works on a phone, where a hover tooltip can't.
+function cpQ(key, label) {
+  return `<button type="button" class="cp-q" data-cp="tip" aria-expanded="false" aria-controls="cp-tip-${esc(key)}" aria-label="What ${esc(label)} is for"><span aria-hidden="true">?</span></button>`;
+}
+function cpTip(key, text) {
+  return `<p class="cp-tip" id="cp-tip-${esc(key)}" hidden>${esc(text)}</p>`;
+}
+function cpToggleTip(btn) {
+  const tip = document.getElementById(btn.getAttribute('aria-controls'));
+  const show = !!tip && tip.hidden;
+  document.querySelectorAll('#creative-editor-content .cp-tip').forEach(t => { t.hidden = true; });
+  document.querySelectorAll('#creative-editor-content .cp-q').forEach(q => q.setAttribute('aria-expanded', 'false'));
+  if (show) { tip.hidden = false; btn.setAttribute('aria-expanded', 'true'); }
+}
+
+// A closed rule shows its start, or why it is empty: empty sends nothing,
+// and a draft that left it empty says why.
+function cpRulePreview(key, text) {
+  const reason = (creativePage.emptyReasons || {})[key];
+  if (text.trim()) return { text, cls: '' };
+  return reason ? { text: `Left empty by the draft: ${reason}`, cls: 'is-reason' } : { text: 'Empty, so nothing is sent.', cls: 'is-empty' };
+}
+
 function cpRuleHtml(def, text) {
-  return `<details class="cp-rule" data-key="${esc(def.key)}">
+  const p = cpRulePreview(def.key, text);
+  return `<div class="cp-rule-wrap">
+  <details class="cp-rule" data-key="${esc(def.key)}">
     <summary>
-      <span class="cp-rule-main"><span class="cp-rule-label">${esc(def.label)}</span><span class="cp-rule-preview${text.trim() ? '' : ' is-empty'}">${text.trim() ? esc(text) : 'Not set'}</span></span>
+      <span class="cp-rule-main"><span class="cp-rule-label">${esc(def.label)}</span><span class="cp-rule-preview ${p.cls}">${esc(p.text)}</span></span>
       <span class="cp-rule-count">${cpWords(text)} w</span>${CP_CHEVRON}
     </summary>
     <div class="cp-rule-body">
-      <span class="cp-help">${esc(def.hint)}</span>
-      <textarea id="gr-${esc(def.key)}" data-gr-key="${esc(def.key)}" class="cp-grow" rows="3" aria-label="${esc(def.label)}" placeholder="Not set. Leave it blank if it does not apply.">${esc(text)}</textarea>
-      <span class="cp-help">Sent with: <b class="cp-uses">${esc((def.uses || []).join(', '))}</b></span>
+      <textarea id="gr-${esc(def.key)}" data-gr-key="${esc(def.key)}" class="cp-grow" rows="3" aria-label="${esc(def.label)}" placeholder="${esc(def.hint)}">${esc(text)}</textarea>
     </div>
-  </details>`;
+  </details>
+  ${cpQ(`rule-${def.key}`, def.label)}${cpTip(`rule-${def.key}`, cpRuleTip(def))}
+  </div>`;
 }
 
 function creativePageHtml(d) {
@@ -12074,28 +12559,36 @@ function creativePageHtml(d) {
   const w = d.guide_strengths || {};
   const unit = (k, label, value, name) => `<label class="cp-num"><input id="cp-len-${k}" type="number" inputmode="numeric" min="0" step="1" value="${value}" aria-label="${name}"><span aria-hidden="true">${label}</span></label>`;
   return `
-  <p class="cp-sub">${esc(creativePage.project)} · ${creativePage.onboarding ? 'new project. Draft it with AI or fill it in, then save.' : 'sent with every idea and script'}</p>
+  <p class="cp-sub">${esc(creativePage.project)} · ${creativePage.onboarding ? 'new project' : 'sent with every idea and script'}</p>
   <div class="cp">
+    ${creativePage.onboarding ? `<section class="cp-card cp-how" aria-labelledby="cp-h-how">
+      <h3 class="cp-how-h" id="cp-h-how">How this page works</h3>
+      <ol class="cp-how-steps">
+        <li>Describe the channel in a sentence or two, and the AI drafts this page.</li>
+        <li>Read each part. Tap <span class="cp-q-glyph">?</span> to see what it does.</li>
+        <li>Save. Every idea and script follows this page from then on.</li>
+      </ol>
+    </section>` : ''}
     <section class="cp-card" aria-labelledby="cp-h-channel">
       <h3 class="cp-h" id="cp-h-channel">The channel</h3>
-      <label class="cp-field"><span class="cp-label">Genre</span>
-        <input id="cp-genre" value="${esc(d.genre || '')}" list="cp-genre-options" autocomplete="off"></label>
+      <div class="cp-field">
+        <div class="cp-label-row"><label class="cp-label" for="cp-genre">Genre</label>${cpQ('genre', 'Genre')}</div>${cpTip('genre', CP_TIPS.genre)}
+        <input id="cp-genre" value="${esc(d.genre || '')}" list="cp-genre-options" autocomplete="off"></div>
       <datalist id="cp-genre-options">${(d.genre_options || []).map(g => `<option value="${esc(g)}">`).join('')}</datalist>
       <div class="cp-field" role="group" aria-labelledby="cp-looks-label">
-        <span class="cp-label" id="cp-looks-label">Looks</span>
-        <span class="cp-help">Each video uses one of these.</span>
+        <div class="cp-label-row"><span class="cp-label" id="cp-looks-label">Looks</span>${cpQ('looks', 'Looks')}</div>${cpTip('looks', CP_TIPS.looks)}
         <div id="cp-looks" class="cp-looks">${looks.map(cpLookRow).join('')}</div>
         <button type="button" class="cp-add" data-cp="add-look">+ Add a look</button>
       </div>
-      <label class="cp-field"><span class="cp-label">Every idea must have</span>
-        <span class="cp-help">Blank: the AI picks freely.</span>
-        <textarea id="cp-directive" class="cp-grow" rows="3">${esc(d.concept_directive || '')}</textarea></label>
+      <div class="cp-field">
+        <div class="cp-label-row"><label class="cp-label" for="cp-directive">Every idea must have</label>${cpQ('directive', 'Every idea must have')}<span class="cp-optional">Optional</span></div>${cpTip('directive', CP_TIPS.directive)}
+        <textarea id="cp-directive" class="cp-grow" rows="3">${esc(d.concept_directive || '')}</textarea></div>
     </section>
 
     <section class="cp-card" aria-labelledby="cp-h-video">
       <h3 class="cp-h" id="cp-h-video">Video</h3>
-      <fieldset class="cp-field cp-set">
-        <legend class="cp-label">Length</legend>
+      <div class="cp-field" role="radiogroup" aria-labelledby="cp-len-label">
+        <div class="cp-label-row"><span class="cp-label" id="cp-len-label">Length</span>${cpQ('length', 'Length')}</div>${cpTip('length', CP_TIPS.length)}
         <div class="cp-chips">
           ${presets.map(v => `<label class="cp-chip"><input type="radio" name="cp-length" value="${v}"${!lenCustom && v === len ? ' checked' : ''}><span>${cpChipLabel(v)}</span></label>`).join('')}
           <label class="cp-chip"><input type="radio" name="cp-length" value="custom"${lenCustom ? ' checked' : ''}><span>Custom</span></label>
@@ -12105,15 +12598,14 @@ function creativePageHtml(d) {
           <span id="cp-len-sum" class="cp-len-sum"></span>
         </div>
         <span class="cp-help" id="cp-long-note" hidden>The whole video is one render, so a long one needs a GPU or ComfyUI service that can render that length.</span>
-      </fieldset>
-      <label class="cp-field"><span class="cp-label">Picture size</span>
-        <select id="cp-size">${sizes.map(r => `<option value="${esc(r)}"${r === d.resolution ? ' selected' : ''}>${esc(cpSizeLabel(r))}</option>`).join('')}<option value="custom"${sizeCustom ? ' selected' : ''}>Custom</option></select></label>
+      </div>
+      <div class="cp-field">
+        <div class="cp-label-row"><label class="cp-label" for="cp-size">Picture size</label>${cpQ('size', 'Picture size')}</div>${cpTip('size', CP_TIPS.size)}
+        <select id="cp-size">${sizes.map(r => `<option value="${esc(r)}"${r === d.resolution ? ' selected' : ''}>${esc(cpSizeLabel(r))}</option>`).join('')}<option value="custom"${sizeCustom ? ' selected' : ''}>Custom</option></select></div>
       <label class="cp-field" id="cp-size-custom-wrap"${sizeCustom ? '' : ' hidden'}><span class="cp-label">Width x height, in pixels</span>
         <input id="cp-size-custom" value="${sizeCustom ? esc(d.resolution || '') : ''}" placeholder="1440x2560" autocomplete="off" spellcheck="false"></label>
-      <p class="cp-help">Longer or bigger takes more render time. Try one video first.</p>
       <div class="cp-field" role="group" aria-labelledby="cp-w-label">
-        <span class="cp-label" id="cp-w-label">3-picture weights</span>
-        <span class="cp-help">How closely the video keeps to each picture. A Tale can change its own.</span>
+        <div class="cp-label-row"><span class="cp-label" id="cp-w-label">3-picture weights</span>${cpQ('weights', '3-picture weights')}</div>${cpTip('weights', CP_TIPS.weights)}
         ${CP_WEIGHTS.map(([k, label]) => `<label class="cp-weight"><span>${label}</span>
           <input type="range" id="cp-w-${k}" min="0" max="1" step="0.05" value="${Number(w[k])}" aria-label="${label} picture weight">
           <output id="cp-w-${k}-out" for="cp-w-${k}">${Number(w[k]).toFixed(2)}</output></label>`).join('')}
@@ -12122,13 +12614,13 @@ function creativePageHtml(d) {
 
     <section class="cp-card cp-list" aria-labelledby="cp-h-rules">
       <div class="cp-head"><h3 class="cp-h" id="cp-h-rules">Rules</h3><span id="gr-word-count" class="cp-pill"></span></div>
-      <p class="cp-help">What this project's ideas and scripts follow. The script's layout is the tool's.</p>
+      <p class="cp-help">What ideas and scripts follow. Each rule is optional, and an empty one sends nothing.</p>
       <div id="gr-fields" class="cp-rules">${defs.map(def => cpRuleHtml(def, (d.sections || {})[def.key] || '')).join('')}</div>
     </section>
 
     <section class="cp-card cp-list cp-ai" aria-labelledby="cp-h-ai">
       <h3 class="cp-h" id="cp-h-ai">AI help</h3>
-      <button type="button" class="cp-row" data-cp="draft"><span><b>Draft from a sentence</b><span class="cp-help">Fills every field and rule. You check, then save.</span></span>${CP_NEXT}</button>
+      <button type="button" class="cp-row" data-cp="draft"><span><b>Draft from a sentence</b><span class="cp-help">Fills what you tick. You check, then save.</span></span>${CP_NEXT}</button>
       <button type="button" class="cp-row" data-cp="check"><span><b>Check the rules</b><span class="cp-help">Finds rules that clash or are missing.</span></span>${CP_NEXT}</button>
     </section>
 
@@ -12164,6 +12656,7 @@ function renderCreativePage(d, keep) {
   if (!container) return;
   const open = keep ? [...container.querySelectorAll('details.cp-rule[open]')].map(el => el.dataset.key) : [];
   creativePage.data = d;
+  creativePage.emptyReasons = {};
   creativePage.lastLength = Number(d.duration_s) || 24;
   window.__grWordLimit = d.word_limit || 1000;
   window.__grSectionDefs = d.section_defs || [];
@@ -12182,11 +12675,18 @@ function wireCreativePage(container) {
   container.addEventListener('input', ev => {
     const t = ev.target;
     if (t.classList.contains('cp-one-line') && /\n/.test(t.value)) t.value = t.value.replace(/\s*\n\s*/g, ' ');
+    // Typed in: the draft's reason for leaving it empty no longer applies.
+    if (t.dataset.grKey && creativePage.emptyReasons) delete creativePage.emptyReasons[t.dataset.grKey];
     if (t.classList.contains('cp-grow')) cpGrow(t);
     updateCreativeState();
   });
   container.addEventListener('keydown', ev => {
     if (ev.key === 'Enter' && ev.target.classList.contains('cp-one-line')) ev.preventDefault();
+    if (ev.key === 'Escape' && container.querySelector('.cp-tip:not([hidden])')) {
+      const open = container.querySelector('.cp-q[aria-expanded="true"]');
+      cpToggleTip(open);
+      open.focus();
+    }
   });
   container.addEventListener('change', ev => {
     const t = ev.target;
@@ -12217,6 +12717,7 @@ function wireCreativePage(container) {
     const b = ev.target.closest('[data-cp]');
     if (!b) return;
     const act = b.dataset.cp;
+    if (act === 'tip') { cpToggleTip(b); return; }
     if (act === 'add-look') {
       const list = document.getElementById('cp-looks');
       list.insertAdjacentHTML('beforeend', cpLookRow('', list.children.length));
@@ -12325,8 +12826,9 @@ function updateCreativeState() {
     if (!el) return;
     el.querySelector('.cp-rule-count').textContent = `${n} w`;
     const preview = el.querySelector('.cp-rule-preview');
-    preview.textContent = text.trim() || 'Not set';
-    preview.classList.toggle('is-empty', !text.trim());
+    const p = cpRulePreview(def.key, text);
+    preview.textContent = p.text;
+    preview.className = `cp-rule-preview ${p.cls}`;
   });
   const limit = d.word_limit || 1000;
   const pill = document.getElementById('gr-word-count');
@@ -12340,7 +12842,8 @@ function updateCreativeState() {
     : words > limit ? `Cut ${words - limit} words from the rules.` : '';
   const n = cpChanges(now, creativePage.saved);
   const bar = document.getElementById('cp-bar-text');
-  const text = problem || (n ? `${creativePage.note ? `${creativePage.note} ` : ''}${n === 1 ? '1 change' : `${n} changes`} not saved` : cpSavedText());
+  // After a draft the bar says what to do next, not how many changes.
+  const text = problem || (n ? creativePage.note || `${n === 1 ? '1 change' : `${n} changes`} not saved` : cpSavedText());
   if (bar.textContent !== text) bar.textContent = text;
   bar.classList.toggle('is-bad', !!problem);
   bar.classList.toggle('is-dirty', !problem && n > 0);
@@ -12483,11 +12986,18 @@ function applyCreativeDraft(draft) {
     ta.value = draft.concept_directive;
     cpGrow(ta);
   }
+  // A rule the draft left empty with a reason is cleared, and says why;
+  // one left empty without a reason is a missing answer and keeps its text.
+  if (draft.sections) creativePage.emptyReasons = {};
   Object.entries(draft.sections || {}).forEach(([key, text]) => {
     const ta = document.getElementById(`gr-${key}`);
-    if (ta && text) { ta.value = text; cpGrow(ta); }
+    const reason = (draft.empty_reasons || {})[key];
+    if (!ta) return;
+    if (text) ta.value = text;
+    else if (reason) { ta.value = ''; creativePage.emptyReasons[key] = reason; }
+    cpGrow(ta);
   });
-  creativePage.note = 'Draft filled in.';
+  creativePage.note = 'Draft filled in. Read each part, then save.';
   updateCreativeState();
 }
 

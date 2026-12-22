@@ -1318,6 +1318,14 @@ def golden_rules_section_uses():
     return _golden_rules_section_uses_cache
 
 
+def golden_rules_section_if_empty():
+    """{key: what an empty section means}, for the few where it is more
+    than "nothing is sent" (golden_rules_sections.json's "if_empty"). The
+    Creative page shows it in the rule's help."""
+    raw = json.loads(GOLDEN_RULES_SECTIONS_PATH.read_text(encoding="utf-8"))
+    return {d["key"]: d["if_empty"] for d in raw if d.get("if_empty")}
+
+
 def _project_golden_rules_path():
     return DATA_DIR / "golden_rules.md"
 
@@ -6871,7 +6879,10 @@ def draft_creative_page(sentence, parts, current):
                       for key, label, hint in defs)
                   + f"\nAll sections together stay under {GOLDEN_RULES_WORD_LIMIT} words. Rules never "
                     "repeat the genre, looks or what every idea must have, and never the script's "
-                    "layout below, which a rule must not contradict either."),
+                    "layout below, which a rule must not contradict either. A section this channel "
+                    "has no use for is an empty string. "
+                    '"empty_reasons": an object giving, for each section left empty, why, in one '
+                    "short sentence."),
     }
     now = {"length_seconds": current.get("duration_s")}
     if "channel" not in parts:
@@ -6903,6 +6914,12 @@ def draft_creative_page(sentence, parts, current):
     if "rules" in parts:
         sections = parsed.get("sections") if isinstance(parsed.get("sections"), dict) else {}
         draft["sections"] = {key: str(sections.get(key) or "").strip() for key, _l, _h in defs}
+        # A section left empty with a reason is empty on purpose: the page
+        # clears it and shows why. One left empty without a reason is a
+        # missing answer, and the page keeps what it had.
+        reasons = parsed.get("empty_reasons") if isinstance(parsed.get("empty_reasons"), dict) else {}
+        draft["empty_reasons"] = {key: str(reasons[key]).strip() for key, _l, _h in defs
+                                  if not draft["sections"][key] and str(reasons.get(key) or "").strip()}
     if not any(draft.get(k) for k in ("genre", "styles", "concept_directive")) and not any(
             (draft.get("sections") or {}).values()):
         raise SystemExit("The AI sent back an empty draft. Try again.")

@@ -73,9 +73,11 @@ class TalesLayoutTest(unittest.TestCase):
                 self.assertIn(f".{cls} ", CSS)
 
     def test_publish_dates_count_like_the_upload(self):
-        """talePublishDate walks the calendar as upload_dream does; the JS
-        weekday list must start on Sunday, as Date.getUTCDay does."""
-        body = function_body("talePublishDate")
+        """scheduleDate (talePublishDate's count, v1.13.0) walks the
+        calendar as upload_dream does; the JS weekday list must start on
+        Sunday, as Date.getUTCDay does."""
+        self.assertIn("scheduleDate(state.schedule, n)", function_body("talePublishDate"))
+        body = function_body("scheduleDate")
         self.assertIn("['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday']", body)
         # Index 0 is the anchor date itself, as in compute_schedule_date.
         self.assertIn("index = n - (sch.anchor_number || 1)", body)
