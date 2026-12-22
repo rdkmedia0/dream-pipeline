@@ -2157,14 +2157,16 @@ def resolve_slot_image_lenient(number, workflow, slot):
     an upload made before that, or before the folder existed. Without
     this a Tale whose rendered keyframes had been deleted showed nothing
     at all after three files were chosen for it."""
-    if workflow == "i2v":
+    # By slot, not by the saved workflow (2026-12-22): a Tale still saved
+    # as Text only, switched to fml on its page, got its new F picture
+    # from Generate now, yet showed "No picture yet" until Auto-generate
+    # saved the script as fml. workflow is kept for the callers.
+    if slot == "image":
         staged = staged_upload_path(number, "image")
         if staged is not None:
             return staged
         images = find_reference_images(number)
         return images[0] if len(images) == 1 else None
-    if workflow != "fml2v":
-        return None
     stem = {"first": "1", "middle": "2", "last": "3"}.get(slot)
     if stem is None:
         return None
@@ -8245,6 +8247,44 @@ def _generate_keyframes_content(number, prompt, max_validation_retries=3,
             attempt_prompt = (f"{prompt}\n\nYour previous answer failed validation "
                                f"with this exact error -- fix it and answer again, "
                                f"full JSON object, same schema:\n{e}")
+
+
+def draft_keyframe_prompts(number, workflow, slots, fields):
+    """Picture prompts written by the AI for the slots asked for, returned
+    and never saved: the page puts them in the prompt boxes, where Generate
+    now uses them straight away and Save keeps them (2026-12-22, the user:
+    "an option to generate single prompts or all for the images"). The
+    other slots' words in `fields` are kept as written and given to the AI
+    so the new prompt fits them; a blank one is written too, because the
+    three are checked as one set, but only the slots asked for come back."""
+    if workflow not in ("i2v", "fml2v"):
+        raise SystemExit(f"[dream_step] #{number}: Text only has no pictures to write prompts for.")
+    all_slots = ("image",) if workflow == "i2v" else ("first", "middle", "last")
+    slots = [slot for slot in all_slots if slot in (slots or ())]
+    if not slots:
+        raise SystemExit(f"[dream_step] #{number}: no picture slot given.")
+    payload = build_keyframes_request_payload(number, len(all_slots))
+    if payload is None:
+        raise SystemExit(f"[dream_step] #{number}: write the script first; the picture prompts follow it.")
+    locked = {}
+    if workflow == "fml2v":
+        keep = {slot: text for slot in all_slots if slot not in slots
+                and (text := (fields.get(slot) or "").strip())}
+        if keep:
+            payload["schema_hint"]["fml2v_keyframe_prompts"] = {
+                k: v for k, v in payload["schema_hint"]["fml2v_keyframe_prompts"].items() if k not in keep}
+            payload["instructions"] += (f" first/middle/last already written: {list(keep)} -- write ONLY "
+                                        f"the remaining sub-key(s) shown in schema_hint's "
+                                        f"fml2v_keyframe_prompts, consistent with those.")
+            locked["fml2v_keyframe_prompts"] = keep
+    merged, _ = _generate_keyframes_content(
+        number, _render_creative_prompt(payload, rules_for="pictures"), extra_locked_fields=locked)
+    if merged is None:
+        raise SystemExit(f"[dream_step] #{number}: the AI couldn't write a picture prompt that passed "
+                         f"the checks. Try again, or type it in yourself.")
+    if workflow == "i2v":
+        return {"image": merged["i2v_generate_image_prompt"]}
+    return {slot: merged["fml2v_keyframe_prompts"][slot] for slot in slots}
 
 
 def _generate_and_write_keyframes(number, prompt, max_validation_retries=3,

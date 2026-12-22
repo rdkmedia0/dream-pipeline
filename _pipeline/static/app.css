@@ -1487,7 +1487,7 @@ body.new-shell:not(.chat-open) .sidebar { display: none; }
 #tale-page .mf-wf-body > button { margin: 0; min-height: 40px; }
 #tale-page .mf-wf-fml { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
 #tale-page .mf-wf-fml > button { grid-column: 1 / -1; }
-#tale-page .mf-wf-fml > button:not(.mf-generate-ticked-btn) { order: 2; }   /* Remove all pictures: last, not first */
+#tale-page .mf-wf-fml > button:not(.mf-generate-ticked-btn):not(.mf-write-all-prompts-btn) { order: 2; }   /* Remove all pictures: last, not first */
 #tale-page .mf-wf-i2v { display: flex; flex-direction: column; gap: 10px; }
 /* A frame with a picture: the picture left, everything else beside it. */
 #tale-page .mf-wf-i2v .mf-slot:has(> img) { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 6px 12px; align-items: start; align-content: start; }

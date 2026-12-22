@@ -1679,6 +1679,18 @@ def h_manage_generate_keyframe_image(qs, body):
     return ds.generate_keyframe_image_to_slot(number, workflow, slot, prompt_text)
 
 
+def h_draft_keyframe_prompts(qs, body):
+    """Write prompt / Write all prompts under the pictures: AI-written
+    picture prompts for the slots asked for, returned for the page's
+    prompt boxes and not saved (see ds.draft_keyframe_prompts). fields:
+    the words in every prompt box now, saved or not."""
+    _project_from_body(body)
+    number = int(body["number"])
+    workflow = ds.TYPE_TO_WORKFLOW.get((body.get("type") or "t2v").strip().lower(), "fp8_t2v")
+    return {"prompts": ds.draft_keyframe_prompts(number, workflow, body.get("slots") or [],
+                                                 body.get("fields") or {})}
+
+
 def h_manage_clear_staged_image(qs, body):
     _project_from_body(body)
     number = int(body["number"])
@@ -2850,6 +2862,7 @@ ROUTES = {
     ("POST", "/api/manage/image"): h_image_upload,
     ("POST", "/api/manage/reference-photo"): h_manage_reference_photo,
     ("POST", "/api/manage/generate-keyframe-image"): h_manage_generate_keyframe_image,
+    ("POST", "/api/manage/draft-keyframe-prompts"): h_draft_keyframe_prompts,
     ("POST", "/api/manage/clear-staged-image"): h_manage_clear_staged_image,
     ("GET", "/api/manage/earlier-pictures"): h_manage_earlier_pictures,
     ("POST", "/api/manage/use-earlier-picture"): h_manage_use_earlier_picture,
@@ -3203,7 +3216,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.13.1</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.13.2</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
@@ -9754,9 +9767,14 @@ function manageSlotsInnerHtml(row, type) {
        title="Generates every frame ticked above from its prompt, F first, with the service Settings' kf_backend selects. Each new picture replaces that frame's picture, which stays under Earlier. Asks before it starts.">
        Generate now
      </button>`;
+  const writeAllBtn = `<button type="button" class="text-xs w-full mt-3 mf-write-all-prompts-btn"
+       onclick="writeSlotPrompts(${row.number}, FML2V_SLOTS, this)"
+       title="AI writes the F, M and L prompts from the script. Save keeps them.">
+       Write all prompts
+     </button>`;
   return deleteAllBtn + ['first', 'middle', 'last'].map(slot =>
     manageSlotHtml(row.number, 'fml2v', slot, !!slotHas[slot], row.fml_prompts[slot], slot,
-      guideStrengths[slot], (row.pictures || {})[slot])).join('') + generateBtn;
+      guideStrengths[slot], (row.pictures || {})[slot])).join('') + writeAllBtn + generateBtn;
 }
 
 // "Online photo" only applies to the FIRST frame of a workflow ('image'
@@ -9828,7 +9846,12 @@ function manageSlotHtml(number, workflow, slot, hasImage, promptValue, promptFie
   // a <details> disclosure when an image is already showing, so the
   // thumbnail stays the visual default without permanently eating
   // column space.
-  const promptField_html = `<textarea class="mf-slot-prompt" data-field="${promptField}" rows="2" placeholder="${slot} prompt">${esc(promptValue)}</textarea>`;
+  // Write prompt: the AI's words go into the box, unsaved, so Generate
+  // now can use them at once (see writeSlotPrompts).
+  const promptField_html = `<textarea class="mf-slot-prompt" data-field="${promptField}" rows="2" placeholder="${slot} prompt">${esc(promptValue)}</textarea>
+    <button type="button" class="text-xs w-full mt-1 mf-write-prompt-btn" data-slot="${slot}"
+            onclick="writeSlotPrompts(${number}, ['${slot}'], this)"
+            title="AI writes this picture's prompt from the script. Save keeps it.">Write prompt</button>`;
   const promptSection = hasImage
     ? `<details class="mt-2"><summary class="text-xs pointer">Edit prompt</summary>${promptField_html}</details>`
     : promptField_html;
@@ -10263,6 +10286,48 @@ async function generateTickedKeyframes(number) {
     alert(`#${number}: generating ${SLOT_LETTER[slots[done.length]]} failed` +
       (done.length ? ` (${letters(done)} done)` : '') + `.\n\n${e.message}`);
     try { await refreshManageRow(number); } catch (_) { /* keep the alert's message */ }
+  }
+}
+
+// Write prompt (one slot) and Write all prompts (F, M and L), 2026-12-22,
+// the user: "an option to generate single prompts or all for the images".
+// The AI's words go into the prompt boxes and are not saved: Generate now
+// reads the boxes, so it can draw from them at once, and Save keeps them.
+// The other boxes' words go along so the new prompt fits them.
+async function writeSlotPrompts(number, slots, btn) {
+  const tr = document.querySelector(`tr[data-number="${number}"]`);
+  const type = tr.querySelector('.mf-type').value;
+  const boxes = {};
+  tr.querySelectorAll('.mf-images .mf-slot-prompt').forEach(el => {
+    boxes[el.dataset.field === 'i2v_generate_image_prompt' ? 'image' : el.dataset.field] = el;
+  });
+  const fields = {};
+  Object.entries(boxes).forEach(([slot, el]) => { fields[slot] = el.value; });
+  const name = s => SLOT_LETTER[s] || 'the picture';
+  const replacing = slots.filter(s => (fields[s] || '').trim());
+  if (replacing.length && !(await confirmModal(
+      `Replace the prompt for ${replacing.map(name).join(', ')} with one the AI writes?\n\n` +
+      'It goes in the box. Save keeps it.', 'Write'))) return;
+  const label = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = 'Writing...';
+  try {
+    const r = await api('POST', '/api/manage/draft-keyframe-prompts', {
+      project: state.project, number, type, slots, fields,
+    });
+    // The slots may have been drawn again meanwhile: look the boxes up anew.
+    tr.querySelectorAll('.mf-images .mf-slot-prompt').forEach(el => {
+      const slot = el.dataset.field === 'i2v_generate_image_prompt' ? 'image' : el.dataset.field;
+      if (!(slot in r.prompts)) return;
+      el.value = r.prompts[slot];
+      const details = el.closest('details');
+      if (details) details.open = true;
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+  } catch (e) {
+    alert(`#${number}: writing the prompt failed.\n\n${e.message}`);
+  } finally {
+    if (btn.isConnected) { btn.disabled = false; btn.textContent = label; }
   }
 }
 
