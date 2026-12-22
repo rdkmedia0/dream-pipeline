@@ -3203,7 +3203,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.13.0</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.13.1</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
@@ -8142,7 +8142,7 @@ function uploadForm() {
 // before (runUploadNumbers): it still stops and asks about a renamed
 // file, a video already on YouTube, or YouTube's daily upload limit. It
 // used to start from a typed number range under the whole template.
-const publishPage = { project: null, template: null, error: null, rows: [], picked: new Set(), view: 'main', saved: null, justSaved: false, channel: null, showResults: 0 };
+const publishPage = { project: null, template: null, error: null, rows: [], picked: new Set(), view: 'main', saved: null, justSaved: false, channel: null, showResults: 0, mainScroll: 0 };
 
 const PB_CATEGORIES = [['1', 'Film & Animation'], ['2', 'Autos & Vehicles'], ['10', 'Music'], ['15', 'Pets & Animals'], ['17', 'Sports'],
   ['19', 'Travel & Events'], ['20', 'Gaming'], ['22', 'People & Blogs'], ['23', 'Comedy'], ['24', 'Entertainment'], ['25', 'News & Politics'],
@@ -8168,6 +8168,17 @@ const PB_TIPS = {
   tags: "Added to every video's own tags. Viewers don't see them.",
 };
 const PB_LINKS = { kids: 'https://support.google.com/youtube/answer/9528076', ai: 'https://support.google.com/youtube/answer/14328491' };
+// Each settings row on Publish opens the settings at its own part.
+const PB_SECTIONS = { channel: 'pb-h-channel', schedule: 'pb-h-schedule', details: 'pb-h-details', description: 'pb-h-desc' };
+// The header's height, for rows that stick just under it (the settings'
+// way back): it is taller on a wide screen and grows with a phone's notch.
+(() => {
+  const head = document.querySelector('.app-header');
+  if (!head) return;
+  const set = () => document.documentElement.style.setProperty('--app-head', `${head.offsetHeight}px`);
+  set();
+  if (window.ResizeObserver) new ResizeObserver(set).observe(head);
+})();
 const PB_WARN = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9.5"/><path d="M12 7v6M12 16.5v.5"/></svg>';
 const PB_BACK = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 6-6 6 6 6"/></svg>';
 
@@ -8275,11 +8286,12 @@ async function loadUploadTab(preservedScrollY) {
   }
   if (!document.getElementById('upload-tab-content')) return;
   publishPage.rows = rows.rows || [];
-  if (state.connectOnLoad || publishPage.error) publishPage.view = 'settings';
+  const toSettings = (state.connectOnLoad || publishPage.error) && publishPage.view !== 'settings';
+  if (toSettings) publishPage.view = 'settings';
   renderPublish();
   // Just after an upload or an update, its log under the page is what to
   // see, not where the page was.
-  if (publishPage.showResults > Date.now() - 30000) { publishPage.showResults = 0; pbShowResults(); } else window.scrollTo(0, scrollY);
+  if (publishPage.showResults > Date.now() - 30000) { publishPage.showResults = 0; pbShowResults(); } else window.scrollTo(0, toSettings ? 0 : scrollY);
   if (state.connectOnLoad) { state.connectOnLoad = false; startConnectProjectChannel(); } else loadProjectChannelStatus();
   refreshUploadRetryStatus();
 }
@@ -8321,7 +8333,7 @@ function publishMainHtml() {
   const out = up.filter(n => !ahead.includes(n));
   const stat = (n, words) => `<div class="pb-stat"><b>${n}</b><span>${words}</span></div>`;
   const row = (act, name, help) => `<button type="button" class="cp-row" data-pb="${act}"><span><b>${name}</b><span class="cp-help">${help}</span></span>${CP_NEXT}</button>`;
-  const setRow = (id, name, value) => `<button type="button" class="cp-row" data-pb="settings"><span><b>${name}</b><span class="cp-help" id="${id}">${esc(value)}</span></span>${CP_NEXT}</button>`;
+  const setRow = (section, id, name, value) => `<button type="button" class="cp-row" data-pb="settings" data-section="${section}"><span><b>${name}</b><span class="cp-help" id="${id}">${esc(value)}</span></span>${CP_NEXT}</button>`;
   const allOn = ready.length && picked.length === ready.length;
   return `
   <p class="cp-sub pb-sub"><span>${esc(state.project)}</span><span id="pb-channel-line"></span></p>
@@ -8343,10 +8355,10 @@ function publishMainHtml() {
       <h3 class="cp-h" id="pb-h-set">Settings</h3>
       <p class="cp-help">Set once, used for every upload.</p>
       ${publishPage.error ? `<button type="button" class="cp-row" data-pb="settings"><span><b>Set up publishing</b><span class="cp-help">The channel, schedule and video details, set once.</span></span>${CP_NEXT}</button>` : `
-      ${setRow('pb-set-channel', 'Channel', t.channel_handle || 'Not set')}
-      ${setRow('pb-set-schedule', 'Schedule', pbScheduleLine(t))}
-      ${setRow('pb-set-details', 'Video details', pbDetailsLine(t))}
-      ${setRow('pb-set-description', 'Description', pbDescriptionLine(t))}`}
+      ${setRow('channel', 'pb-set-channel', 'Channel', t.channel_handle || 'Not set')}
+      ${setRow('schedule', 'pb-set-schedule', 'Schedule', pbScheduleLine(t))}
+      ${setRow('details', 'pb-set-details', 'Video details', pbDetailsLine(t))}
+      ${setRow('description', 'pb-set-description', 'Description', pbDescriptionLine(t))}`}
     </section>
     ${ready.length ? `<div class="cp-bar" id="pb-bar">
       <span id="pb-bar-text" class="cp-bar-text" role="status"></span>
@@ -8422,7 +8434,7 @@ function wirePublish(container) {
     else if (act === 'open') openTaleFromNumbers(Number(b.dataset.n));
     else if (act === 'details') pbChooseAndUpdate(false);
     else if (act === 'move') pbChooseAndUpdate(true);
-    else if (act === 'settings') pbOpenSettings();
+    else if (act === 'settings') pbOpenSettings(b.dataset.section);
     else if (act === 'back') pbBack();
     else if (act === 'save') pbsSave();
     else if (act === 'undo') pbsUndo();
@@ -8557,19 +8569,32 @@ async function pbChooseAndUpdate(move) {
 
 // ---- Publish settings: one page, one Save ----
 
-function pbOpenSettings() {
+function pbOpenSettings(section) {
+  publishPage.mainScroll = window.scrollY;
   publishPage.view = 'settings';
   publishPage.justSaved = false;
   renderPublish();
-  window.scrollTo(0, 0);
+  pbShowSection(section);
   loadProjectChannelStatus();
 }
 
+// The settings open at the part that was tapped, just below the header
+// and the way back, with focus on its heading so a screen reader starts
+// there too. The channel is the first part, so it opens at the top.
+function pbShowSection(section) {
+  const h = section !== 'channel' && document.getElementById(PB_SECTIONS[section] || '');
+  if (!h) { window.scrollTo(0, 0); return; }
+  h.closest('.cp-card').scrollIntoView({ block: 'start' });
+  h.setAttribute('tabindex', '-1');
+  h.focus({ preventScroll: true });
+}
+
+// Back to Publish where it was left, at the settings row that was tapped.
 async function pbBack() {
   if (publishSettingsChanges() && !await confirmModal('The Publish settings have changes that are not saved. Leave without saving them?', 'Leave without saving')) return;
   publishPage.view = 'main';
   renderPublish();
-  window.scrollTo(0, 0);
+  window.scrollTo(0, publishPage.mainScroll || 0);
 }
 
 function publishSettingsChanges() {
@@ -8603,7 +8628,7 @@ function publishSettingsHtml() {
       <input type="checkbox" role="switch" class="pb-switch" id="${id}"${checked ? ' checked' : ''}></div>${pbTip(key)}</div>`;
   const credit = t.credit_dream_pipeline !== false;
   return `
-  <button type="button" class="pb-back" data-pb="back">${PB_BACK}Publish</button>
+  <div class="pb-backbar"><button type="button" class="pb-back" data-pb="back">${PB_BACK}Publish</button></div>
   <p class="cp-sub">${esc(state.project)} · used for every upload</p>
   <div class="cp pb">
     ${publishPage.error ? `<section class="cp-card cp-how" aria-labelledby="pb-h-setup">
@@ -8798,7 +8823,7 @@ function pbChannelState(data) {
 function pbShowChannel(data) {
   const c = pbChannelState(data);
   const line = document.getElementById('pb-channel-line');
-  if (line) line.innerHTML = `<span class="pb-dot ${c.cls}" aria-hidden="true"></span>${esc(c.short)}${c.cls === 'is-ok' ? '' : ' · <button type="button" class="pb-link" data-pb="settings">Fix</button>'}`;
+  if (line) line.innerHTML = `<span class="pb-dot ${c.cls}" aria-hidden="true"></span>${esc(c.short)}${c.cls === 'is-ok' ? '' : ' · <button type="button" class="pb-link" data-pb="settings" data-section="channel">Fix</button>'}`;
   const row = document.getElementById('pb-set-channel');
   if (row) row.textContent = c.cls === 'is-ok' ? c.text : `${(publishPage.template || {}).channel_handle || 'Channel'} · ${c.short}`;
   const el = document.getElementById('yt-project-channel-status');

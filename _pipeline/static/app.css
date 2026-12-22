@@ -1975,8 +1975,16 @@ body.new-shell:not(.chat-open) .sidebar { display: none; }
 .pb-range label { display: inline-flex; align-items: center; gap: 4px; min-height: 44px; }
 .cp-sheet .pb-range input, .pb-from input[type="number"] { width: 5rem; min-height: 44px; margin: 0; padding: 8px 10px; border-radius: 8px; font-size: 15px; text-align: right; font-variant-numeric: tabular-nums; }
 /* Settings */
+/* The way back stays in view under the header while the settings scroll
+   (v1.13.1), and each part, opened from its row, stops just below it. */
+.pb-backbar {
+  position: sticky; top: var(--app-head, 0px); z-index: 7; margin: -0.6rem -12px 0; padding: 0 12px;
+  background: color-mix(in srgb, var(--bg) 88%, transparent); backdrop-filter: blur(8px);
+}
+.pb .cp-card { scroll-margin-top: calc(var(--app-head, 0px) + 52px); }
+.pb .cp-card h3:focus { outline: none; }
 .pb-back {
-  display: inline-flex; align-items: center; gap: 4px; width: auto; min-height: 44px; margin: -0.6rem 0 0 -6px; padding: 0 8px 0 2px;
+  display: inline-flex; align-items: center; gap: 4px; width: auto; min-height: 44px; margin: 0 0 0 -6px; padding: 0 8px 0 2px;
   border: 0; background: none; box-shadow: none; color: var(--accent); font-size: 15px; font-weight: 600;
 }
 .pb-back:active { transform: none; }

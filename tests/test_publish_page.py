@@ -250,6 +250,29 @@ class PublishScriptTest(unittest.TestCase):
         self.assertIn("publishSettingsChanges()", js_function("leaveTaleOk"))
         self.assertIn("publishSettingsChanges()", js_function("pbBack"))
 
+    def test_each_settings_row_opens_its_own_part(self):
+        # v1.13.1: every row opened the same page at its top (user, 22 Dec).
+        main = js_function("publishMainHtml")
+        settings = js_function("publishSettingsHtml")
+        sections = dict(re.findall(r"(\w+): '(pb-h-\w+)'", js_const("PB_SECTIONS")))
+        self.assertEqual(set(sections), {"channel", "schedule", "details", "description"})
+        for section, heading in sections.items():
+            self.assertIn(f"setRow('{section}'", main)
+            self.assertIn(f'id="{heading}"', settings)
+        self.assertIn("pbOpenSettings(b.dataset.section)", js_function("wirePublish"))
+        self.assertIn("pbShowSection(section)", js_function("pbOpenSettings"))
+        self.assertIn("scrollIntoView({ block: 'start' })", js_function("pbShowSection"))
+
+    def test_the_way_back_stays_in_view_and_returns_to_where_publish_was(self):
+        self.assertIn('<div class="pb-backbar"><button type="button" class="pb-back" data-pb="back">',
+                      js_function("publishSettingsHtml"))
+        css = (Path(web_ui.__file__).parent / "static" / "app.css").read_text(encoding="utf-8")
+        bar = css[css.index(".pb-backbar {"):]
+        self.assertIn("position: sticky; top: var(--app-head, 0px);", bar[:bar.index("}")])
+        self.assertIn("setProperty('--app-head'", SOURCE)
+        self.assertIn("publishPage.mainScroll = window.scrollY", js_function("pbOpenSettings"))
+        self.assertIn("window.scrollTo(0, publishPage.mainScroll || 0)", js_function("pbBack"))
+
     def test_reconnect_from_the_header_opens_the_settings(self):
         self.assertIn("state.connectOnLoad || publishPage.error", js_function("loadUploadTab"))
         self.assertIn("publishPage.view = 'settings'", js_function("startConnectProjectChannel"))
