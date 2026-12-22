@@ -153,7 +153,9 @@ class WorkflowBoxTest(unittest.TestCase):
     def test_pictures_are_laid_out_compactly(self):
         self.assertIn('<div class="mf-wf-body mf-wf-${type}">', PAGE)
         self.assertIn("#tale-page .mf-wf-fml { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr))", CSS)
-        self.assertIn("height: 120px !important", CSS)
+        # v1.13.13: each picture fills its column; on a phone the three
+        # stay in one row and one frame's settings show below them.
+        self.assertIn("#tale-page .mf-wf-body .mf-pic { width: 100%; }", CSS)
 
 
 class RenderingFromTalesTest(unittest.TestCase):

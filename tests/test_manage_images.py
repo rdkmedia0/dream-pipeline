@@ -130,6 +130,20 @@ class ChosenPictureTest(SlotImageCase):
         self.assertEqual(self.shown("first"), b"rendered last")
         self.assertEqual(sorted(p.name for p in self.folder.glob("*.png")), ["1.png", "2.png", "3.png"])
 
+    def test_a_swap_takes_the_previous_pictures_along(self):
+        # v1.13.13: the arrows on a picture swap it with the frame beside
+        # it, and Use on a previous picture should bring back what was in
+        # that frame, so the previous pictures move with it.
+        self.rendered_folder()
+        old = self.folder / "old_first.png"
+        old.write_bytes(b"older first")
+        ds.keep_earlier_picture(NUMBER, "first", old)
+        self.assertTrue(ds.rename_slot_image(NUMBER, "fml2v", "first", "middle"))
+        self.assertEqual([p.read_bytes() for p in ds._earlier_files(NUMBER, "middle")], [b"older first"])
+        self.assertEqual(ds._earlier_files(NUMBER, "first"), [])
+        self.assertTrue(ds.rename_slot_image(NUMBER, "fml2v", "middle", "first"))
+        self.assertEqual([p.read_bytes() for p in ds._earlier_files(NUMBER, "first")], [b"older first"])
+
 
 class GenerateNowTest(SlotImageCase):
     def setUp(self):

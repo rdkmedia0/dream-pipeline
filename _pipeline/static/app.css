@@ -870,12 +870,59 @@ pre {
 .mf-picture-head { display: flex; align-items: center; justify-content: space-between; gap: 0.4rem; }
 .mf-picture-head > button { flex: none; padding: 0 0.45rem; }
 button.badge { border: none; min-height: 0; line-height: inherit; cursor: pointer; }
-/* The Generate tick under each picture: the box at its own size with
-   its label beside it, not stretched to the column like other inputs. */
-.mf-slot .mf-gen-tick, .mf-slot .mf-write-tick { width: auto; display: inline-block; flex: none; margin: 0; }
-/* Generate and Write prompt side by side, wrapping on a narrow column. */
-.mf-ticks { display: flex; flex-wrap: wrap; justify-content: center; gap: 0 0.9rem; }
-.mf-slot .mf-ref-tick { width: auto; display: inline-block; flex: none; margin: 0; }
+/* A frame (v1.13.13): its picture with the buttons on it, previous
+   images top left, remove top right and swap arrows at the bottom
+   corners; under it the chips, the prompt, the weight and the file. */
+.mf-frame-name { display: flex; flex-direction: column; align-items: center; gap: 2px; font-size: 12px; font-weight: 600; text-align: center; }
+.mf-by { font-size: 11px; font-weight: 400; color: var(--muted-fg); }
+.mf-by:empty { display: none; }
+.mf-pic { position: relative; width: 96px; aspect-ratio: 9 / 16; border-radius: 8px; overflow: hidden; background: var(--border-soft); cursor: zoom-in; }
+.mf-pic > img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.mf-pic-empty { cursor: default; border: 1px dashed var(--border); display: flex; align-items: center; justify-content: center; text-align: center; padding: 8px; box-sizing: border-box; }
+.mf-pic-status { font-size: 12px; color: var(--muted-fg); }
+.mf-pic-btn {
+  position: absolute; display: inline-flex; align-items: center; justify-content: center; gap: 3px;
+  width: 32px; height: 32px; min-height: 0; padding: 0; border: 0; border-radius: 999px;
+  background: rgba(0, 0, 0, 0.55); color: #fff; font-size: 12px; cursor: pointer;
+  transition: transform 160ms cubic-bezier(0.23, 1, 0.32, 1), background-color 160ms ease;
+}
+.mf-pic-btn:active { transform: scale(0.94); }
+@media (hover: hover) and (pointer: fine) { .mf-pic-btn:hover { background: rgba(0, 0, 0, 0.78); } }
+.mf-pic-hist { top: 6px; left: 6px; width: auto; height: 28px; padding: 0 9px 0 7px; }
+.mf-pic-del { top: 6px; right: 6px; }
+.mf-pic-left { bottom: 6px; left: 6px; }
+.mf-pic-right { bottom: 6px; right: 6px; }
+.mf-pic-marks { position: absolute; top: 42px; left: 50%; transform: translateX(-50%); display: flex; gap: 4px; pointer-events: none; }
+.mf-pic-marks > i { display: none; align-items: center; justify-content: center; width: 22px; height: 22px; border-radius: 999px; background: var(--accent); color: var(--accent-fg); }
+.mf-slot:has(.mf-gen-tick:checked) .mf-mark-draw,
+.mf-slot:has(.mf-write-tick:checked) .mf-mark-write { display: inline-flex; }
+.mf-pic-ref { display: none; position: absolute; left: 50%; bottom: 46px; transform: translateX(-50%); padding: 2px 8px; border-radius: 999px; background: var(--accent); color: var(--accent-fg); font-size: 11px; white-space: nowrap; pointer-events: none; }
+.mf-slot:has(.mf-ref-tick:checked) .mf-pic-ref { display: block; }
+.mf-ctl { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.mf-ctl-head { display: none; }
+.mf-ctl-row { display: flex; flex-wrap: wrap; gap: 8px; }
+.mf-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+/* Draw, Write prompt and Reference: checkboxes underneath, so the
+   code that reads them is unchanged, shown as chips that are easy to hit. */
+.mf-chip {
+  position: relative; display: inline-flex; align-items: center; gap: 5px; min-height: 36px; padding: 0 12px;
+  border: 1px solid var(--border); border-radius: 999px; font-size: 12px; color: var(--muted-fg);
+  cursor: pointer; user-select: none; -webkit-user-select: none;
+  transition: background-color 160ms ease, color 160ms ease, border-color 160ms ease, transform 160ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+.mf-chip:active { transform: scale(0.97); }
+.mf-slot .mf-chip > input, .mf-slot .mf-file-btn > input { position: absolute; width: 1px; height: 1px; margin: 0; padding: 0; opacity: 0; pointer-events: none; }
+.mf-chip:has(> input:checked) { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); }
+.mf-chip:has(> input:focus-visible), .mf-file-btn:has(> input:focus-visible) { box-shadow: 0 0 0 3px var(--accent-soft); border-color: var(--accent); }
+.mf-ctl textarea.mf-slot-prompt { height: 3.4rem; min-height: 3.4rem; font-size: 13px; line-height: 1.4; resize: vertical; }
+.mf-ctl textarea.mf-slot-prompt:focus { height: 8rem; }
+.mf-weight { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted-fg); }
+.mf-slot .mf-weight input[type="range"] { flex: 1; width: auto; min-width: 0; min-height: 32px; padding: 0; border: 0; background: none; box-shadow: none; accent-color: var(--accent); }
+.mf-weight output { min-width: 2.2em; text-align: right; font-variant-numeric: tabular-nums; color: var(--fg); }
+.mf-file-btn {
+  position: relative; display: inline-flex; align-items: center; gap: 6px; min-height: 36px; padding: 0 12px;
+  border: 1px solid var(--border); border-radius: var(--radius-sm); font-size: 12px; cursor: pointer;
+}
 
 /* subtle themed scrollbars (webkit only -- harmless no-op elsewhere) */
 ::-webkit-scrollbar { width: 10px; height: 10px; }
@@ -1474,51 +1521,49 @@ body.new-shell:not(.chat-open) .sidebar { display: none; }
   #tale-page .mf-sc-toggle { min-height: 40px; }
 }
 
-/* The Workflow box's pictures (v1.7.0), sized like the boxes around it.
-   Manage's slot form stacked three tall prompt boxes, file pickers and
-   weights, so this box ran past 1000px. Here a frame is its picture as a
-   120px-high thumbnail (or one dashed line saying none is drawn yet), a
-   short prompt, then the small controls. Wide: first, middle and last side
-   by side. Narrow: one frame under the other, picture beside its prompt. */
-#tale-page .mf-wf-body .mf-slot,
-#tale-page .mf-wf-body .mf-slot:has(> img) { display: flex; flex-direction: column; gap: 6px; min-width: 0; margin: 0; padding: 0; border: 0; }
-#tale-page .mf-wf-body .mf-slot > .muted:first-child { font-size: 12px; font-weight: 650; text-transform: capitalize; letter-spacing: 0.02em; }
-#tale-page .mf-wf-body .mf-slot > img { width: auto !important; height: 120px !important; max-width: 100%; align-self: flex-start; border-radius: 8px !important; object-fit: cover; }
-#tale-page .mf-wf-body .mf-slot > div.text-xs.muted:not(.mf-picture-head) {
-  display: flex; align-items: center; min-height: 36px; padding: 4px 10px; box-sizing: border-box;
-  border: 1px dashed var(--border); border-radius: 8px; background: var(--border-soft); font-size: 12px;
-}
-#tale-page .mf-wf-body .mf-slot textarea.mf-slot-prompt { min-height: 4.5rem; font-size: 13px; line-height: 1.4; resize: vertical; }
-#tale-page .mf-wf-body .mf-slot input[type="file"] { width: 100%; max-width: 100%; font-size: 12px; }
-#tale-page .mf-wf-body .mf-slot .text-xs { font-size: 12px; }
-#tale-page .mf-wf-body .mf-slot .text-xs input[type="number"] { min-height: 32px; }
+/* The Workflow box's frames (v1.13.13). Wide: F, M and L side by side,
+   each its picture at full column width, then its settings. Narrow: the
+   three pictures stay in one row, so the swap arrows still point at the
+   frame they swap with, and only the tapped frame's settings show below
+   them (selectSlot). */
+#tale-page .mf-wf-body .mf-slot { display: flex; flex-direction: column; gap: 8px; min-width: 0; margin: 0; padding: 0; border: 0; }
+#tale-page .mf-wf-body .mf-pic { width: 100%; }
 #tale-page .mf-wf-body > button { margin: 0; min-height: 40px; }
-#tale-page .mf-wf-fml { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+#tale-page .mf-wf-fml { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px 12px; }
 #tale-page .mf-wf-fml > button { grid-column: 1 / -1; }
 #tale-page .mf-wf-fml > button:not(.mf-generate-ticked-btn) { order: 2; }   /* Remove all pictures: last, not first */
 #tale-page .mf-wf-i2v { display: flex; flex-direction: column; gap: 10px; }
-/* A frame with a picture: the picture left, everything else beside it. */
-#tale-page .mf-wf-i2v .mf-slot:has(> img) { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 6px 12px; align-items: start; align-content: start; }
-#tale-page .mf-wf-i2v .mf-slot:has(> img) > * { grid-column: 2; }
-#tale-page .mf-wf-i2v .mf-slot:has(> img) > img { grid-column: 1; grid-row: 1 / span 12; }
+#tale-page .mf-wf-i2v .mf-slot { display: grid; grid-template-columns: minmax(120px, 200px) minmax(0, 1fr); gap: 8px 16px; align-items: start; }
+#tale-page .mf-wf-i2v .mf-frame-name { display: none; }
 @container (width <= 720px) {
-  /* One frame under the other, each packed into four lines: name and its
-     Generate tick, the picture or status, the prompt, weight and file. */
-  #tale-page .mf-wf-fml { grid-template-columns: minmax(0, 1fr); gap: 14px; }
-  #tale-page .mf-wf-fml .mf-slot,
-  #tale-page .mf-wf-fml .mf-slot:has(> img) { flex-flow: row wrap; align-items: center; gap: 8px 12px; padding-top: 12px; border-top: 1px solid var(--border-soft); }
-  #tale-page .mf-wf-fml .mf-slot:first-of-type { padding-top: 0; border-top: 0; }
-  #tale-page .mf-wf-fml .mf-slot > * { flex: 1 1 100%; min-width: 0; order: 3; }
-  #tale-page .mf-wf-fml .mf-slot > .muted:first-child { flex: 1 1 auto; order: 0; }
-  #tale-page .mf-wf-fml .mf-slot > .mf-ticks { flex: 0 0 auto; order: 1; }
-  #tale-page .mf-wf-fml .mf-slot > .mf-ticks > label { min-height: 40px; }
-  #tale-page .mf-wf-fml .mf-slot > img,
-  #tale-page .mf-wf-fml .mf-slot > div.text-xs.muted:not(.mf-picture-head),
-  #tale-page .mf-wf-fml .mf-slot > .mf-picture-head { order: 2; }
-  #tale-page .mf-wf-fml .mf-slot textarea.mf-slot-prompt { min-height: 3.5rem; }
-  #tale-page .mf-wf-fml .mf-slot > img { flex: 0 0 auto; height: 96px !important; }
-  #tale-page .mf-wf-fml .mf-slot > .text-xs:has(> input[type="number"]) { flex: 0 0 auto; margin: 0; }
-  #tale-page .mf-wf-fml .mf-slot > input[type="file"] { flex: 1 1 0; }
+  #tale-page .mf-wf-fml { gap: 6px 8px; }
+  #tale-page .mf-wf-fml .mf-slot { display: contents; }
+  #tale-page .mf-wf-fml .mf-slot[data-slot="first"] > * { grid-column: 1; }
+  #tale-page .mf-wf-fml .mf-slot[data-slot="middle"] > * { grid-column: 2; }
+  #tale-page .mf-wf-fml .mf-slot[data-slot="last"] > * { grid-column: 3; }
+  #tale-page .mf-wf-fml .mf-slot > .mf-frame-name { grid-row: 1; }
+  #tale-page .mf-wf-fml .mf-slot > .mf-frame-name .mf-by { display: none; }
+  #tale-page .mf-wf-fml .mf-slot > .mf-pic { grid-row: 2; cursor: pointer; }
+  #tale-page .mf-wf-fml .mf-slot.mf-sel > .mf-pic { outline: 2px solid var(--accent); outline-offset: 2px; }
+  #tale-page .mf-wf-fml .mf-slot.mf-sel > .mf-frame-name { color: var(--accent); }
+  #tale-page .mf-wf-fml .mf-slot > .mf-ctl {
+    grid-row: 3; grid-column: 1 / -1; display: none; margin-top: 10px; padding: 12px;
+    border: 1px solid var(--border); border-radius: 12px;
+  }
+  #tale-page .mf-wf-fml .mf-slot.mf-sel > .mf-ctl { display: flex; }
+  #tale-page .mf-wf-fml .mf-ctl-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; font-size: 13px; }
+  #tale-page .mf-wf-fml .mf-ctl-head > span { font-size: 11px; color: var(--muted-fg); }
+  #tale-page .mf-wf-fml .mf-chip { flex: 1 1 auto; justify-content: center; padding: 0 8px; white-space: nowrap; }
+  #tale-page .mf-wf-fml .mf-pic-btn { width: 28px; height: 28px; }
+  #tale-page .mf-wf-fml .mf-pic-hist { top: 4px; left: 4px; width: auto; height: 24px; padding: 0 7px 0 5px; }
+  #tale-page .mf-wf-fml .mf-pic-del { top: 4px; right: 4px; }
+  #tale-page .mf-wf-fml .mf-pic-left { bottom: 4px; left: 4px; }
+  #tale-page .mf-wf-fml .mf-pic-right { bottom: 4px; right: 4px; }
+  #tale-page .mf-wf-fml .mf-pic-marks { top: 34px; }
+  #tale-page .mf-wf-fml .mf-pic-ref { bottom: 38px; }
+  #tale-page .mf-wf-fml > .mf-generate-ticked-btn { grid-row: 4; margin-top: 4px; }
+  #tale-page .mf-wf-fml > button:not(.mf-generate-ticked-btn) { grid-row: 5; }
+  #tale-page .mf-wf-i2v .mf-slot { grid-template-columns: 120px minmax(0, 1fr); gap: 8px 12px; }
 }
 
 /* Field help (v1.7.0): a "?" at the end of each field's label, which a

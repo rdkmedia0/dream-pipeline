@@ -2264,6 +2264,18 @@ def rename_slot_image(number, workflow, from_slot, to_slot):
         tmp.rename(tmp.with_name(f"{from_stem}{dst.suffix}"))
     else:
         src.rename(src.with_name(f"{to_stem}{src.suffix}"))
+    # Each picture takes its previous images with it (v1.13.13, the swap
+    # arrows): they are earlier tries at that picture, so Use on one
+    # should bring back what was in this frame, not the other one.
+    here, there = _earlier_dir(number, from_slot), _earlier_dir(number, to_slot)
+    if here.is_dir() or there.is_dir():
+        parked = here.with_name("_swap_tmp")
+        if here.is_dir():
+            here.rename(parked)
+        if there.is_dir():
+            there.rename(here)
+        if parked.is_dir():
+            parked.rename(there)
     # The moved (and, if swapped, the displaced) file(s) may now sit at a
     # DIFFERENT path than whatever the spec's fml2v_*_image fields say --
     # clear them so the next render/rework re-derives them fresh from

@@ -107,7 +107,7 @@ class WritePromptsTest(_Case):
         # prompts and Write prompt. Add another tick box next to Generate F,
         # M, L for Write Prompt." Generate now writes the ticked ones first.
         self.assertIn('("POST", "/api/manage/draft-keyframe-prompts"): h_draft_keyframe_prompts', PAGE)
-        self.assertIn('<input type="checkbox" class="mf-write-tick" data-slot="${slot}"> Write prompt', PAGE)
+        self.assertIn("chip('mf-write-tick', 'write', 'Write prompt',", PAGE)
         self.assertIn("async function writeSlotPrompts(number, slots)", PAGE)
         self.assertIn("const ok = await writeSlotPrompts(number, toWrite);", PAGE)
         self.assertIn("if (write && !await writeSlotPrompts(number, [slot])) return;", PAGE)
@@ -117,7 +117,8 @@ class WritePromptsTest(_Case):
 
     def test_previous_image(self):
         # The user: "Earlier (1) should be previous image".
-        self.assertIn("${picture.earlier > 1 ? `Previous images (${picture.earlier})` : 'Previous image'}", PAGE)
+        # v1.13.13: a history badge on the picture, with the count.
+        self.assertIn("corner('mf-pic-hist', 'history', `Previous images, ${picture.earlier}`", PAGE)
         self.assertNotIn("under Earlier", PAGE)
 
 
@@ -132,7 +133,7 @@ class WorkflowHowTest(unittest.TestCase):
         self.assertIn("'Three key frames guide the video: First (F), Middle (M) and Last (L). '", PAGE)
         self.assertIn("'Weight sets how closely the video matches each picture. '", PAGE)
         self.assertIn('<p class="mf-wf-none mf-wf-how muted">${WORKFLOW_HOW[type]}</p>', PAGE)
-        self.assertIn('aria-label="Weight: how closely the video keeps to this picture, 0 to 1"', PAGE)
+        self.assertIn('aria-label="Weight: how closely the video matches this picture, 0 to 1"', PAGE)
 
 
 class OneGenerateTest(unittest.TestCase):
@@ -214,8 +215,8 @@ class StartFromTest(_Case):
         self.assertEqual(ds.resolve_slot_image_lenient(NUMBER, "fml2v", "last").read_bytes(), b"new L")
 
     def test_the_page(self):
-        self.assertIn('<input type="checkbox" class="mf-ref-tick" data-slot="${slot}"', PAGE)
-        self.assertIn("> Reference image", PAGE)
+        self.assertIn("chip('mf-ref-tick', 'pin', 'Reference',", PAGE)
+        self.assertIn('<input type="checkbox" class="${cls}" data-slot="${slot}"${attrs}>', PAGE)
         self.assertIn("el.checked = on && el.dataset.slot === slot;", PAGE)       # one at a time
         self.assertIn("if (ref) return ref === slot ? 'own' : ref;", PAGE)
         self.assertIn("return 'first';", PAGE)
@@ -255,3 +256,35 @@ class PreviousImageButtonsTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FrameButtonsTest(unittest.TestCase):
+    """The user (22 December): "instead of use as. we could have an arrow on
+    the image ... to move the images left or right", "Previous image button
+    could also appear on the image as an icon for history and a number",
+    "the X to delete could be an X or trash can top right of each image"."""
+
+    def test_the_picture_carries_its_buttons(self):
+        self.assertNotIn("Use as...</option>", PAGE)
+        self.assertIn("corner('mf-pic-del', 'trash', 'Remove this picture',", PAGE)
+        self.assertIn("`Swap with ${SLOT_LETTER[to]}`", PAGE)
+        self.assertIn("renameSlotImage(${number}, '${workflow}', '${slot}', '${to}')", PAGE)
+        # F has no left arrow and L no right one: there is nothing there.
+        self.assertIn("const to = FML2V_SLOTS[at + dir];", PAGE)
+        self.assertIn("return fml && hasImage && to", PAGE)
+        # The Reference is a picture, so a swap takes it along.
+        self.assertIn("state.refSlot[number] = ref === fromSlot ? toSlot : fromSlot;", PAGE)
+
+    def test_chips_are_still_the_ticks_generate_now_reads(self):
+        self.assertIn("chip('mf-gen-tick', 'draw', 'Draw',", PAGE)
+        self.assertIn("const ticked = tickedOf('mf-gen-tick');", PAGE)
+        self.assertIn('<input type="range" min="0" max="1" step="0.05"', PAGE)
+        self.assertNotIn('<input type="number" min="0" max="1" step="0.05"', PAGE)
+
+    def test_a_phone_shows_one_frames_settings(self):
+        self.assertIn("function selectSlot(number, slot)", PAGE)
+        self.assertIn("getComputedStyle(slotEl).display === 'contents'", PAGE)
+        css = (Path(web_ui.__file__).parent / "static" / "app.css").read_text(encoding="utf-8")
+        self.assertIn("#tale-page .mf-wf-fml .mf-slot { display: contents; }", css)
+        self.assertIn("#tale-page .mf-wf-fml .mf-slot.mf-sel > .mf-ctl { display: flex; }", css)
+

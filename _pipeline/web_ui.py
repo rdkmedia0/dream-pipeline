@@ -3206,7 +3206,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.13.12</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.13.13</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
@@ -9753,7 +9753,7 @@ function manageSlotsInnerHtml(row, type) {
   // are ticked under their pictures -- see generateTickedKeyframes.
   const generateBtn = `<button type="button" class="text-xs w-full mt-3 mf-generate-ticked-btn"
        onclick="generateTickedKeyframes(${row.number})"
-       title="Writes the ticked prompts, then draws the ticked frames, F first. Asks before it starts.">
+       title="Writes the prompts and draws the frames you switched on, F first. Asks before it starts.">
        Generate now
      </button>`;
   return deleteAllBtn + ['first', 'middle', 'last'].map(slot =>
@@ -9797,100 +9797,146 @@ function slotBaseFor(number, row, slot) {
   return 'first';
 }
 
+// Small line icons for a frame's corner buttons and its chips.
+const MF_ICON = {
+  history: '<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l3 2"/>',
+  trash: '<path d="M4 7h16"/><path d="M10 11v6M14 11v6"/><path d="M6 7l1 13h10l1-13"/><path d="M9 7V4h6v3"/>',
+  left: '<path d="m15 6-6 6 6 6"/>',
+  right: '<path d="m9 6 6 6-6 6"/>',
+  draw: '<path d="M12 3l1.8 4.7 4.7 1.8-4.7 1.8L12 16l-1.8-4.7-4.7-1.8 4.7-1.8z"/><path d="M19 15l.8 2.2 2.2.8-2.2.8L19 21l-.8-2.2-2.2-.8 2.2-.8z"/>',
+  write: '<path d="M4 20h4L19 9l-4-4L4 16z"/><path d="m13.5 6.5 4 4"/>',
+  pin: '<path d="M9 4h6l-1 5 3 3v2H7v-2l3-3z"/><path d="M12 14v6"/>',
+  upload: '<path d="M12 16V4"/><path d="m7 9 5-5 5 5"/><path d="M5 20h14"/>',
+};
+const mfIcon = (key, size = 16) => `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${MF_ICON[key]}</svg>`;
+const fmtWeight = v => (v === '' || v === undefined || v === null) ? '' : String(Math.round(Number(v) * 100) / 100);
+
+// On a phone the three pictures sit in one row and only one frame's
+// settings show below them (v1.13.13, the user's mock-up choice): which
+// one is kept per Tale while the page is open. F until another is tapped.
+function selectedSlotOf(number) { return (state.selSlot || {})[number] || 'first'; }
+function selectSlot(number, slot) {
+  state.selSlot = state.selSlot || {};
+  state.selSlot[number] = slot;
+  document.querySelectorAll(`tr[data-number="${number}"] .mf-slot`).forEach(el => {
+    el.classList.toggle('mf-sel', el.dataset.slot === slot);
+  });
+}
+// A tap on a picture: on a phone it first shows that frame's settings;
+// otherwise (or once shown) it opens the picture large.
+function slotPictureClick(number, slot, el) {
+  const slotEl = el.closest('.mf-slot');
+  if (getComputedStyle(slotEl).display === 'contents' && !slotEl.classList.contains('mf-sel')) {
+    selectSlot(number, slot);
+    return;
+  }
+  const img = el.querySelector('img');
+  if (img) enlargeSlotImage(img.src);
+}
+
+// One frame (v1.13.13, the user: "instead of use as. we could have an
+// arrow on the image ... Previous image button could also appear on the
+// image as an icon ... the X to delete could be an X or trash can top
+// right of each image"). The picture carries its own buttons: previous
+// images top left, remove top right, and arrows at the bottom corners
+// that swap it with the frame beside it (rename_slot_image, which never
+// overwrites). Under it: Draw, Write prompt and Reference as chips (still
+// checkboxes, so Generate now reads them as before), the prompt, the
+// weight as a slider and Choose a file.
 function manageSlotHtml(number, workflow, slot, hasImage, promptValue, promptField, guideStrength, picture = {}) {
-  // Weight (2026-08-12): fml2v_guide_strengths exposed per-slot -- how
-  // strongly this keyframe anchors the video's motion at that point.
-  // Middle tends to need a lower value than boundary slots (first/last)
-  // to avoid the video "freezing" on that pose -- see the guide-strength
-  // investigation notes. Always shown (falls back to the workflow's own
-  // baked-in defaults via get_manage_row) so there's something real to
-  // edit even before a spec has ever set this field.
-  const weightInput = workflow === 'fml2v'
-    ? `<div class="text-xs mt-2" title="How closely the video keeps to this picture, 0 to 1">weight
-         <input type="number" min="0" max="1" step="0.05" value="${guideStrength}" style="width:5.5em;font-size:1em"
-                aria-label="Weight: how closely the video keeps to this picture, 0 to 1"
-                onchange="saveGuideStrength(${number}, '${slot}', this.value)">
-       </div>`
-    : '';
-  // "Use as..." reassignment (2026-08-12): swaps this slot's image with
-  // another fml2v slot's -- e.g. an already-generated 'middle' pose that
-  // happens to match the new story's 'first' beat, reused instead of
-  // spending a fresh AI image generation on a pose that already exists.
-  // Swaps (never overwrites) so it can't destroy the target's image; only
-  // offered for fml2v, and only once there's actually an image here to
-  // reassign.
-  const reassign = (hasImage && workflow === 'fml2v')
-    ? `<select class="text-xs mt-2 w-full" onchange="if(this.value){renameSlotImage(${number},'${workflow}','${slot}',this.value);this.value='';}">
-         <option value="">Use as...</option>
-         ${FML2V_SLOTS.filter(s => s !== slot).map(s => `<option value="${s}">${s}</option>`).join('')}
-       </select>`
-    : '';
+  const fml = workflow === 'fml2v';
+  const row = (state.manageRows || []).find(r => r.number === number);
   const info = picture.info || {};
   // info.note: a picture the checks had doubts about, but the best there was.
   const doubt = info.note ? ` <button type="button" class="badge badge-warn" title="${esc(info.note)}">look closely</button>` : '';
-  const thumb = hasImage
-    ? `<div class="mf-picture-head text-xs muted"><span>${pictureBy(info)}${doubt}</span>
-         <button type="button" aria-label="Remove this picture" title="Takes this picture out. The next render draws a new one; this one is kept as a previous image."
-                 onclick="deleteSlotImage(${number}, '${slot}')">&times;</button>
-       </div>
-       <img src="/slot-image/${encodeURIComponent(state.project)}/${number}/${workflow}/${slot}?t=${Date.now()}" alt="${SLOT_NAME[slot]}" style="width:48px;height:48px;object-fit:cover;border-radius:4px;display:block;cursor:zoom-in" onclick="enlargeSlotImage(this.src)" title="Click to enlarge">
-       ${reassign}`
-    : `<div class="text-xs muted">${(promptValue || '').trim() ? `The next render draws it with ${picture.service === 'gemini' ? 'Gemini (billed)' : 'ComfyUI'}` : 'No picture yet'}</div>`;
-  const earlierBtn = picture.earlier
-    ? `<button type="button" class="text-xs w-full" onclick="openEarlierPictures(${number}, '${slot}')"
-         title="The pictures this slot had before, next to the one in use">${picture.earlier > 1 ? `Previous images (${picture.earlier})` : 'Previous image'}</button>`
+  const name = fml ? `${{ first: 'First', middle: 'Middle', last: 'Last' }[slot]} (${SLOT_LETTER[slot]})` : 'Picture';
+  const by = hasImage ? pictureBy(info) : '';
+  const corner = (cls, icon, label, title, onclick, extra = '') =>
+    `<button type="button" class="mf-pic-btn ${cls}" aria-label="${label}" title="${title}"
+       onclick="event.stopPropagation(); ${onclick}">${mfIcon(icon)}${extra}</button>`;
+  const at = FML2V_SLOTS.indexOf(slot);
+  const swap = dir => {
+    const to = FML2V_SLOTS[at + dir];
+    return fml && hasImage && to
+      ? corner(dir < 0 ? 'mf-pic-left' : 'mf-pic-right', dir < 0 ? 'left' : 'right', `Swap with ${SLOT_LETTER[to]}`,
+          `Swaps this picture with ${SLOT_LETTER[to]}, previous images too`,
+          `renameSlotImage(${number}, '${workflow}', '${slot}', '${to}')`)
+      : '';
+  };
+  const history = picture.earlier
+    ? corner('mf-pic-hist', 'history', `Previous images, ${picture.earlier}`, 'The pictures this frame had before',
+        `openEarlierPictures(${number}, '${slot}')`, `<span>${picture.earlier}</span>`)
     : '';
-  // The prompt textarea ALWAYS exists in the DOM, even when an image
-  // already satisfies this slot -- if it only rendered in the "no image
-  // yet" case, ticking K on a row that already had an image would have
-  // nowhere to put the freshly-composed text (setSlotPromptValue
-  // silently no-ops if the textarea isn't there). Collapsed behind
-  // a <details> disclosure when an image is already showing, so the
-  // thumbnail stays the visual default without permanently eating
-  // column space.
-  const promptField_html = `<textarea class="mf-slot-prompt" data-field="${promptField}" rows="2" placeholder="${slot} prompt">${esc(promptValue)}</textarea>`;
-  const promptSection = hasImage
-    ? `<details class="mt-2"><summary class="text-xs pointer">Edit prompt</summary>${promptField_html}</details>`
-    : promptField_html;
-  // Online photo was here until v1.13.5: Generate now already draws F
-  // with whatever Settings (or the Tale) says, Gemini included, and says
-  // which before it starts, so the user saw two buttons for one picture.
-  // Renders from the slot's own prompt via whichever service draws this
-  // frame (ds.picture_service). middle/last need the first frame as their
-  // I2I/image-edit base.
-  // fml2v: two ticks under the picture, Generate and Write prompt, used by
-  // the row's one "Generate now" button (manageSlotsHtml). i2v has a single
-  // slot, so it keeps its own button, with its own Write prompt tick.
-  const isRef = hasImage && workflow === 'fml2v' &&
-    refSlotOf(number, (state.manageRows || []).find(r => r.number === number)) === slot;
-  const refTick = hasImage && workflow === 'fml2v'
-    ? `<label class="text-xs row gap-2 items-center pointer" title="Every picture Generate now draws starts from this one">
-         <input type="checkbox" class="mf-ref-tick" data-slot="${slot}"${isRef ? ' checked' : ''}
-                onchange="setRefSlot(${number}, '${slot}', this.checked)"> Reference image
-       </label>` : '';
-  const writeTick = `<label class="text-xs row gap-2 items-center pointer" title="AI writes this prompt from the script first">
-         <input type="checkbox" class="mf-write-tick" data-slot="${slot}"> Write prompt
-       </label>`;
-  const generateBtn = workflow === 'fml2v'
-    ? `<div class="mf-ticks"><label class="text-xs row gap-2 items-center pointer" title="Tick, then press Generate now below the pictures">
-         <input type="checkbox" class="mf-gen-tick" data-slot="${slot}"> Generate ${SLOT_LETTER[slot]}
-       </label>${writeTick}${refTick}</div>`
-    : `<button type="button" class="text-xs w-full mt-2 mf-generate-keyframe-btn"
-         onclick="generateSlotKeyframeImage(${number}, '${slot}', '${workflowToType(workflow)}')"
-         title="Draws a new picture from the prompt now. It replaces this one, which is kept as a previous image.">
-         Generate new
-       </button>`;
-  const tick = workflow === 'fml2v' ? generateBtn : '';
+  const remove = hasImage
+    ? corner('mf-pic-del', 'trash', 'Remove this picture',
+        'Takes this picture out. The next render draws a new one; this one is kept as a previous image.',
+        `deleteSlotImage(${number}, '${slot}')`)
+    : '';
+  const status = (promptValue || '').trim()
+    ? `The next render draws it with ${picture.service === 'gemini' ? 'Gemini (billed)' : 'ComfyUI'}`
+    : 'No picture yet';
+  // The marks and the Reference tag show what is switched on without
+  // opening each frame (on a phone only one frame's chips are in view).
+  const marks = fml
+    ? `<span class="mf-pic-marks" aria-hidden="true"><i class="mf-mark-draw">${mfIcon('draw', 12)}</i><i class="mf-mark-write">${mfIcon('write', 12)}</i></span>
+       <span class="mf-pic-ref" aria-hidden="true">Reference</span>`
+    : '';
+  const pic = `<div class="mf-pic${hasImage ? '' : ' mf-pic-empty'}" onclick="slotPictureClick(${number}, '${slot}', this)">
+      ${hasImage
+        ? `<img src="/slot-image/${encodeURIComponent(state.project)}/${number}/${workflow}/${slot}?t=${Date.now()}" alt="${SLOT_NAME[slot]}">`
+        : `<span class="mf-pic-status">${status}</span>`}
+      ${history}${remove}${swap(-1)}${swap(1)}${marks}
+    </div>`;
+  const chip = (cls, icon, label, title, attrs = '') =>
+    `<label class="mf-chip" title="${title}"><input type="checkbox" class="${cls}" data-slot="${slot}"${attrs}>${mfIcon(icon, 15)}<span>${label}</span></label>`;
+  // "Reference image" (the user, 22 December): "if it is selected then all
+  // generations use that for the base, only one can be selected at a
+  // time" -- see setRefSlot. Only a frame with a picture can be it.
+  const isRef = hasImage && fml && refSlotOf(number, row) === slot;
+  const writeChip = chip('mf-write-tick', 'write', 'Write prompt', 'AI writes this prompt from the script first');
+  const chips = fml
+    ? chip('mf-gen-tick', 'draw', 'Draw', 'Draws this frame when you press Generate now') + writeChip +
+      (hasImage ? chip('mf-ref-tick', 'pin', 'Reference', 'Every picture Generate now draws starts from this one',
+        `${isRef ? ' checked' : ''} onchange="setRefSlot(${number}, '${slot}', this.checked)"`) : '')
+    : writeChip;
+  // The prompt box always exists, even with a picture: Write prompt fills
+  // it, and a render reads it. Two lines until it is tapped.
+  const prompt = `<textarea class="mf-slot-prompt" data-field="${promptField}" rows="2" aria-label="${name} prompt"
+       placeholder="What this frame shows">${esc(promptValue)}</textarea>`;
+  // Weight (2026-08-12): how strongly this frame anchors the video's
+  // motion. Middle tends to need less than F and L, or the video
+  // "freezes" on that pose. get_manage_row falls back to the workflow's
+  // own defaults, so there is always a real value to move.
+  const weight = fml
+    ? `<label class="mf-weight" title="How closely the video matches this picture, 0 to 1"><span>Weight</span>
+         <input type="range" min="0" max="1" step="0.05" value="${guideStrength}"
+                aria-label="Weight: how closely the video matches this picture, 0 to 1"
+                oninput="this.nextElementSibling.textContent = fmtWeight(this.value)"
+                onchange="saveGuideStrength(${number}, '${slot}', this.value)"><output>${fmtWeight(guideStrength)}</output>
+       </label>`
+    : '';
+  const file = `<label class="mf-file-btn" title="Choose a picture for this frame. It replaces the one in use, which is kept as a previous image.">
+       <input type="file" accept="image/*" onchange="uploadSlotImage(${number}, '${slot}', this)">${mfIcon('upload', 15)}<span>Choose a file</span>
+     </label>`;
+  // i2v has one frame, so it keeps its own button; fml2v frames are drawn
+  // by the one Generate now under all three (generateTickedKeyframes).
+  const generateNew = fml ? '' : `<button type="button" class="mf-generate-keyframe-btn"
+       onclick="generateSlotKeyframeImage(${number}, '${slot}', '${workflowToType(workflow)}')"
+       title="Draws a new picture from the prompt now. It replaces this one, which is kept as a previous image.">
+       Generate new
+     </button>`;
+  const sel = fml && selectedSlotOf(number) === slot;
   return `
-    <div class="mf-slot" data-slot="${slot}">
-      <div class="muted">${slot}${workflow === 'fml2v' ? ` (${SLOT_LETTER[slot]})` : ''}</div>
-      ${thumb}
-      ${earlierBtn}
-      ${tick}
-      ${promptSection}
-      ${weightInput}
-      <input type="file" accept="image/*" class="text-xxs" onchange="uploadSlotImage(${number}, '${slot}', this)" title="Choose a picture for this slot. It replaces the current one, which is kept as a previous image, and the next render uses it.">
-      ${workflow === 'fml2v' ? '' : `<div class="mf-ticks">${writeTick}</div>` + generateBtn}
+    <div class="mf-slot${sel ? ' mf-sel' : ''}" data-slot="${slot}">
+      <div class="mf-frame-name"><span>${name}</span><span class="mf-by">${by}${doubt}</span></div>
+      ${pic}
+      <div class="mf-ctl">
+        ${fml ? `<div class="mf-ctl-head"><b>${name}</b><span>${by}${doubt}</span></div>` : ''}
+        <div class="mf-chips">${chips}</div>
+        ${prompt}
+        ${weight}
+        <div class="mf-ctl-row">${file}${generateNew}</div>
+      </div>
     </div>`;
 }
 
@@ -10066,6 +10112,13 @@ async function askAboutPictures(rows, when = 'the next render draws') {
 async function renameSlotImage(number, workflow, fromSlot, toSlot) {
   try {
     await api('POST', '/api/manage/rename-image', { project: state.project, number, workflow, from_slot: fromSlot, to_slot: toSlot });
+    if ((state.selSlot || {})[number] === fromSlot || (!(state.selSlot || {})[number] && fromSlot === 'first')) {
+      state.selSlot = state.selSlot || {};
+      state.selSlot[number] = toSlot;
+    }
+    // The Reference is a picture, so it moves with it.
+    const ref = (state.refSlot || {})[number];
+    if (ref === fromSlot || ref === toSlot) state.refSlot[number] = ref === fromSlot ? toSlot : fromSlot;
     const data = await api('GET', `/api/manage-rows?project=${encodeURIComponent(state.project)}&numbers=${number}`);
     const idx = state.manageRows.findIndex(r => r.number === number);
     if (idx >= 0) state.manageRows[idx] = data.rows[0];
@@ -10084,7 +10137,7 @@ async function generateSlotKeyframeImage(number, slot, type) {
   const liveTextarea = tr.querySelector(`.mf-slot[data-slot="${slot}"] .mf-slot-prompt`);
   const write = !!tr.querySelector(`.mf-slot[data-slot="${slot}"] .mf-write-tick:checked`);
   if (!write && !(liveTextarea && liveTextarea.value.trim())) {
-    alert(`Type a prompt for the ${slot} slot first, or tick Write prompt.`); return;
+    alert('Type a prompt for the picture first, or switch on Write prompt.'); return;
   }
   const row = (state.manageRows || []).find(r => r.number === number);
   const base = slotBaseFor(number, row, slot);
@@ -10178,13 +10231,13 @@ async function generateTickedKeyframes(number) {
   const tickedOf = cls => new Set([...tr.querySelectorAll(`.${cls}:checked`)].map(el => el.dataset.slot));
   const ticked = tickedOf('mf-gen-tick');
   const toWrite = FML2V_SLOTS.filter(s => tickedOf('mf-write-tick').has(s));
-  if (!ticked.size && !toWrite.length) { alert('Tick Generate or Write prompt under F, M or L first.'); return; }
+  if (!ticked.size && !toWrite.length) { alert('Switch on Draw or Write prompt for F, M or L first.'); return; }
   // A blocker, not something to fix silently (the human's rule): with no
   // F picture and F not ticked, nothing runs until they tick F too or
   // generate F on its own first.
   if (ticked.size && !ticked.has('first') && !slotHasPicture(row, 'first')) {
     await noticeModal('You must first generate the F frame.\n\n' +
-      'Close this, then tick Generate F as well, or generate F on its own first.');
+      'Close this, then switch on Draw for F as well, or draw F on its own first.');
     return;
   }
   const lines = [];
@@ -10195,7 +10248,7 @@ async function generateTickedKeyframes(number) {
   };
   for (const slot of slots) {
     if (!toWrite.includes(slot) && !promptOf(slot)) {
-      alert(`Type a prompt for ${SLOT_LETTER[slot]} first (under its picture: Edit prompt), or tick its Write prompt.`);
+      alert(`Type a prompt for ${SLOT_LETTER[slot]} first (in the box under its picture), or switch on its Write prompt.`);
       return;
     }
   }
