@@ -49,18 +49,10 @@ class PremiseFixture(unittest.TestCase):
             "creative_model": "none", "vision_model": "none"}), encoding="utf-8")
         ds.resolve_project_globals(PROJECT)
         ds.save_creative_fields(PROJECT, self.genre, "Dreamcore aesthetic", "Cinematic surrealism",
-                                24, "512x896", self.directive, ds.default_spec_prompt_template())
+                                24, "512x896", self.directive)
         (self.data / "concepts.md").write_text(
             'Tale #4: The Endless Staircase — A sleeper climbs stairs that never end. "One more floor."\n',
             encoding="utf-8")
-        # One approved video, so the "match the approved examples" text is sent too.
-        self._examples = ds.reviewed_spec_examples
-        ds.reviewed_spec_examples = lambda limit=3: [
-            {"title": "The Silent Exam", "premise": "A dreamer sits an exam with no questions.",
-             "positive_prompt": "[Scene Setup]: An empty exam hall."}]
-
-    def tearDown(self):
-        ds.reviewed_spec_examples = self._examples
 
     def requests(self):
         """Every script request the tool can send for #4, as text."""
@@ -69,8 +61,8 @@ class PremiseFixture(unittest.TestCase):
             "row script": ds._render_creative_prompt(ds.build_row_spec_payload(4, {}, None, None)),
             "row script with a note": ds._render_creative_prompt(
                 ds.build_row_spec_payload(4, {"title": "The Endless Staircase"}, "Make it slower", None)),
-            "simple script": ds.build_simple_spec_prompt(4),
-            "lean instructions": ds.lean_spec_instructions(None, "Tale #4: x", [{"title": "t"}]),
+            "ideas": ds._render_creative_prompt(
+                ds.build_concepts_request_payload(PROJECT, 2, True), rules_for="ideas"),
         }
 
 
@@ -85,13 +77,8 @@ class DreamProjectTest(PremiseFixture):
         self.assertIn("uncanny sensory paradox", text)
         self.assertIn("Psychological Surrealism", text)
 
-    def test_no_title_anywhere_asks_for_one_from_the_premise(self):
-        (self.data / "concepts.md").unlink()
-        title, _style = ds._simple_prompt_title_and_style(None, None, ["Dreamcore aesthetic"])
-        self.assertIn("invent a brand-new", title)
-
-    def test_the_starting_template_names_no_subject(self):
-        self.assertIsNone(CARRIED_OVER.search(ds.default_spec_prompt_template()))
+    def test_the_format_names_no_subject(self):
+        self.assertIsNone(CARRIED_OVER.search(ds.script_format_text()))
 
     def test_golden_rule_hints_name_no_subject(self):
         self.assertIsNone(CARRIED_OVER.search(json.dumps(ds.golden_rules_section_defs())))

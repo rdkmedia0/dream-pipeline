@@ -3,6 +3,7 @@
 Run from the repo root:  python -m unittest discover -s tests
 """
 import json
+import re
 import shutil
 import sys
 import unittest
@@ -92,15 +93,16 @@ class PageTest(unittest.TestCase):
 
 
 class ScriptChecksTest(unittest.TestCase):
-    """ChatAiMals scripts failed every try (review 2026-12-21): a dung
-    beetle's "mandibles" weren't a mouth, and a near-miss header was
-    'missing'."""
+    """The format check holds the script's layout only (v1.11.0). How much
+    is spoken and whether a mouth is named are the project's rules: the
+    check used to demand both, and ChatAiMals' scripts failed every try
+    (review 2026-12-21, #201-202 on 22 Dec)."""
 
     BEATS = ("[Scene Setup]: A dung beetle on a dune at dusk.\n\n"
              "{timeline}\n"
-             "00:00-00:04:\n- Video: The beetle's mandibles click open as it shouts.\n"
+             "00:00-00:12:\n- Video: The beetle rolls its ball to the top of the dune.\n"
              "- Audio: Voice A [Beetle]: \"Star map loaded, baby!\"\n"
-             "00:04-00:08:\n- Video: Its jaws snap shut as the ball rolls away.\n"
+             "00:12-00:24:\n- Video: The ball rolls away down the far side.\n"
              "- Audio: Voice A [Beetle]: \"Wait. Wrong galaxy.\"\n")
 
     def setUp(self):
@@ -115,27 +117,48 @@ class ScriptChecksTest(unittest.TestCase):
         ds.resolve_project_globals(PROJECT)
         path = ds._project_golden_rules_path()
         path.parent.mkdir(parents=True, exist_ok=True)
+        # The words the old mouth check looked for: they no longer make
+        # the tool demand anything.
         path.write_text("Dialogue beats show the beak/mouth moving.\n", encoding="utf-8")
 
     def spec(self, timeline="[Timeline & Audio Sync]:"):
         return {"title": "Star Map", "premise": "p", "negative_prompt": "text", "description": "d",
                 "tags": "a", "workflow": "fp8_t2v", "positive_prompt": self.BEATS.format(timeline=timeline)}
 
-    def test_mandibles_and_jaws_count_as_the_mouth(self):
-        ds._validate_and_normalize_spec(201, self.spec())   # raised before: no "mouth"
+    def test_no_mouth_needs_naming(self):
+        ds._validate_and_normalize_spec(201, self.spec())   # raised before v1.11.0: no "mouth"
 
-    def test_the_rule_still_holds_without_any_mouth(self):
+    def test_a_script_with_no_speech_passes(self):
         spec = self.spec()
-        spec["positive_prompt"] = spec["positive_prompt"].replace("mandibles click open", "eyes widen") \
-            .replace("jaws snap shut", "legs shake")
+        spec["positive_prompt"] = re.sub(r"- Audio: [^\n]*", "- Audio: Wind over the sand.", spec["positive_prompt"])
+        ds._validate_and_normalize_spec(201, spec)          # raised before: no voice tag, too little speech
+
+    def test_a_spoken_line_without_its_tag_fails(self):
+        spec = self.spec()
+        spec["positive_prompt"] = spec["positive_prompt"].replace("Voice A [Beetle]: \"Wait", "\"Wait")
         with self.assertRaises(SystemExit) as e:
             ds._validate_and_normalize_spec(201, spec)
-        self.assertIn("beak, bill, jaws, mandibles", str(e.exception))
+        self.assertIn("no voice tag in beat(s) [2]", str(e.exception))
+
+    def test_the_last_beat_ends_at_the_clip_length(self):
+        spec = self.spec()
+        spec["positive_prompt"] = spec["positive_prompt"].replace("00:12-00:24", "00:12-00:20")
+        with self.assertRaises(SystemExit) as e:
+            ds._validate_and_normalize_spec(201, spec)
+        self.assertIn("ends at 00:20, but the clip is 00:24 long", str(e.exception))
+        spec["positive_prompt"] = spec["positive_prompt"].replace("00:12-00:20", "00:12-00:30")
+        with self.assertRaises(SystemExit):
+            ds._validate_and_normalize_spec(201, spec)
+
+    def test_a_persons_own_script_is_only_warned_about(self):
+        spec = self.spec()
+        spec["positive_prompt"] = spec["positive_prompt"].replace("00:12-00:24", "00:12-00:20")
+        ds._validate_and_normalize_spec(201, spec, positive_prompt_is_human=True)
 
     def test_a_near_miss_header_is_written_right(self):
         for near in ("**Timeline and Audio Sync:**", "[Timeline & Audio Sync]", "Timeline & Audio Sync:"):
             spec = ds._validate_and_normalize_spec(202, self.spec(near))
-            self.assertIn("[Timeline & Audio Sync]:\n00:00-00:04:", spec["positive_prompt"], near)
+            self.assertIn("[Timeline & Audio Sync]:\n00:00-00:12:", spec["positive_prompt"], near)
 
     def test_each_attempt_is_recorded(self):
         ds.record_script_check(201, 1, SystemExit("[dream_step] no mouth"))
@@ -153,17 +176,8 @@ class UnquotedLinesTest(ScriptChecksTest):
 
     BEATS = ScriptChecksTest.BEATS.replace('"', "")
 
-    def test_an_empty_voice_tag_is_not_a_line(self):
-        spec = self.spec()
-        spec["positive_prompt"] = spec["positive_prompt"].replace("Star map loaded, baby!", "") \
-            .replace("Wait. Wrong galaxy.", "")
-        with self.assertRaises(SystemExit) as e:
-            ds._validate_and_normalize_spec(201, spec)
-        self.assertIn("only 0/2 beats contain a spoken line", str(e.exception))
-
-    def test_a_beat_with_no_voice_and_no_quotes_is_silent(self):
-        self.assertFalse(ds.has_spoken_line("- Video: Waves.\n- Audio: Soft waves, no voice at all.\n"))
-        self.assertFalse(ds.has_spoken_line("- Audio: It's quiet, don't move.\n"))
+    def test_a_spoken_line_without_its_tag_fails(self):
+        pass   # without quote marks an untagged line can't be told from a sound
 
     def test_the_example_passes_every_check_it_is_shown_with(self):
         spec = self.spec()
@@ -174,6 +188,7 @@ class UnquotedLinesTest(ScriptChecksTest):
     def test_the_writer_is_not_asked_for_quotes(self):
         self.assertNotIn("quoted", ds.SPEC_SCHEMA_HINT["positive_prompt"])
         self.assertNotIn("quoted", ds.CHAT_TOOL_BRIEFING)
+        self.assertNotIn("quote", ds.script_format_text())
 
 
 class NegativeTermsTest(unittest.TestCase):
@@ -187,6 +202,36 @@ class NegativeTermsTest(unittest.TestCase):
     def test_a_negative_that_mentions_text_is_kept_as_written(self):
         for neg in ("blurry, text", "morphing, text, watermark", "blurry image,text overlay,subtitles"):
             self.assertEqual(ds.ensure_negative_terms(neg), neg)
+
+
+class PersonsNegativeTest(ScriptChecksTest):
+    """The terms used to be added at every save, so a person who deleted
+    them got them back at once (v1.11.0)."""
+
+    def test_only_the_ais_negative_gets_them(self):
+        spec = self.spec()
+        spec["negative_prompt"] = "cartoon, blurry"
+        self.assertEqual(ds._validate_and_normalize_spec(201, dict(spec))["negative_prompt"],
+                         "text overlay, subtitles, cartoon, blurry")
+        self.assertEqual(ds._validate_and_normalize_spec(201, dict(spec), negative_is_human=True)
+                         ["negative_prompt"], "cartoon, blurry")
+
+    def test_a_deleted_term_stays_deleted(self):
+        spec = self.spec()
+        spec["negative_prompt"] = "cartoon, blurry"
+        ds.do_write_spec(203, json.dumps(spec), positive_prompt_is_human=True, negative_is_human=True)
+        ds.merge_and_write_spec(203, {"fml2v_guide_strengths": {"first": 0.4}})   # a later partial save
+        saved = json.loads((self.data / "spec_203.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["negative_prompt"], "cartoon, blurry")
+
+    def test_a_text_only_save_keeps_it(self):
+        spec = self.spec()
+        fields = {k: spec[k] for k in ds.ROW_SPEC_FIELDS}
+        fields["negative_prompt"] = "cartoon, blurry"
+        ds.write_row_spec(204, "fp8_t2v", fields, None, text_only=True)
+        saved = json.loads((self.data / "spec_204.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["negative_prompt"], "cartoon, blurry")
+
 
 if __name__ == "__main__":
     unittest.main()

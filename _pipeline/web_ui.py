@@ -904,7 +904,7 @@ def h_creative_fields_save(qs, body):
     ds.save_creative_fields(
         project, body.get("genre"), body.get("style1"), body.get("style2"),
         body.get("duration_s"), body.get("resolution"),
-        body.get("concept_directive"), body.get("template"))
+        body.get("concept_directive"))
     return ds.creative_fields()
 
 
@@ -944,9 +944,9 @@ def h_golden_rules_save(qs, body):
 
 
 def h_golden_rules_generate(qs, body):
-    """AI-drafts this project's rules from the pipeline baseline template
-    + this project's own creative idea -- read-only, returns a draft for
-    the form, never writes anything until the human hits Save."""
+    """AI-drafts this project's rules from its Creative tab -- read-only,
+    returns a draft for the form, never writes anything until the human
+    hits Save."""
     _project_from_body(body)
     return {"sections": ds.generate_golden_rules_draft()}
 
@@ -1236,10 +1236,9 @@ def h_concepts(qs, body):
     payload = ds.build_concepts_request_payload(project, count, web_search_available=True,
                                                  use_trends=use_trends, trend_projects=trend_projects,
                                                  numbers=numbers)
-    # Concepts are number/title/idea/line only -- no positive_prompt
-    # involved, so format_rules.md's mechanical prompt-format rules have
-    # nothing to compose here.
-    prompt = ds._render_creative_prompt(payload, include_format_rules=False)
+    # Ideas get the project's Creative tab and the rules sections meant
+    # for ideas (tone, variety); the script layout is no business of theirs.
+    prompt = ds._render_creative_prompt(payload, rules_for="ideas")
     # Web-search-capable completion -- backend picked by config.json's
     # creative_backend, same setting Creative writing uses (see
     # ds.tool_completion's own docstring): Ollama's local tool-calling
@@ -3212,7 +3211,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.10.14</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.11.0</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
@@ -7133,7 +7132,7 @@ function toggleMoreMenu(btn) {
   menu.setAttribute('role', 'menu');
   const item = (action, label, hint) => `<button type="button" role="menuitem" data-more="${action}"><span>${label}</span>${hint ? `<span class="more-hint">${hint}</span>` : ''}</button>`;
   menu.innerHTML = `
-    ${item('creative', 'Creative rules', 'What every script follows')}
+    ${item('creative', 'Creative rules', 'What ideas and scripts follow')}
     ${item('settings', 'Settings', 'Connections, models, theme')}
     ${item('help', 'Help')}
     <hr>
@@ -11339,9 +11338,7 @@ app.addEventListener('click', ev => {
 // A real FORM instead of free-text "paste/edit raw CREATIVE.md markdown"
 // -- genre/style/duration/resolution as dropdown-plus-custom fields (a
 // <datalist> lets a native <input> offer suggestions while still
-// accepting anything typed), concept-source as plain text, and the
-// prompt template as its own textarea (the only field that's still
-// free-form code-like text). A human doesn't need to know or preserve
+// accepting anything typed), concept-source as plain text. A human doesn't need to know or preserve
 // CREATIVE.md's exact marker-line/fence syntax by hand -- ds.creative_fields()/
 // ds.compose_creative_md() are the only things that need to agree on
 // that shape.
@@ -11387,7 +11384,7 @@ async function withSaveButtonFeedback(btn, fn) {
 
 // OK/NOK completeness pill for the Creative fields form -- confirms at
 // a glance whether the fields actually needed for generation (genre,
-// visual style, duration, resolution -- concept directive/template are
+// visual style, duration, resolution -- concept directive is
 // optional, blank is a valid deliberate choice for those) are filled,
 // without having to scroll through and check each one. Recomputed live
 // via oninput on those fields, not just at page load.
@@ -11417,15 +11414,11 @@ function updateCreativeFieldsStatus() {
 
 function creativeFieldsBody(f, isOnboarding) {
   const intro = isOnboarding
-    ? `<p class="muted">Optional: describe the channel's concept and let AI draft a first-pass
-        genre/style, or just fill in the fields yourself below. Every mechanical/render-quality
-        rule lives in this project's own golden rules (see the Creative tab after setup) --
-        nothing to set here for that. Skip for now if you'd rather come back to this later from
-        the Creative tab.</p>`
-    : `<p class="muted">This project's own creative facts -- genre, visual style(s), render
-        duration/resolution, and the actual prompt template sent to the AI for each story. Every
-        mechanical/render-quality rule lives in this project's own golden rules below instead and
-        doesn't need touching here. Nothing changes until you click Save.</p>`;
+    ? `<p class="muted">Describe the channel and let AI suggest a genre and style, or fill in
+        the fields yourself. The project's rules come next, on the Creative tab. You can skip
+        this and come back later.</p>`
+    : `<p class="muted">What this project is. These fields and the rules below are sent with
+        every idea and script it writes. Nothing changes until you click Save.</p>`;
   const styleDatalist = `<datalist id="cf-style-options">${(f.style_options || []).map(s => `<option value="${esc(s)}">`).join('')}</datalist>`;
   // Real <select> + explicit "Custom..." option instead of an <input
   // list=...> datalist -- a plain input's datalist suggestions have no
@@ -11453,20 +11446,18 @@ function creativeFieldsBody(f, isOnboarding) {
       <button onclick="generateCreativeDraft()">Draft genre/style with AI</button>
       ${isOnboarding ? `<button onclick="selectProject(state.pendingNewProject)">Skip for now</button>` : ''}
     </div>
-    <p class="muted" style="margin-top:0.5em">Drafting fills the Genre/Visual style fields below
-      from the concept above -- it doesn't touch Duration/Resolution/Concept directive/Prompt
-      template.</p>
+    <p class="muted" style="margin-top:0.5em">Fills in Genre and Visual style only.</p>
     <hr style="margin:1em 0;border-color:var(--border-soft)">
     <h4 class="pill-h4"><span>Creative fields</span><span id="cf-status-pill">${creativeFieldsStatusHtml(f)}</span></h4>
     <label>Genre
-      <span class="mf-help" title="The overall content category (e.g. Comedy, Documentary, Educational) -- filled into the $genre placeholder of every AI story-generation prompt for this project, shaping the tone and structure of every video it writes. Free text -- type anything; the dropdown arrow shows preset suggestions, but only ones matching what's already typed, so clear the field first to browse the full list.">?</span>
+      <span class="mf-help" title="The kind of channel, e.g. Comedy. Sent with every idea and script. Type anything, or clear the box to see suggestions.">?</span>
       <input id="cf-genre" list="cf-genre-options" value="${esc(f.genre || '')}" oninput="updateCreativeFieldsStatus()"></label>
     <datalist id="cf-genre-options">${(f.genre_options || []).map(g => `<option value="${esc(g)}">`).join('')}</datalist>
     <label>Visual style
-      <span class="mf-help" title="The primary visual/rendering style (e.g. a photorealistic nature-documentary look, a flat 2D animated style) -- filled into the $style placeholder of every generation prompt, describing how the video should actually look. Free text -- type anything; the dropdown arrow shows preset suggestions, but only ones matching what's already typed, so clear the field first to browse the full list.">?</span>
+      <span class="mf-help" title="How the videos look. Type anything, or clear the box to see suggestions.">?</span>
       <input id="cf-style1" list="cf-style-options" value="${esc(f.style1 || '')}" oninput="updateCreativeFieldsStatus()"></label>
     <label>Visual style (optional 2nd option)
-      <span class="mf-help" title="An optional second style blended together with the first one above (e.g. combining an animated look with documentary-style framing) -- leave blank to use just the primary Visual style alone.">?</span>
+      <span class="mf-help" title="A second look. Each video uses one of the two.">?</span>
       <input id="cf-style2" list="cf-style-options" value="${esc(f.style2 || '')}"></label>
     ${styleDatalist}
     <div class="row" onchange="updateCreativeFieldsStatus()" oninput="updateCreativeFieldsStatus()">
@@ -11482,9 +11473,6 @@ function creativeFieldsBody(f, isOnboarding) {
     <label>Concept directive
       <span class="mf-help" title="Leave blank and the AI originates a completely new idea from scratch for every story. Or write a standing instruction here (e.g. 'always about self-help and psychological principles') and it's included in EVERY story request for this project until you change it -- distinct from a one-off note on a single number's regen.">?</span>
       <input id="cf-concept-directive" placeholder="leave blank to generate new ideas each time, or describe a standing directive" value="${esc(f.concept_directive || '')}">
-    </label>
-    <label>Prompt template <span class="mf-help" title="The actual prompt sent to the AI for each story. Tweak freely -- just keep the placeholders (genre/title/duration/style/direction/rules/exclusions/negative_baseline) intact, they're filled in automatically each call.">?</span>
-      <textarea id="cf-template" rows="16" class="mono text-sm">${esc(f.template || '')}</textarea>
     </label>
     <div class="row">
       <button class="btn-primary" onclick="saveCreativeFields(event)">Save</button>
@@ -11514,7 +11502,7 @@ function showCreativeDraftStep() {
   const defaults = {genre: 'Comedy', style1: 'Warm, modern feature-film animated style',
     style2: 'Photorealistic nature-documentary style', duration_s: 24, resolution: '512x896',
     concept_directive: '', concept_list_total: 0, concept_list_remaining: 0,
-    template: '', genre_options: [], style_options: [],
+    genre_options: [], style_options: [],
     duration_options: [15, 24, 30, 45, 60],
     resolution_options: ['512x896', '1080x1920', '720x1280', '1024x1024', '1920x1080', '1280x720']};
   app.innerHTML = `<div class="card"><h2>${esc(name)} created</h2>${creativeFieldsBody(defaults, true)}</div>`;
@@ -12147,44 +12135,14 @@ async function loadCreativeEditor() {
   }
   window.__grWordLimit = goldenRules.word_limit || 1000;
   window.__grSectionDefs = goldenRules.section_defs || [];
-  const hasAnyContent = (goldenRules.section_defs || []).some(d => (goldenRules.sections[d.key] || '').trim());
   container.innerHTML = creativeFieldsBody(data, false) + goldenRulesEditorHtml(goldenRules);
   updateGoldenRulesWordCount();
-  // First time this project ever reaches here (concept just saved, no
-  // rules drafted yet) -- auto-populate instead of making the human
-  // click Generate for what's obviously the very next step; they still
-  // review/edit/save it themselves, nothing here saves automatically.
-  if (!hasAnyContent) autoGenerateGoldenRules();
 }
 
-// The very first draft (fired once, right after a concept is saved with
-// no rules yet -- see loadCreativeEditor) saves itself immediately so
-// the project has a working golden_rules.md without an extra click;
-// every subsequent generate/discuss/edit still goes through the normal
-// review-then-Save/Accept flow, this auto-save only ever applies to
-// that first draft. The human can freely overwrite it afterward --
-// nothing here locks the content, it just seeds it.
-async function autoGenerateGoldenRules() {
-  const statusEl = document.getElementById('gr-fields');
-  if (statusEl) statusEl.insertAdjacentHTML('beforebegin',
-    '<p class="muted" id="gr-auto-status"><span class="mf-spinner"></span>Drafting golden rules from your concept...</p>');
-  try {
-    const project = state.pendingNewProject || state.project;
-    const result = await api('POST', '/api/golden-rules/generate', { project });
-    (window.__grSectionDefs || []).forEach(d => {
-      const ta = document.getElementById(`gr-${d.key}`);
-      if (ta) ta.value = result.sections[d.key] || '';
-    });
-    updateGoldenRulesWordCount();
-    await api('POST', '/api/golden-rules', { project, sections: collectGoldenRulesSections() });
-  } catch (e) {
-    /* leave sections blank/unsaved -- the human can still click Re-generate manually */
-  } finally {
-    const el = document.getElementById('gr-auto-status');
-    if (el) el.remove();
-  }
-}
-
+// Until v1.11.0 the first visit drafted the rules with AI and saved the
+// draft at once, before anyone had read it: rules that then went out
+// with every script. A draft now only fills the form, like every other
+// draft here, and nothing is sent until the person saves it.
 function goldenRulesEditorHtml(gr) {
   const defs = gr.section_defs || [];
   const sections = gr.sections || {};
@@ -12201,11 +12159,9 @@ function goldenRulesEditorHtml(gr) {
   return `
     <hr style="margin:1.5em 0;border-color:var(--border-soft)">
     <h4 class="pill-h4"><span>Golden rules</span><span id="gr-word-count"></span></h4>
-    <p class="muted">This project's own mechanical/render/style rules -- loaded into every AI
-      generation call for this project. Keep facts about the STORY (species, characters, world)
-      in the fields above instead; this section is only HOW things must be rendered/written, not
-      WHAT the story is about.</p>
-    ${hasAnyContent ? `<p><button type="button" onclick="generateGoldenRules()">Re-generate with AI</button></p>` : ''}
+    <p class="muted">This project's rules for its ideas and scripts. The script's layout is the
+      tool's and needs no rule here.</p>
+    <p><button type="button" onclick="generateGoldenRules()">${hasAnyContent ? 'Re-draft with AI' : 'Draft with AI'}</button></p>
     <div id="gr-fields">${fieldsHtml}</div>
     <div class="mt-3 items-center gap-6 row">
       <button type="button" onclick="reviewGoldenRules()">Review with AI</button>
@@ -12243,7 +12199,7 @@ async function generateGoldenRules() {
   const btn = event.target;
   const originalLabel = btn.textContent;
   btn.disabled = true;
-  btn.textContent = 'Generating (calls the AI, may take a while)...';
+  btn.textContent = 'Drafting...';
   try {
     const result = await api('POST', '/api/golden-rules/generate', { project });
     (window.__grSectionDefs || []).forEach(d => {
@@ -12253,7 +12209,7 @@ async function generateGoldenRules() {
     updateGoldenRulesWordCount();
     const resultEl = document.getElementById('gr-review-result');
     if (resultEl) resultEl.innerHTML =
-      '<p class="muted">Draft filled in below -- review and edit before saving.</p>';
+      '<p class="muted">Draft filled in. Nothing is used until you save.</p>';
   } catch (e) {
     alert(`ERROR: ${e.message}`);
   } finally {
@@ -12641,7 +12597,6 @@ async function saveCreativeFields(ev) {
     duration_s: creativeFieldValue('cf-duration'),
     resolution: creativeFieldValue('cf-resolution'),
     concept_directive: document.getElementById('cf-concept-directive').value,
-    template: document.getElementById('cf-template').value,
   };
   try {
     // The button flip happens FIRST, while it's still attached to the

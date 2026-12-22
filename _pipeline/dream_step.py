@@ -103,7 +103,6 @@ import random
 import re
 import shutil
 import socket
-import string
 import subprocess
 import sys
 import threading
@@ -140,68 +139,19 @@ VISION_OPTIONS = {"num_predict": 8192, "num_ctx": 16384}
 
 PIPELINE_DIR = Path(__file__).resolve().parent
 
-# The strong-backend (Gemini) spec-generation prompt SKELETON --
-# the literal wording/section layout Gemini itself chose in a two-round
-# self-critique (see build_simple_spec_prompt's docstring), as a
-# string.Template with $genre/$title/$duration/$style/$direction/$rules/
-# $exclusions/$negative_baseline placeholders. This is the pipeline-wide
-# DEFAULT/seed copy only -- do_new_project() copies it into every new
-# project's own CREATIVE.md under PROMPT_TEMPLATE_SECTION_HEADER at
-# creation time, and that per-project copy (editable from the Creative
-# tab, same as genre/style) is what actually gets read at generation time
-# (see project_prompt_template()). Editing THIS file only changes the
-# default new projects start from, not any already-created project.
-SPEC_PROMPT_TEMPLATE_PATH = PIPELINE_DIR / "spec_prompt_template.md"
-
+# CREATIVE.md files saved before v1.11.0 end with a "## Prompt template"
+# section: an editable copy of the writing prompt, seeded into every new
+# project. It described the script format a second time, in every project,
+# and it was only used when nothing on a Tale was filled in, so the same
+# Tale got a different prompt depending on which boxes were empty. The tool
+# now builds one prompt the same way every time (_render_creative_prompt):
+# the section is ignored when read and left out at the next Save.
 PROMPT_TEMPLATE_SECTION_HEADER = "## Prompt template"
 
 
-def default_spec_prompt_template():
-    """The pipeline-wide seed copy of the spec-prompt template -- see
-    SPEC_PROMPT_TEMPLATE_PATH. Falls back to a minimal inline copy if the
-    file's gone missing, so project creation never hard-fails on this."""
-    if SPEC_PROMPT_TEMPLATE_PATH.exists():
-        return SPEC_PROMPT_TEMPLATE_PATH.read_text(encoding="utf-8")
-    return ('# TASK\nGenerate an original $genre script titled "$title" '
-            '($duration seconds, $style).$direction\n\n$rules\n\n'
-            '# TOPIC EXCLUSIONS\nDo not repeat concepts, characters, or '
-            'settings from:\n$exclusions\n\n# OUTPUT FORMAT REQUIREMENTS\n'
-            'Return ONLY a valid JSON object with keys: title, premise, '
-            'positive_prompt, negative_prompt (CSV, starting with '
-            '"$negative_baseline"), description, tags (CSV), '
-            'fml2v_keyframe_prompts ({"first","middle","last"}).')
-
-
-def project_prompt_template():
-    """This project's own copy of the spec-prompt template -- read from
-    its CREATIVE.md under PROMPT_TEMPLATE_SECTION_HEADER (the same file
-    the Creative tab edits, seeded there by do_new_project() from
-    default_spec_prompt_template()), so a human can tune the actual
-    prompt wording/structure per project without touching code. Falls
-    back to the pipeline-wide default for any project created before this
-    existed (no section header yet in its CREATIVE.md).
-
-    The human-facing explanatory sentence above the fenced block mentions
-    "$genre/$title/..." as plain-prose documentation, which is also valid
-    string.Template syntax -- so only text inside the ``` fence must be
-    taken as the template, never everything after the header. And only a
-    ``` that starts its own line (the actual markdown fence convention)
-    counts as the fence, found via regex anchored to line start -- an
-    inline mention of the word/characters (e.g. "keep it inside the ```
-    fence") can't match this no matter how the surrounding prose is
-    worded."""
-    text = read_creative_md() or ""
+def _without_prompt_template(text):
     idx = text.find(PROMPT_TEMPLATE_SECTION_HEADER)
-    if idx == -1:
-        return default_spec_prompt_template()
-    after_header = text[idx + len(PROMPT_TEMPLATE_SECTION_HEADER):]
-    fences = list(re.finditer(r"(?m)^```\w*[ \t]*\n", after_header))
-    if not fences:
-        return default_spec_prompt_template()
-    body_start = fences[0].end()
-    close_idx = after_header.find("\n```", body_start)
-    body = after_header[body_start:close_idx] if close_idx != -1 else after_header[body_start:]
-    return body.strip()
+    return text[:idx].rstrip() + "\n" if idx != -1 else text
 
 # Overridable so a container can point config.json at a mounted volume
 # (persisting Settings across image rebuilds/recreates) without changing
@@ -836,58 +786,68 @@ REQUIRED_POSITIVE_PROMPT_HEADERS = ["[Scene Setup]:", "[Timeline & Audio Sync]:"
 TARGET_DURATION_S = 24
 
 
-def _build_beat_format_example():
-    """BEAT_FORMAT_EXAMPLE, generated from TARGET_DURATION_S so its beat
-    timestamps always match the pipeline's actual target length instead
-    of a hand-maintained number that can drift from it."""
-    beat_s = TARGET_DURATION_S // 4
+def _build_beat_format_example(duration_s=TARGET_DURATION_S):
+    """An example script that shows the layout and passes every format
+    check. Its content is deliberately plain: what a video contains, how
+    its characters look and whether they speak comes from the project's
+    rules and the Tale's idea, and an example with opinions of its own
+    gets copied. It once had a talking owl with no beak in its Video:
+    lines, and a writer copying it failed a mouth check it was shown
+    with (#201-202, 22 Dec 2026)."""
+    beat_s = duration_s // 4
     lines = ['[Scene Setup]: Cinematic shot of a barn owl perched on a rafter in a '
              'dim barn, moonlight cutting through a gap in the boards.\n',
              '[Timeline & Audio Sync]:']
-    # A beat with Video:
-    # but no Audio: line at all pushes that beat's audio to the WRONG
-    # place in the render (audio from an earlier beat bled into it) --
-    # every beat needs both lines, always, even when there's no dialogue.
-    # A "silent" beat still gets an Audio: line, just one describing
-    # ambient sound/music/sfx instead of a Voice line.
-    # The example must pass every check it is shown with: it used to have
-    # an owl talking with no beak in its Video: lines, so a model copying
-    # it "character for character" failed the mouth check, and was then
-    # shown the same example again (#201-202, 22 Dec 2026). Its spoken
-    # lines carry no quote marks either way: whether to use them is the
-    # project's own rule, and ChatAiMals' says not to.
+    # Every beat needs both lines, even with nothing to say: a beat
+    # without an Audio: line put its sound into another beat (live render
+    # test, 8 Aug 2026), so a quiet beat describes its sound instead.
     beats = [
-        (0, "The owl sits still on the rafter, eyes wide open, beak moving as it speaks.",
-         "Voice A [Deadpan night-watch owl]: 23:14. All quiet."),
-        (1, "The owl blinks once, unhurried, beak moving as it speaks.",
-         "Voice A [Deadpan night-watch owl]: 23:15. Still quiet."),
-        (2, "The owl tilts its head toward the branch below, beak moving as it speaks.",
-         "Voice A [Deadpan night-watch owl]: This job is mostly quiet."),
-        (3, "The owl settles back into its watchful pose, beak closed, as the camera "
-            "stays steady.", "Low ambient barn hum, no dialogue."),
+        (0, "The owl sits still on the rafter, eyes wide open.",
+         "Voice A [Night-watch owl]: 23:14. All quiet."),
+        (1, "The owl blinks once, unhurried.",
+         "Voice A [Night-watch owl]: 23:15. Still quiet."),
+        (2, "The owl tilts its head toward the branch below.",
+         "Voice A [Night-watch owl]: This job is mostly quiet."),
+        (3, "The owl settles back into its watchful pose as the camera stays steady.",
+         "Low ambient barn hum."),
     ]
     for i, video, audio in beats:
-        start, end = i * beat_s, min((i + 1) * beat_s, TARGET_DURATION_S)
+        start, end = i * beat_s, duration_s if i == len(beats) - 1 else (i + 1) * beat_s
         lines.append(f"{start // 60:02d}:{start % 60:02d}-{end // 60:02d}:{end % 60:02d}:")
         lines.append(f"- Video: {video}")
         lines.append(f"- Audio: {audio}")
         lines.append("")
-    lines.append(
-        '(This is a FORMAT template only -- invent your own scene/dialogue content '
-        "for the actual piece, don't reuse this owl example. EVERY beat needs both "
-        "a Video: line and an Audio: line -- never omit Audio: even when there's no "
-        "dialogue; describe ambient sound/music/sfx/silence instead (see the last "
-        "beat above). Beat count/timing should span this project's actual target "
-        f"duration (~{TARGET_DURATION_S}s here, but match whatever this pipeline is "
-        "actually configured to render), "
-        "not necessarily 4 beats. Use ONE voice (Voice A only) for single-narrator/"
-        "single-character content; add Voice B, Voice C, etc. only when the content "
-        "genuinely needs more than one distinct voice trading lines. Quote marks "
-        "around a spoken line are optional: follow this project's own rules on them.)")
-    return "\n".join(lines)
+    return "\n".join(lines).rstrip()
 
 
 BEAT_FORMAT_EXAMPLE = _build_beat_format_example()
+
+
+def script_format_text():
+    """The script format, said once. It is the tool's, the same for every
+    project: it is how the render reads a script (sound placed by beat,
+    the voice picked from its tag, the clip cut at its length), and the
+    format check enforces exactly this. Before v1.11.0 it was described
+    in six places (the check's sample, two schema hints, the help chat's
+    briefing, the prompt template and each project's golden rules), which
+    is how a project's rule and the tool's check came to disagree."""
+    _, _, duration_s = project_render_settings()
+    end = f"{duration_s // 60:02d}:{duration_s % 60:02d}"
+    return (
+        "positive_prompt is the script. Its layout:\n"
+        "- It starts with \"[Scene Setup]:\": the place, the light, the look and who is in it.\n"
+        "- Then \"[Timeline & Audio Sync]:\" and the beats in order, each opened by its time "
+        f"span on its own line (HH:MM-HH:MM:), the first starting at 00:00 and the last ending "
+        f"at exactly {end}, the clip's length. Use as many beats as the video needs.\n"
+        "- Every beat has a \"- Video:\" line (what is seen) and a \"- Audio:\" line (what "
+        "is heard). A beat with nothing spoken still has an Audio: line: its sound, music or "
+        "silence.\n"
+        "- Spoken words go in the Audio: line after a voice tag: \"Voice A [who is speaking]:\". "
+        "A second voice is Voice B.\n"
+        f"- {POSITIVE_PROMPT_PURPOSE.strip()}\n\n"
+        "This example shows the layout only. Its owl and its lines are not a suggestion: "
+        "what happens, who is in it and how they speak come from this project's rules and "
+        "this video's idea.\n\n" + _build_beat_format_example(duration_s))
 
 
 TYPE_TO_WORKFLOW = {"t2v": "fp8_t2v", "i2v": "i2v", "fml": "fml2v"}
@@ -914,29 +874,22 @@ def recent_titles_for_dedup(limit=15):
 
 
 def format_rules():
-    """This project's own golden_rules.md (see golden_rules_section_defs /
-    golden_rules_sections) -- one file per project, AI-drafted at concept
-    save time (see loadCreativeEditor's autoGenerateGoldenRules) or
-    hand-edited after. No pipeline-wide fallback file -- per explicit
-    instruction, there is exactly one golden_rules.md per project, not a
-    shared one behind it. Returns None if this project hasn't reached
-    that point yet (concept not saved, or the auto-draft hasn't run) so
-    callers degrade gracefully instead of crashing on a request that's
-    otherwise still perfectly usable."""
+    """This project's golden_rules.md, the rules part of its Creative tab,
+    with the clip length filled in (its text may say "00:24"). None when
+    the project has none yet: every caller then just sends less."""
     project_path = _project_golden_rules_path()
     if not project_path.exists():
         return None
-    text = project_path.read_text(encoding="utf-8")
+    return _with_clip_length(project_path.read_text(encoding="utf-8"))
+
+
+def _with_clip_length(text):
     _, _, duration_s = project_render_settings()
-    if duration_s != 24:
-        # format_rules.md's own text hardcodes "00:24" as the (default)
-        # target -- substitute the user's actual configured duration so
-        # story generation is told to hit the real render length, not a
-        # stale default. A no-op string when duration_s is still the
-        # default 24, so nothing changes for anyone who hasn't touched
-        # this setting.
-        text = text.replace("00:24", f"{duration_s // 60:02d}:{duration_s % 60:02d}")
-    return text
+    stamp = f"{duration_s // 60:02d}:{duration_s % 60:02d}"
+    # Older rule files use the $duration_timestamp placeholder the prompt
+    # template filled in; with the template gone, it is filled in here.
+    text = text.replace("$duration_timestamp", stamp)
+    return text if duration_s == 24 else text.replace("00:24", stamp)
 
 
 def using_strong_creative_backend():
@@ -945,35 +898,51 @@ def using_strong_creative_backend():
     return load_config().get("creative_backend", "ollama") != "ollama"
 
 
-_NEGATIVE_BASELINE_MARKER = "Negative-prompt baseline (always include): "
-
-
 def golden_rules_body():
-    """golden_rules.md with its own header/intro paragraph stripped --
-    just the rule sections, ready to drop into a prompt's $rules slot (the
-    header explains the file to a human editing it, not to the model)."""
+    """golden_rules.md without its own title and intro paragraph, which
+    explain the file to the person editing it, not to the writer."""
     text = format_rules()
     if not text:
         return ""
-    # Drop everything up to (and including) the first '## ' section header
-    # -- that's the "# Golden Rules" title + explanatory paragraph, meant
-    # for whoever edits this file, not for the prompt itself.
     marker = "\n## "
     idx = text.find(marker)
     return ("## " + text[idx + len(marker):]) if idx != -1 else text
 
 
-def golden_negative_baseline():
-    """The negative-prompt baseline CSV, parsed out of golden_rules.md's
-    own marker line -- one real source for this list, so it can't
-    silently drift from the file a human actually edits."""
-    text = format_rules() or ""
-    for line in text.splitlines():
-        if line.startswith(_NEGATIVE_BASELINE_MARKER):
-            return line[len(_NEGATIVE_BASELINE_MARKER):].strip()
-    return ("blurry image,low detail,camera shake,text overlay,subtitles,watermark,"
-            "morphing,warping,melting,distorted,deformed,unnatural movement,"
-            "inconsistent physics,objects merging")
+# Which of the rules form's sections each kind of request gets: an idea
+# needs the project's tone and what must vary, not its camera or negative
+# words; a picture prompt needs how characters look. Scripts get the
+# whole form. Set per section in golden_rules_sections.json ("for").
+RULE_USES = ("ideas", "scripts", "pictures")
+
+
+def project_rules_text(rules_for):
+    """What a request is told about this project, from its Creative tab
+    alone: its CREATIVE.md (genre, visual styles, clip length, concept
+    directive) and the sections of its rules form meant for this kind of
+    request. The tool adds no rules of its own here: the script's layout
+    is in script_format_text, and everything about what a video contains
+    comes from this and the video's own idea."""
+    if rules_for not in RULE_USES:
+        raise ValueError(f"rules_for must be one of {RULE_USES}, got {rules_for!r}")
+    parts = []
+    creative = creative_guidance_pointer()
+    if creative and rules_for != "pictures":
+        parts.append(creative.strip())
+    if rules_for == "scripts":
+        # The whole file, as saved: a section someone named differently
+        # by hand still reaches the writer.
+        rules = golden_rules_body()
+    else:
+        sections = golden_rules_sections()
+        uses = golden_rules_section_uses()
+        rules = "\n\n".join(
+            f"## {label}\n\n{sections[key].strip()}" for key, label, _hint in golden_rules_section_defs()
+            if rules_for in uses.get(key, ()) and (sections.get(key) or "").strip())
+        rules = _with_clip_length(rules)
+    if rules.strip():
+        parts.append(rules.strip())
+    return "\n\n".join(parts)
 
 
 # CREATIVE.md now holds ONLY project-specific facts (genre, visual style
@@ -1098,8 +1067,8 @@ def project_concept_directive():
     """This project's standing creative directive, from CREATIVE.md's
     '## Concept directive' section -- everything between that header and
     the next '##' (or end of file). REAL, functional input:
-    fed into every build_simple_spec_prompt() call via the template's
-    $concept_directive slot. Blank means exactly what the form says --
+    sent with every idea and script request, as part of CREATIVE.md (see
+    project_rules_text). Blank means exactly what the form says --
     the AI originates a new idea from scratch each call; non-blank is a
     standing instruction applied to every story in this project (distinct
     from a per-video note, which only applies to that one regen). Not to
@@ -1119,8 +1088,7 @@ def creative_fields():
     """Every field the Creative tab's FORM edits, parsed live from this
     project's own CREATIVE.md -- one call backing the form's GET load.
     The Creative tab is a real form (genre/style/duration/resolution as
-    dropdown-plus-custom fields, concept directive as plain text, prompt
-    template as its own textarea) -- a human editing this shouldn't need
+    dropdown-plus-custom fields, concept directive as plain text) -- a human editing this shouldn't need
     to know or preserve CREATIVE.md's exact markdown shape (marker
     lines, fence syntax) by hand; the form/compose_creative_md pair is
     the only thing that needs to agree on that shape."""
@@ -1143,29 +1111,23 @@ def creative_fields():
         # via Manage's "Research & add ideas", or left untouched.
         "concept_list_total": concept_total,
         "concept_list_remaining": concept_remaining,
-        "template": project_prompt_template(),
     }
 
 
-def compose_creative_md(display_name, genre, styles, duration_s, resolution, concept_directive, template_body):
+def compose_creative_md(display_name, genre, styles, duration_s, resolution, concept_directive):
     """Build a full CREATIVE.md from the Creative tab FORM's fields --
     the single place that knows this file's canonical shape (marker
-    lines + '## Concept directive' + PROMPT_TEMPLATE_SECTION_HEADER's
-    fenced block). Used by do_new_project's stub, the guided-questions
+    lines + '## Concept directive'). Used by do_new_project's stub, the guided-questions
     fill, and the form's Save -- one composer, so all three stay in the
     same shape rather than each hand-building slightly different text."""
     styles = [s.strip() for s in styles if (s or "").strip()]
     if not styles:
         styles = list(_FALLBACK_STYLE_OPTIONS)
     style_lines = "\n".join(f"{_STYLE_MARKER} {s}" for s in styles)
-    template_body = (template_body or "").strip() or default_spec_prompt_template().strip()
     return (
         f"# {display_name} Creative Guidelines\n\n"
-        "This project's own creative facts -- editable from the Creative tab. "
-        "Every mechanical/render-quality rule (lip sync, complexity budget, "
-        "one fixed environment, negative-prompt baseline, copyright, etc.) is "
-        "lives in this project's own golden_rules.md instead "
-        "-- not repeated here.\n\n"
+        "This project's creative facts, edited on its Creative tab. Its rules "
+        "for ideas and scripts are in golden_rules.md, on the same tab.\n\n"
         f"{_GENRE_MARKER} {genre or 'Comedy'}\n\n"
         f"{style_lines}\n\n"
         f"{_DURATION_MARKER} {int(duration_s or _FALLBACK_RENDER_DURATION_S)}\n"
@@ -1174,173 +1136,43 @@ def compose_creative_md(display_name, genre, styles, duration_s, resolution, con
         # Must never write a placeholder sentence here when blank (e.g.
         # "(Blank -- the AI originates...") -- project_concept_directive()
         # reads this section back as real, human-provided directive text,
-        # and build_simple_spec_prompt() would silently include that
-        # SENTENCE ITSELF in every prompt as a "standing directive."
+        # and every request would include that SENTENCE ITSELF as a
+        # "standing directive."
         # Genuinely empty means genuinely empty; the explanation lives
         # only in the form's tooltip/placeholder, never in the file.
-        f"{(concept_directive or '').strip()}\n\n"
-        f"{PROMPT_TEMPLATE_SECTION_HEADER}\n\n"
-        "This is the actual prompt sent to the AI for each story -- tweak its "
-        "wording/structure freely inside the fenced code block below, just "
-        "keep the placeholders intact (genre/title/duration/style/direction/"
-        "rules/exclusions/negative_baseline get filled in automatically each "
-        "call). Keep it inside that fence -- only the fenced block is read as "
-        "the real template.\n\n"
-        f"```\n{template_body}\n```\n"
+        f"{(concept_directive or '').strip()}\n"
     )
 
 
-_INVENT_NEW_TITLE_PLACEHOLDER = ("<invent a brand-new, original title and premise for this "
-                                  "slot -- do not reuse the previous one>")
+def tale_visual_style(existing_spec, style_options):
+    """The Creative tab's visual style this Tale uses: the one its script
+    already uses, so writing it again keeps its look, or else one of the
+    tab's styles at random."""
+    positive = (existing_spec or {}).get("positive_prompt") or ""
+    return next((s for s in style_options if s in positive), None) or random.choice(style_options)
 
 
-def _simple_prompt_title_and_style(existing_spec, master_list_entry, style_options, title_locked=True):
-    """Resolve $title/$style for build_simple_spec_prompt: a regen keeps
-    the existing spec's own title and whichever of style_options its
-    positive_prompt already used (so re-rolling a story doesn't silently
-    flip its visual style); a new spec takes its title from the master
-    list entry (format 'Tale #N: TITLE -- premise...') and picks a style
-    at random, same as a human manually varying it call to call.
-
-    title_locked=False means the manage table's title FIELD was cleared
-    by the human, not just "still whatever this row already had" --
-    build_simple_spec_prompt must not just reuse existing_spec's on-disk
-    title regardless of what the browser form actually showed, since
-    there's otherwise no way to tell "human cleared this on purpose,
-    wants a genuinely new idea" apart from "field just happens to be
-    blank because nothing's been generated yet." An explicit instruction
-    substituted into $title itself asks the model
-    to invent an all-new title/premise, ignoring both the existing spec
-    AND the master list entry (which is itself just the OLD idea for
-    this slot) -- see write_row_spec's own master-list sync for how the
-    list gets updated with whatever the model actually invents."""
-    if not title_locked:
-        return _INVENT_NEW_TITLE_PLACEHOLDER, random.choice(style_options)
-    if existing_spec:
-        title = existing_spec.get("title") or _INVENT_NEW_TITLE_PLACEHOLDER
-        positive = existing_spec.get("positive_prompt") or ""
-        style = next((s for s in style_options if s in positive), None) \
-            or random.choice(style_options)
-        return title, style
-    if master_list_entry:
-        # "Tale #12: The Title Here -- A premise sentence..."
-        after_colon = master_list_entry.split(":", 1)[-1].strip()
-        title = bare_title(after_colon.split("—")[0].strip() or after_colon) or after_colon
-    else:
-        # No title anywhere: let the model invent one from this project's
-        # own CREATIVE.md rather than handing it another channel's subject.
-        title = _INVENT_NEW_TITLE_PLACEHOLDER
-    return title, random.choice(style_options)
-
-
-def build_simple_spec_prompt(number, note=None, workflow=None, title_locked=True):
-    """The minimal spec-generation prompt for strong creative backends
-    (Gemini API) -- a bare, hand-written template with no dedup-as-JSON,
-    no reviewed-examples few-shot, no schema-hint prose, which produces
-    funnier, more committed writing than a heavier JSON-context payload.
-
-    This exact section layout is Gemini's OWN preference: shown its
-    prompt, asked to critique it, then asked to rebuild it per its own
-    critique and further tighten that rebuild. The dedup list excludes
-    THIS spec's own current title -- including it would tell the model
-    not to repeat the very thing it was just asked to write.
-
-    $rules is golden_rules_body() -- the single consolidated rules file
-    (see its own header) -- so every mechanical/render-quality fix this
-    pipeline needs rides along here too, not just the
-    motion-continuity note. $genre/$style come from THIS project's own
-    CREATIVE.md (project_genre_and_styles()) -- the same file the
-    Creative tab edits -- so that page actually controls what gets sent,
-    not a hardcoded pipeline constant. The template ITSELF (the section
-    layout/wording below this docstring) is also just the DEFAULT --
-    project_prompt_template() reads the actual live copy from this
-    project's own CREATIVE.md (seeded there at project creation from
-    SPEC_PROMPT_TEMPLATE_PATH), so the wording/structure is human-
-    editable per project too, not fixed in code.
-
-    $direction is a PER-CALL note (only this one regen); $concept_directive
-    is this PROJECT's standing directive (project_concept_directive(), the
-    Creative tab's "Concept directive" field) -- applied to every story in
-    this project, every call, until changed. Both are appended
-    independently so either, neither, or both can be in effect at once."""
-    spec_path = DATA_DIR / f"spec_{number:03d}.json"
-    existing_spec = json.loads(spec_path.read_text(encoding="utf-8")) if spec_path.exists() else None
-    workflow = workflow or (existing_spec or {}).get("workflow") or "fml2v"
-    concept_entry = master_list_concept_entry(number)
-    genre, style_options = project_genre_and_styles()
-    title, style = _simple_prompt_title_and_style(existing_spec, concept_entry, style_options, title_locked)
-    _, _, duration = project_render_settings()
-    direction = f"\n\nCreative direction for this one: {note}" if note else ""
-    concept_directive_text = project_concept_directive()
-    if concept_directive_text:
-        direction += f"\n\nStanding creative directive for every story in this project: {concept_directive_text}"
-    # Plain title list, not the old full title+premise JSON blob -- enough
-    # to dodge a repeat animal/role pairing without dragging the verbosity
-    # the side-by-side test showed actively hurt the writing back in.
-    # Excludes THIS number's own current title (see docstring) -- telling
-    # the model not to repeat the very thing it's about to write.
-    recent_titles = [e["title"] for e in recent_titles_for_dedup()
-                      if e.get("title") and e.get("number") != number]
-    # When inventing a genuinely new idea (title_locked=False), also
-    # exclude THIS row's own previous title -- otherwise nothing stops
-    # the model from just re-writing the same idea it's meant to replace,
-    # since recent_titles_for_dedup only ever excludes OTHER numbers.
-    if not title_locked and existing_spec and existing_spec.get("title"):
-        recent_titles = [existing_spec["title"]] + recent_titles
-    exclusions = "\n".join(recent_titles) if recent_titles else "(none yet)"
-    duration_timestamp = f"{duration // 60:02d}:{duration % 60:02d}"
-    negative_baseline = golden_negative_baseline()
-    style_negative = style_negative_terms(style)
-    if style_negative:
-        negative_baseline = f"{negative_baseline}, {style_negative}"
-
-    # golden_rules_body() itself contains a $duration_timestamp
-    # placeholder (see its own "Timestamps" bullet) -- string.Template
-    # does NOT recursively substitute inside an already-substituted
-    # value, so that placeholder needs its own pass here BEFORE being
-    # embedded as the outer template's `rules` value, or it would reach
-    # the model as literal, un-filled-in "$duration_timestamp" text.
-    rules_text = string.Template(golden_rules_body()).substitute(duration_timestamp=duration_timestamp)
-
-    return string.Template(project_prompt_template()).substitute(
-        genre=genre, title=title, duration=duration, style=style, direction=direction,
-        rules=rules_text, exclusions=exclusions,
-        negative_baseline=negative_baseline, duration_timestamp=duration_timestamp,
-    )
-
-
-def lean_spec_instructions(note, concept_entry, reviewed_examples, locked_fields=None):
-    """Minimal instructions for a strong creative_backend (Gemini
-    API) -- piling on CREATIVE.md's full rule
-    set PLUS an explicit "you have creative freedom" caveat on top of it
-    is more context than a genuinely strong model needs, and risks the
-    model tripping over contradicting/redundant instructions rather
-    than just writing a good story. This intentionally sends far LESS
-    than the Ollama path: no
-    CREATIVE.md dump, no numbered rules, no labeled-draft process -- just
-    the required format (already in schema_hint), the human's own
-    direction if given, and reviewed_examples as few-shot style/tone
-    reference (the actual proven pattern: a bare template + real
-    examples + "make it funny" outperformed heavy prescriptive rules)."""
+def script_instructions(note, concept_entry, locked_fields=None, dedup=True):
+    """What a script request asks for, the same for every project and
+    backend. It says where the answers come from and adds none of its own:
+    what happens, who is in it and how they look and speak are this
+    project's rules and this video's idea, the layout is SCRIPT FORMAT.
+    Until v1.11.0 Gemini got shorter instructions than the local model,
+    and none of the Creative tab when a Tale's title was filled in."""
     parts = []
     if note:
-        parts.append(f"Creative direction for this one: {note}")
-    if locked_fields:
-        parts.append("locked_fields are already final (human-written) -- don't repeat "
-                      "them, just stay consistent with them, and only write the keys "
-                      "listed in schema_hint.")
+        parts.append(f"Direction for this one video: {note}")
     if concept_entry and not note:
-        parts.append("Use master_list_entry's idea and characters, don't invent a different one.")
-    parts.append("Check recent_titles_for_dedup so this doesn't repeat a recent one.")
-    if reviewed_examples:
-        parts.append("reviewed_examples are real videos from this channel that already "
-                      "shipped -- use them as your style/tone/format reference.")
-    # The tone (funny, eerie, calm...) is each project's own, set by its
-    # CREATIVE.md and approved examples -- never assumed here.
-    parts.append("Write a well-paced script in the tone creative_guidance asks for, filling the schema_hint format, "
-                  f"with the final timestamp landing at EXACTLY {_target_duration_timestamp()} "
-                  "(the rendered clip is this fixed length -- anything shorter renders as "
-                  "dead air at the end -- do not stop early).")
+        parts.append("master_list_entry is this video's idea: write that idea, not another one.")
+    if locked_fields:
+        parts.append("locked_fields were written by a person and are final: stay consistent "
+                     "with them and don't repeat them.")
+    parts.append("Write only the keys in schema_hint. What happens, who is in it and how they "
+                 "look and speak follow THIS PROJECT'S RULES and this video's idea; "
+                 "positive_prompt's layout follows SCRIPT FORMAT. visual_style is this video's "
+                 "look.")
+    if dedup:
+        parts.append("Don't repeat an idea from recent_titles_for_dedup.")
     return " ".join(parts)
 
 
@@ -1359,7 +1191,7 @@ def creative_guidance_pointer():
     path = DATA_DIR / "CREATIVE.md"
     if not path.exists():
         return None
-    text = path.read_text(encoding="utf-8")
+    text = _without_prompt_template(path.read_text(encoding="utf-8"))
     return text[:60000]
 
 
@@ -1391,6 +1223,19 @@ def golden_rules_section_defs():
         raw = json.loads(GOLDEN_RULES_SECTIONS_PATH.read_text(encoding="utf-8"))
         _golden_rules_section_defs_cache = [(d["key"], d["label"], d["hint"]) for d in raw]
     return _golden_rules_section_defs_cache
+
+
+_golden_rules_section_uses_cache = None
+
+
+def golden_rules_section_uses():
+    """{key: set of RULE_USES} from golden_rules_sections.json's "for"; a
+    section that names none is for scripts only."""
+    global _golden_rules_section_uses_cache
+    if _golden_rules_section_uses_cache is None:
+        raw = json.loads(GOLDEN_RULES_SECTIONS_PATH.read_text(encoding="utf-8"))
+        _golden_rules_section_uses_cache = {d["key"]: set(d.get("for") or ["scripts"]) for d in raw}
+    return _golden_rules_section_uses_cache
 
 
 def _project_golden_rules_path():
@@ -1485,18 +1330,17 @@ def generate_golden_rules_draft():
     section_hints = "\n".join(f"- {label} ({key}): {hint}"
                                for key, label, hint in golden_rules_section_defs())
     prompt = (
-        "Draft golden_rules.md for one project in a video pipeline -- a rules file loaded "
-        "into every single AI generation call for THIS project. It must contain STRICT "
-        "MECHANICAL/RENDER/STYLE RULES ONLY: no changelog, no worked examples, no restating "
-        "of creative facts (species, characters, world details, genre) that already live in "
-        "the project's own CREATIVE.md below -- a rule says HOW something must be done, a "
-        "creative fact says WHAT the story is about; do not duplicate the latter. Draw on "
-        "general best practice for AI video generation prompts (continuity, anatomy, audio "
-        "sync, pacing) as well as this project's own concept.\n\n"
+        "Draft golden_rules.md for one project in a video pipeline: this project's own "
+        "rules for its ideas and scripts, sent with every idea and script it writes. No "
+        "changelog, no worked examples, and nothing CREATIVE.md below already says (genre, "
+        "visual style, the concept directive). Leave out the script's layout: the tool sets "
+        "it, the same for every project, as SCRIPT FORMAT below. A rule here must never "
+        "contradict it.\n\n"
         + (("This project's own current golden_rules.md, if any (refine/reorganize into the "
             "sections below, don't discard proven rules just because they're already there):\n"
             "---\n" + existing + "\n---\n\n") if existing else "") +
         "This project's creative idea (CREATIVE.md):\n---\n" + creative + "\n---\n\n"
+        "SCRIPT FORMAT (the tool's, not yours to restate):\n---\n" + script_format_text() + "\n---\n\n"
         "Fill exactly these sections, each a rule body (not a restatement of the creative "
         "idea itself):\n" + section_hints + "\n\n"
         f"Total across all sections must stay under {GOLDEN_RULES_WORD_LIMIT} words -- prefer "
@@ -1543,11 +1387,12 @@ def discuss_golden_rules(sections, message, history):
 
     prompt = (
         "You are discussing a proposed golden_rules.md with the human who owns this project "
-        "in a video pipeline -- this file is loaded into every AI generation call for this "
-        "project. Rules must be strict, mechanical/render/style only (no changelog, no worked "
-        "examples, state the requirement itself), exact and specific, never vague, and must "
-        "NEVER restate a creative fact (species/characters/world/genre) that belongs in "
-        f"this project's own CREATIVE.md instead -- that's a different file. Sections:\n"
+        "in a video pipeline: this project's own rules for its ideas and scripts, sent with "
+        "every idea and script it writes. Rules state the requirement itself (no changelog, no "
+        "worked examples), exact and specific, never vague. They never restate what CREATIVE.md "
+        "says (genre, visual style, concept directive), and never the script's layout, which "
+        "the tool sets for every project and a rule must not contradict:\n"
+        f"{script_format_text()}\nSections:\n"
         f"{section_hints}\nTotal across all sections must stay under "
         f"{GOLDEN_RULES_WORD_LIMIT} words.\n\n"
         "First decide: do you have any concrete recommendation for how the rules should read "
@@ -1613,40 +1458,25 @@ def discuss_golden_rules(sections, message, history):
 # loses it.
 POSITIVE_PROMPT_PURPOSE = (" This text is the video model's positive prompt: "
                            "describe only what should be seen and heard, in short "
-                           "plain sentences, one action per beat plus its spoken "
-                           "line. Never write what must not happen (no 'no', "
+                           "plain sentences. Never write what must not happen (no 'no', "
                            "'without', 'avoid' or 'do not'); unwanted things go "
                            "in negative_prompt.")
 
 SPEC_SCHEMA_HINT = {
     "title": "string",
     "premise": "string",
-    "positive_prompt": "string -- MUST use the [Scene Setup]:/[Timeline & Audio Sync]: structure (see format rules), with at least 2 timestamped beats each carrying Video:/Audio: lines, and Voice A (plus Voice B/C/... only if the content genuinely needs more than one voice) tagging a spoken line in most beats." + POSITIVE_PROMPT_PURPOSE,
+    # The layout is in SCRIPT FORMAT (script_format_text), sent with every
+    # script request; how much is spoken is the project's and the Tale's.
+    "positive_prompt": "string -- the script, laid out as SCRIPT FORMAT says.",
     "negative_prompt": "string (optional -- a confirmed default is applied if omitted)",
     "description": "string, 1-2 sentence summary only, no channel boilerplate",
     "tags": "single comma-separated STRING, e.g. 'loris,night,alibi' -- never a JSON array",
     "workflow": "'fp8_t2v' (default) | 'i2v' | 'fml2v'",
 }
 
-# Swapped in for "positive_prompt" when using_strong_creative_backend() --
-# reviewed_examples' own full positive_prompt text already demonstrates
-# the exact [Scene Setup]/[Timeline & Audio Sync] structure via real
-# examples, so restating it as prescriptive prose
-# on top is redundant context a strong model doesn't need (same reasoning
-# as lean_spec_instructions). Landing near 20-24s stays explicit since
-# that's not something a model can infer from reading examples alone.
 def _target_duration_timestamp():
     _, _, duration_s = project_render_settings()
     return f"{duration_s // 60:02d}:{duration_s % 60:02d}"
-
-
-def lean_positive_prompt_hint():
-    return ("string -- follow the exact [Scene Setup]/[Timeline & Audio "
-            "Sync] structure shown in reviewed_examples' own positive_prompt. "
-            f"The final beat's end timestamp MUST be exactly {_target_duration_timestamp()} "
-            "(the actual rendered clip is this fixed length regardless of the "
-            "scripted timeline -- anything shorter renders as dead air)."
-            + POSITIVE_PROMPT_PURPOSE)
 
 
 # Fields the model is NEVER asked for and NEVER allowed to return -- these
@@ -1728,8 +1558,6 @@ def build_spec_request_payload(number, note=None, workflow=None):
         existing_spec_for_prompt = None
 
     schema_hint = {k: v for k, v in SPEC_SCHEMA_HINT.items() if k not in CODE_OWNED_SPEC_FIELDS}
-    if using_strong_creative_backend():
-        schema_hint["positive_prompt"] = lean_positive_prompt_hint()
     if workflow in TYPE_SPECIFIC_FIELDS:
         for field in TYPE_SPECIFIC_FIELDS[workflow]:
             if field in CODE_OWNED_SPEC_FIELDS:
@@ -1763,58 +1591,28 @@ def build_spec_request_payload(number, note=None, workflow=None):
                                    f"everything, but make X happen'. Write this FRESH to "
                                    f"match the new story/direction.")
 
-    reviewed_examples = reviewed_spec_examples()
-    strong_backend = using_strong_creative_backend()
     trend_context = _quiet_spec_trend_context()
     trend_clause = _spec_trend_clause(trend_context)
     # Same meaning as build_row_spec_payload's is_revision: the model is
     # editing content it was actually shown, so title dedup against
     # recent specs doesn't apply (the title is being kept, not invented).
     is_revision = existing_spec_for_prompt is not None
-
-    payload = {
+    _genre, style_options = project_genre_and_styles()
+    regen_clause = (" existing_spec is this video's current script: keep what still works, fix "
+                    "what doesn't." if is_revision else "")
+    return {
         "workflow": workflow,
         "mode": "regen" if existing_spec else "new",
+        "visual_style": tale_visual_style(existing_spec, style_options),
         "human_direction": note,
         "existing_spec": existing_spec_for_prompt,
         "master_list_entry": concept_entry,
         "recent_titles_for_dedup": None if is_revision else recent_titles_for_dedup(),
-        "reviewed_examples": reviewed_examples or None,
         "trend_context": trend_context,
         "schema_hint": schema_hint,
+        "instructions": script_instructions(note, concept_entry, dedup=not is_revision)
+                        + regen_clause + trend_clause,
     }
-    if strong_backend:
-        payload["instructions"] = lean_spec_instructions(note, concept_entry, reviewed_examples) + trend_clause
-        return payload
-
-    payload["creative_guidance"] = creative_guidance_pointer()
-    payload["instructions"] = (
-        (f"THE HUMAN GAVE THIS EXACT CREATIVE DIRECTION -- YOUR ANSWER MUST BE "
-         f"BUILT FROM IT, not from anything else below: {note!r}\n\n"
-         if note else "") +
-        f"Write the spec's CREATIVE content as a JSON object matching schema_hint "
-        f"above -- only the keys listed there, nothing else. The graph type "
-        f"(workflow={workflow!r}) and any file paths are already decided and set "
-        f"by the code, not something you're asked for or should mention. "
-        + ("existing_spec is empty here on purpose -- write everything fresh from "
-           "the direction above, don't try to guess or reuse old wording you "
-           "haven't been shown.\n\n" if note else
-           "If existing_spec is set, this is a REGEN -- keep whatever's still "
-           "good, fix what was wrong.\n\n") +
-        "If master_list_entry is set and there's no human direction above, use "
-        "its exact idea and characters -- don't invent a different concept. If neither "
-        "is set, originate one following creative_guidance, checking "
-        "recent_titles_for_dedup for near-duplicates. "
-        + ("reviewed_examples are videos a human actually approved -- the real bar, "
-           "not just what's been drafted recently. Use them for two things: don't "
-           "repeat a character, setup or idea that already shipped there, "
-           "and match their tone and tightness (a specific voice played with "
-           "real commitment, not flat/hedging exposition)." if reviewed_examples else
-           "reviewed_examples is empty -- nothing approved yet for this channel, so "
-           "rely on creative_guidance alone.")
-        + trend_clause
-    )
-    return payload
 
 
 ROW_SPEC_FIELDS = tuple(k for k in SPEC_SCHEMA_HINT if k != "workflow")
@@ -1887,8 +1685,6 @@ def build_row_spec_payload(number, locked_fields, note, workflow, show_existing_
     the note rather than invent something unrelated."""
     schema_hint = {k: v for k, v in SPEC_SCHEMA_HINT.items()
                    if k not in CODE_OWNED_SPEC_FIELDS and k not in locked_fields}
-    if using_strong_creative_backend() and "positive_prompt" in schema_hint:
-        schema_hint["positive_prompt"] = lean_positive_prompt_hint()
     if workflow in TYPE_SPECIFIC_FIELDS:
         for field in TYPE_SPECIFIC_FIELDS[workflow]:
             if field in CODE_OWNED_SPEC_FIELDS or field in locked_fields:
@@ -1922,86 +1718,39 @@ def build_row_spec_payload(number, locked_fields, note, workflow, show_existing_
             existing = json.loads(spec_path.read_text(encoding="utf-8"))
             existing_content = {k: existing.get(k) for k in schema_hint if existing.get(k)} or None
     # A genuine revision (existing_content is set -- there's real
-    # on-disk content to fix) needs none of the fresh-CONCEPT context
-    # below: recent_titles_for_dedup and master_list_entry only matter
-    # when INVENTING a new title (a revision never touches the row's
-    # identity), and reviewed_examples is a "what does approved-quality
-    # writing look like" reference for composing something new, not
-    # relevant to a targeted edit of something that already exists.
-    # Measured (2026-08-18): these three together were ~10,650 of a
-    # ~30,000-character feedback-revision prompt, roughly a third of it,
-    # for zero benefit to that specific task -- skipped entirely here.
-    # Still computed normally for every OTHER caller (Manage table's own
-    # note field, fresh generation), where they're genuinely relevant.
+    # on-disk content to fix) needs no fresh-idea context: the dedup list
+    # and master_list_entry only matter when inventing a new title, and a
+    # revision never touches the row's identity. Measured (2026-08-18):
+    # they were about a third of a feedback-revision prompt, for nothing.
     is_revision = existing_content is not None
     concept_entry = None if is_revision or "title" in locked_fields else master_list_concept_entry(number)
-    reviewed_examples = None if is_revision else reviewed_spec_examples()
-    strong_backend = using_strong_creative_backend()
     trend_context = _quiet_spec_trend_context()
     trend_clause = _spec_trend_clause(trend_context)
-
     revision_clause = (
-        " existing_content shows what this row currently has for the fields you're "
-        "being asked to write. The human's note above is FEEDBACK on that content -- "
-        "what didn't work. REVISE existing_content accordingly: keep whatever the "
-        "note doesn't call out as a problem, change what it does. This is a targeted "
-        "fix, not a fresh unrelated idea -- stay recognizably the same story/subject "
-        "unless the note itself explicitly asks for something completely different. "
-        "IMPORTANT: a targeted fix still has to fully comply with every rule above "
-        "(format/golden rules, this project's own creative guidance) in EVERY beat "
-        "of your final answer, not just the one beat the note is actually about -- "
-        "confirmed failure mode: rewriting one beat's physical action while losing "
-        "an unrelated required detail elsewhere (e.g. the mouth-moving/lip-sync "
-        "rule on a beat you didn't even mean to touch, or the negative-prompt "
-        "baseline) because attention was on the note's specific complaint. Before "
-        "answering, re-check every beat you're returning -- including ones the note "
-        "never mentioned -- against those same rules, not just the one you revised."
+        " existing_content is what this video has now for the fields you're asked to "
+        "write, and the direction above is feedback on it. Revise it: keep what the "
+        "feedback doesn't call out, change what it does, and stay the same story unless "
+        "the feedback asks for a different one. Every beat you return, not only the one "
+        "the feedback is about, still follows THIS PROJECT'S RULES and SCRIPT FORMAT."
         if existing_content else ""
     )
-
-    payload = {
+    spec_path = DATA_DIR / f"spec_{number:03d}.json"
+    existing_spec = json.loads(spec_path.read_text(encoding="utf-8")) if spec_path.exists() else None
+    _genre, style_options = project_genre_and_styles()
+    return {
         "workflow": workflow,
+        "visual_style": tale_visual_style(existing_spec, style_options),
         "human_direction": note,
         "locked_fields": locked_fields or None,
         "master_list_entry": concept_entry,
         "recent_titles_for_dedup": None if is_revision else recent_titles_for_dedup(),
-        "reviewed_examples": reviewed_examples or None,
         "trend_context": trend_context,
         "existing_content": existing_content,
         "schema_hint": schema_hint,
+        "instructions": script_instructions(note, concept_entry, locked_fields=locked_fields,
+                                            dedup=not is_revision)
+                        + trend_clause + revision_clause,
     }
-    if strong_backend:
-        payload["instructions"] = lean_spec_instructions(
-            note, concept_entry, reviewed_examples, locked_fields=locked_fields) + trend_clause + revision_clause
-        return payload
-
-    # Skipped for a revision -- the EXISTING content (already in
-    # existing_content, already shown to the model via revision_clause)
-    # already embodies this project's style; a targeted adjustment
-    # doesn't need the style guide re-explained from scratch the way
-    # composing something brand new does.
-    if not is_revision:
-        payload["creative_guidance"] = creative_guidance_pointer()
-    payload["instructions"] = (
-        (f"THE HUMAN GAVE THIS EXACT CREATIVE DIRECTION -- YOUR ANSWER MUST BE "
-         f"BUILT FROM IT: {note!r}\n\n" if note else "") +
-        "locked_fields are already FINAL, written by the human directly -- "
-        "do not repeat them in your answer, only write the keys listed in "
-        "schema_hint, and make sure your answer is consistent with locked_fields "
-        "(e.g. if locked_fields has a title, your positive_prompt must match that "
-        "story, not a different one). "
-        + ("If master_list_entry is set and there's no human direction above, use "
-           "its exact idea and characters -- don't invent a different concept. " if concept_entry else "") +
-        "Check recent_titles_for_dedup for near-duplicates. "
-        + ("reviewed_examples are the human-approved bar (videos actually accepted, "
-           "not just drafted) -- avoid repeating their characters, setups or ideas, "
-           "and match their tone and tightness (a committed specific voice). " if reviewed_examples else
-           "reviewed_examples is empty -- nothing approved yet for this channel. ") +
-        "Follow creative_guidance."
-        + trend_clause
-        + revision_clause
-    )
-    return payload
 
 
 def _text_only_refusal(number, blank):
@@ -2079,20 +1828,12 @@ def write_row_spec(number, workflow, fields, note, verbose=False, show_existing_
         # explicitly edited/typed every single one (a note: only dirty-
         # vs-disk fields count, so this only triggers here if ALL of them
         # were actually touched) -- either way, 100% human-authored.
-        do_write_spec(number, json.dumps(spec), positive_prompt_is_human=True)
+        do_write_spec(number, json.dumps(spec), positive_prompt_is_human=True, negative_is_human=True)
         return
-    # The new minimal template (build_simple_spec_prompt) always asks for
-    # every base field at once -- no mechanism to hold some locked, and no
-    # mechanism to show existing content to revise -- so it only replaces
-    # the old JSON-context prompt when nothing's locked AND this isn't a
-    # feedback-driven revision (the common case this was tested against).
-    # A partial edit (some fields human-typed, others blank), or a
-    # feedback revision (which needs existing_content in the payload),
-    # still needs the JSON-context payload path, which DOES support both.
-    if using_strong_creative_backend() and not locked_fields and not show_existing_for_note:
-        prompt = build_simple_spec_prompt(number, note, workflow, title_locked="title" in locked_fields)
-    else:
-        prompt = _render_creative_prompt(payload)
+    # One prompt for every Tale: until v1.11.0 a Tale with nothing filled
+    # in got the project's editable template instead, so the same Tale was
+    # asked for differently depending on which boxes were empty.
+    prompt = _render_creative_prompt(payload, rules_for="scripts")
     if verbose:
         print(f"[dream_step] #{number}: prompt sent to the model:\n{prompt}\n")
     ok = _generate_and_write_spec(number, prompt, code_owned, extra_locked_fields=locked_fields, verbose=verbose)
@@ -2190,7 +1931,7 @@ def generate_feedback_revision(number, workflow, fields, note, verbose=False, ma
             "entirely.\" Address the feedback note's actual complaint "
             "specifically, don't just restate that you made changes."),
     }
-    prompt = _render_creative_prompt(payload)
+    prompt = _render_creative_prompt(payload, rules_for="scripts")
     if verbose:
         print(f"[dream_step] #{number}: feedback-preview prompt:\n{prompt}\n")
 
@@ -2212,6 +1953,7 @@ def generate_feedback_revision(number, workflow, fields, note, verbose=False, ma
         # be a worse failure mode than just validating what it gave us.
         content = {k: v for k, v in parsed.items()
                    if k not in ("response_type", "advice", "change_summary")}
+        ai_negative = "negative_prompt" in content and not (locked_fields and "negative_prompt" in locked_fields)
         content = {**existing_on_disk, **content}
         for field in CODE_OWNED_SPEC_FIELDS:
             content.pop(field, None)
@@ -2220,7 +1962,8 @@ def generate_feedback_revision(number, workflow, fields, note, verbose=False, ma
         content.update(code_owned)
         positive_prompt_is_human = bool(locked_fields and "positive_prompt" in locked_fields)
         try:
-            content = _validate_and_normalize_spec(number, content, positive_prompt_is_human=positive_prompt_is_human)
+            content = _validate_and_normalize_spec(number, content, positive_prompt_is_human=positive_prompt_is_human,
+                                                   negative_is_human=not ai_negative)
             change_summary = parsed.get("change_summary") or None
             return {"kind": "revision", "content": content, "change_summary": change_summary}, model_label
         except SystemExit as e:
@@ -2241,8 +1984,9 @@ def accept_feedback_revision(number, content):
     (see generate_feedback_revision) verbatim -- no AI call here, this is
     purely the write step for content the human already saw and accepted
     in the review UI. Goes through the exact same validated write path
-    (do_write_spec) as every other spec write."""
-    do_write_spec(number, json.dumps(content))
+    (do_write_spec) as every other spec write. Its negative prompt was
+    already settled when the revision was checked."""
+    do_write_spec(number, json.dumps(content), negative_is_human=True)
 
 
 def write_row_keyframes(number, workflow, fields, verbose=False, text_only=False, keep_pictures=()):
@@ -2311,7 +2055,7 @@ def write_row_keyframes(number, workflow, fields, verbose=False, text_only=False
                                          f"sub-key(s) shown in schema_hint's "
                                          f"fml2v_keyframe_prompts, consistent with those.")
             locked_fields["fml2v_keyframe_prompts"] = typed
-        if not _generate_and_write_keyframes(number, _render_creative_prompt(payload), verbose=verbose,
+        if not _generate_and_write_keyframes(number, _render_creative_prompt(payload, rules_for="pictures"), verbose=verbose,
                                              extra_locked_fields=locked_fields):
             raise SystemExit(f"[dream_step] #{number}: the AI couldn't produce the image "
                               f"prompt(s) in a form that passed validation -- see the attempts "
@@ -2909,10 +2653,8 @@ CONCEPTS:
 - A "spec" (spec_NNN.json) is one video's full content: title, premise (internal summary),
   positive_prompt (the actual animation prompt), negative_prompt, description (public-facing
   summary), tags, and workflow (t2v/i2v/fml).
-- positive_prompt MUST use the [Scene Setup]:/[Timeline & Audio Sync]: structure (see
-  format_rules.md) -- timestamped beats each with Video:/Audio: lines, most beats carrying
-  a real spoken line tagged with a voice (Voice A alone for one narrator/character;
-  Voice B/C/... only if the content genuinely needs more than one distinct voice).
+- positive_prompt is laid out as SCRIPT FORMAT (above) says. What happens in it, who
+  speaks and how much follow THIS PROJECT'S RULES (above) and the video's own idea.
 - workflow t2v = pure text-to-video, no reference image needed. i2v = needs exactly 1
   reference image (uploaded or already in the Dream's folder) -- positive_prompt/
   negative_prompt still render (same field as every workflow, no separate i2v-only
@@ -2944,11 +2686,11 @@ put it in "proposals" (proposals are ONLY for spec field content, per-number, ap
 loaded table -- e.g. title/positive_prompt/etc, never "delete" or any other action):
 - get_spec_content(number): read one row's actual saved spec content.
 - get_creative_fields() / save_creative_fields(...): read/save this project's Creative-tab
-  fields (genre, style, duration, resolution, concept directive, template). Saves take effect
+  fields (genre, style, duration, resolution, concept directive). Saves take effect
   immediately, no human approval step -- reversible by editing again.
-- get_golden_rules() / save_golden_rules(sections): read/save this project's golden_rules.md
-  (mechanical/render/style rules only -- never restate a creative fact here, that belongs in
-  Creative fields instead). Saves take effect immediately, reversible by editing again.
+- get_golden_rules() / save_golden_rules(sections): read/save this project's golden_rules.md,
+  its rules for ideas and scripts (the rules form on its Creative tab). Saves take effect
+  immediately, reversible by editing again.
 - list_videos(): every video in this project with its number/folder/stage.
 - propose_delete_video(number) / propose_render_video(number): for a DESTRUCTIVE or EXPENSIVE
   request (delete a video, start a render/rework), you MUST call the matching propose_ tool --
@@ -3050,20 +2792,20 @@ _CHAT_GET_SPEC_TOOL = {"type": "function", "function": {
 
 def _chat_get_creative_fields(**_ignored):
     """Read-only chat tool: this project's Creative-tab fields (genre,
-    style, duration, resolution, concept directive, template)."""
+    style, duration, resolution, concept directive)."""
     return json.dumps(creative_fields())
 
 
 _CHAT_GET_CREATIVE_FIELDS_TOOL = {"type": "function", "function": {
     "name": "get_creative_fields",
     "description": "Fetch this project's current Creative-tab fields (genre, style1, style2, "
-                    "duration_s, resolution, concept_directive, template).",
+                    "duration_s, resolution, concept_directive).",
     "parameters": {"type": "object", "properties": {}},
 }}
 
 
 def _chat_save_creative_fields(genre=None, style1=None, style2=None, duration_s=None,
-                                resolution=None, concept_directive=None, template=None, **_ignored):
+                                resolution=None, concept_directive=None, **_ignored):
     """Write chat tool: directly saves Creative-tab fields, same call as
     the GUI's own Save button (h_creative_fields_save) -- reversible by
     editing again, no confirmation required (see chat_with_agent's own
@@ -3080,8 +2822,7 @@ def _chat_save_creative_fields(genre=None, style1=None, style2=None, duration_s=
         style2 if style2 is not None else current.get("style2", ""),
         duration_s if duration_s is not None else current.get("duration_s"),
         resolution if resolution is not None else current.get("resolution"),
-        concept_directive if concept_directive is not None else current.get("concept_directive", ""),
-        template if template is not None else current.get("template", ""))
+        concept_directive if concept_directive is not None else current.get("concept_directive", ""))
     return "Saved. " + json.dumps(creative_fields())
 
 
@@ -3092,7 +2833,7 @@ _CHAT_SAVE_CREATIVE_FIELDS_TOOL = {"type": "function", "function": {
     "parameters": {"type": "object", "properties": {
         "genre": {"type": "string"}, "style1": {"type": "string"}, "style2": {"type": "string"},
         "duration_s": {"type": "integer"}, "resolution": {"type": "string"},
-        "concept_directive": {"type": "string"}, "template": {"type": "string"},
+        "concept_directive": {"type": "string"},
     }},
 }}
 
@@ -3181,7 +2922,7 @@ def chat_with_agent(project_name, message, history, numbers, model, model_name=N
     whatever confirmation flow the caller builds (see web_ui.py's
     h_chat/h_chat_confirm_action)."""
     payload = build_chat_payload(project_name, message, history, numbers)
-    prompt = _render_creative_prompt(payload)
+    prompt = _render_creative_prompt(payload, rules_for="scripts")
     tools = CHAT_BASE_TOOLS + (extra_tools or [])
     tool_fns = {**CHAT_BASE_TOOL_FNS, **(extra_tool_fns or {})}
     response, _history = _ollama_tool_completion(
@@ -3210,44 +2951,6 @@ def guess_animal_query(title):
     if m:
         return m.group(1).strip()
     return " ".join(title.strip().split()[:2])
-
-
-def reviewed_spec_examples(limit=3):
-    """title/premise/positive_prompt for a RANDOM sample of Tales a human
-    has actually moved into DREAMS_ROOT/Reviewed -- i.e. the approved
-    bar, not just whatever made it into concepts.md or got a spec
-    written. Deduping concept generation only against existing_list_tail
-    (the draft master list) can't catch a new concept re-treading an
-    animal/role/joke-type that already shipped, and gives the model no
-    signal on what tone actually cleared review vs. what merely got
-    drafted -- this supplies that signal.
-
-    Randomized rather than most-recent: always citing the same handful of
-    most-recent Tales as the style reference risks the model's own output
-    converging toward whatever those few happen to be, rather than the
-    full breadth of what's actually shipped -- a fresh random draw each
-    call keeps the style reference varied across a batch of generations.
-    limit=3 keeps the prompt tight -- a strong model needs a few good
-    examples, not an exhaustive dump.
-
-    Uses list_media_folders' existing reviewed-vs-active split rather
-    than re-deriving it. Returns [] if nothing's been reviewed yet."""
-    reviewed_numbers = [e["number"] for e in list_media_folders(PROJECT_DIR.name)
-                         if e["location"] == "reviewed" and e["number"] is not None]
-    sample_numbers = random.sample(reviewed_numbers, min(limit, len(reviewed_numbers)))
-    examples = []
-    for number in sample_numbers:
-        spec_path = DATA_DIR / f"spec_{number:03d}.json"
-        if not spec_path.exists():
-            continue
-        try:
-            spec = json.loads(spec_path.read_text(encoding="utf-8"))
-        except Exception:
-            continue
-        examples.append({"number": number, "title": spec.get("title"),
-                          "premise": spec.get("premise"),
-                          "positive_prompt": spec.get("positive_prompt")})
-    return examples
 
 
 def list_projects_with_analytics_data(exclude=None):
@@ -3399,8 +3102,6 @@ def build_concepts_request_payload(project_name, count, web_search_available,
         if web_search_available else
         "Drawing on what you already know about what performs well in this content genre, "
     )
-    reviewed_examples = reviewed_spec_examples()
-
     trend_context = None
     if use_trends:
         # One review per project per Refresh, saved on its Numbers page.
@@ -3436,12 +3137,10 @@ def build_concepts_request_payload(project_name, count, web_search_available,
         "existing_list_tail": existing_text[-2000:] if existing_text else None,
         "recent_titles": recent_titles or None,
         "replacing": replacing,
-        "reviewed_examples": reviewed_examples or None,
-        "creative_guidance": creative_guidance_pointer(),
         "trend_context": trend_context,
         # No animal/role fields: those were ChatAiMals' own format, and a
         # channel about something else (dreams) got animal characters from
-        # them. What a concept contains is creative_guidance's business.
+        # them. What an idea contains is the project's rules' business.
         "schema_hint": [{"number": "int", "title": "string",
                           "idea": "string -- one sentence: who or what the video is about",
                           "line": "string -- one sample line"}],
@@ -3452,20 +3151,9 @@ def build_concepts_request_payload(project_name, count, web_search_available,
             f"recent_titles (this channel's videos so far). "
             + ("replacing lists ideas the person turned down: write new ones, not "
                "versions of these. " if replacing else "") +
-            ""
-            + ("Also check reviewed_examples -- videos a human has actually "
-               "approved, the real creative bar, not just whatever's been drafted -- for "
-               "two things: (1) don't repeat a character, setup or joke that "
-               "already shipped there, and (2) match the tightness and tone those "
-               "examples show rather than just the broader style described "
-               "in creative_guidance. " if reviewed_examples else
-               "reviewed_examples is empty -- nothing's been reviewed/approved yet for "
-               "this channel, so rely on creative_guidance alone. ") +
-            "Use "
-            "creative_guidance (this channel's own CREATIVE.md) as the source of truth for "
-            "tone, format, and what kind of concept fits this channel -- research is for "
-            "what performs well in the genre, not for overriding the channel's own "
-            "established style."
+            "What an idea is about, its tone and what must vary follow THIS PROJECT'S "
+            "RULES; research is for what performs well in the genre, never for overriding "
+            "them."
             + trend_clause
         ),
     }
@@ -3563,7 +3251,8 @@ def clear_spec_content(number):
         shutil.rmtree(staging_dir)
 
 
-def do_write_spec(number, spec_json_str, allow_custom_beats=False, positive_prompt_is_human=False):
+def do_write_spec(number, spec_json_str, allow_custom_beats=False, positive_prompt_is_human=False,
+                  negative_is_human=False):
     """Write (or overwrite) spec_{number:03d}.json from a JSON string,
     validating required fields and forcing the correct filename/path/
     "number" value -- the agent supplies data, this function owns
@@ -3595,7 +3284,8 @@ def do_write_spec(number, spec_json_str, allow_custom_beats=False, positive_prom
             f"--spec-json argument -- a heredoc needs no escaping at all and avoids "
             f"this entire class of error.")
 
-    spec = _validate_and_normalize_spec(number, spec, allow_custom_beats, positive_prompt_is_human)
+    spec = _validate_and_normalize_spec(number, spec, allow_custom_beats, positive_prompt_is_human,
+                                        negative_is_human=negative_is_human)
 
     spec_path = DATA_DIR / f"spec_{number:03d}.json"
     old_title = load_json(spec_path, {}).get("title")
@@ -3650,24 +3340,11 @@ def sync_master_list_entry(number, title, premise):
     concept_list_path.write_text(text, encoding="utf-8")
 
 
-# What counts as "the mouth" for the lip-sync rule: ChatAiMals' own rule
-# says "beak/mouth", and a dung beetle's script that kept saying
-# "mandibles" failed the check three times in a row (review 2026-12-21).
-MOUTH_WORDS = re.compile(r"\b(mouth\w*|beaks?|bills?|jaws?|mandibles?|snouts?|muzzles?|lips|maw)\b", re.I)
+# An Audio: line that opens with a quote mark is spoken words without
+# their voice tag: '- Audio: "All quiet."' instead of
+# '- Audio: Voice A [Owl]: All quiet.'
+_UNTAGGED_SPEECH = re.compile(r'- Audio:[ \t]*[\'"‘’“”]')
 
-# A spoken line is what follows a "Voice A [role]:" tag, or anything in
-# quote marks. Counting only quoted lines failed every script that obeyed
-# ChatAiMals' own rule to write lines WITHOUT quote marks (they make the
-# video model draw subtitles): #201-202 used 15 Gemini calls on
-# 21-22 Dec 2026 and got no script. The quote pattern includes the plain
-# apostrophe ' because smaller local models quote with it; the lookarounds
-# keep contractions (it's, don't) from counting as a quote pair.
-_QUOTED_LINE = re.compile(r'(?<![A-Za-z])[\'"‘’“”].{3,}[\'"‘’“”](?![A-Za-z])')
-_VOICE_LINE = re.compile(r"Voice [A-Z]\s*\[[^\]\n]*\]\s*:[ \t]*\S[^\n]{2,}")
-
-
-def has_spoken_line(beat):
-    return bool(_VOICE_LINE.search(beat) or _QUOTED_LINE.search(beat))
 
 _HEADER_VARIANTS = (
     ("[Scene Setup]:", r"^[ \t*#]*\[?[ \t]*scene[ \t]+setup[ \t]*\]?[ \t]*:?[ \t*]*(?=\S|$)"),
@@ -3692,8 +3369,9 @@ def normalize_prompt_headers(text):
 # garbled burned-in captions, its AI-written negative prompt having none
 # of these (review 2026-12-21). Added to the saved script, where they can
 # be seen, never injected at render time (see generate_dream.py).
-# Only when the negative says nothing about text at all: one that already
-# has "text" or "subtitles" (ChatAiMals' do) is kept exactly as written.
+# Only to a negative the AI wrote, and only when it says nothing about
+# text at all: one that already has "text" or "subtitles" (ChatAiMals' do)
+# is kept exactly as written, and a person's own is never touched.
 NEGATIVE_TEXT_TERMS = ("text overlay", "subtitles")
 _TEXT_WORDS = re.compile(r"\b(text|subtitles?|captions?|lettering|words)\b", re.I)
 
@@ -3704,14 +3382,19 @@ def ensure_negative_terms(negative):
     return ", ".join(NEGATIVE_TEXT_TERMS + (negative.strip(),)) if negative.strip() else ", ".join(NEGATIVE_TEXT_TERMS)
 
 
-def _validate_and_normalize_spec(number, spec, allow_custom_beats=False, positive_prompt_is_human=False):
+def _validate_and_normalize_spec(number, spec, allow_custom_beats=False, positive_prompt_is_human=False,
+                                 negative_is_human=False):
     """The validation core of do_write_spec, split out so AI-composed
     content can be validated the exact same way as anything else written
     through do_write_spec, which is the only place that actually
     persists; this function just enforces every rule a spec has to pass
     either way. Mutates and returns spec (sets "number", applies the
     default negative_prompt) -- raises SystemExit on any failure,
-    same as do_write_spec always has."""
+    same as do_write_spec always has.
+
+    negative_is_human: the negative prompt is a person's (typed, or
+    already saved), so NEGATIVE_TEXT_TERMS are not added to it. Until
+    v1.11.0 they were added at every save, so deleting them never stuck."""
     spec["number"] = number
     # An imported video's title is its YouTube title and goes back as it is.
     if spec.get("source") != "youtube" and isinstance(spec.get("title"), str):
@@ -3721,7 +3404,8 @@ def _validate_and_normalize_spec(number, spec, allow_custom_beats=False, positiv
         spec["negative_prompt"] = DEFAULT_NEGATIVE_PROMPT
         print(f"[dream_step] no negative_prompt given -- applied the confirmed "
               f"default: {DEFAULT_NEGATIVE_PROMPT!r}", flush=True)
-    elif isinstance(spec["negative_prompt"], str) and spec.get("source") != "youtube":
+    elif isinstance(spec["negative_prompt"], str) and spec.get("source") != "youtube" \
+            and not negative_is_human:
         spec["negative_prompt"] = ensure_negative_terms(spec["negative_prompt"])
 
     missing = [f for f in REQUIRED_SPEC_FIELDS if f not in spec]
@@ -3771,53 +3455,21 @@ def _validate_and_normalize_spec(number, spec, allow_custom_beats=False, positiv
         # music/sfx/silence, never an omitted one.
         beats_missing_lines = [i + 1 for i, seg in enumerate(segments)
                                 if "- Video:" not in seg or "- Audio:" not in seg]
-        has_voice_tag = bool(re.search(r"Voice [A-Z]\s*\[", positive_prompt))
-        # Quoted or not: see has_spoken_line.
-        beats_with_dialogue = sum(1 for seg in segments if has_spoken_line(seg))
-        # Confirmed failure (Tale #81): beats present, but only ONE beat
-        # carried any actual spoken dialogue -- the rest were pure silent
-        # visual description, and most of the original line got dropped
-        # rather than spread across beats. "Has the structure" isn't the
-        # same as "has enough narrative content." Proportional (60%,
-        # rounded up) rather than a flat floor of 3 -- a flat floor was
-        # fine for the old fixed 4-beat format (3 of 4 = 75%) but silently
-        # gets too lax as videos get longer and beat count grows with them
-        # (3 of 10 beats having dialogue would leave most of a longer
-        # piece silent). ceil(0.6n) reduces to the original 3-of-4 ratio
-        # exactly at n=4, and scales from there instead of staying fixed.
-        required_dialogue_beats = -(-6 * len(segments) // 10) if segments else 0
-        # Confirmed failure (2026-08-19, a feedback-driven revision):
-        # dialogue beats existed and passed every check above, but none
-        # of them described the mouth moving at all -- golden_rules.md's
-        # lip-sync rule (character dialogue needs the mouth explicitly
-        # moving in the Video: line; voiceover needs it explicitly kept
-        # closed/still) had been silently dropped from beats the note
-        # never even asked to touch, because attention was on an
-        # unrelated targeted fix. A prompt-level reminder alone didn't
-        # reliably prevent this (confirmed via a live retest that still
-        # failed after adding one) -- enforced mechanically here
-        # instead, the same way beat count/structure already is.
-        #
-        # Gated on the rule actually being PRESENT in this project's own
-        # active rules, not hardcoded as a universal requirement --
-        # checks this project's own golden_rules.md (where this rule
-        # happens to live today) AND its own CREATIVE.md (in
-        # case a project's own style notes state it, or a future project
-        # explicitly opts out by not mentioning it), so a project that
-        # genuinely doesn't use this convention isn't force-validated
-        # against a rule that was never actually asked of it here. Reads
-        # from the same two sources the model's own prompt already gets
-        # (format_rules()/creative_guidance_pointer()) rather than a
-        # second, independent copy of the requirement baked into this
-        # function -- if those files stop mentioning "mouth", this check
-        # stops applying too, automatically.
-        project_requires_mouth_rule = "mouth" in (
-            (format_rules() or "") + (creative_guidance_pointer() or "")
-        ).lower()
-        beats_with_dialogue_missing_mouth = [
-            i + 1 for i, seg in enumerate(segments)
-            if has_spoken_line(seg) and not MOUTH_WORDS.search(seg)
-        ] if project_requires_mouth_rule else []
+        # A spoken line needs its voice tag: the voice is picked from it.
+        # Whether a video speaks at all, and how much, is the project's and
+        # the Tale's business: until v1.11.0 this check also wanted speech
+        # in 60% of beats and a mouth or beak named in each of them, rules
+        # of the tool's own that a project's rules could contradict (#96
+        # needed a stitched-shut mouth). A spoken line without its tag is
+        # recognised by an Audio: line that opens with a quote mark.
+        beats_untagged_speech = [i + 1 for i, seg in enumerate(segments)
+                                 if _UNTAGGED_SPEECH.search(seg)]
+        # The clip is cut at its length whatever the timeline says: a last
+        # beat ending later loses its end (#141 and #143 lost their last
+        # words), one ending sooner leaves the rest to the video model.
+        stamps = re.findall(r"(\d{2}):(\d{2})-(\d{2}):(\d{2}):", positive_prompt)
+        _, _, clip_s = project_render_settings()
+        timeline_end = int(stamps[-1][2]) * 60 + int(stamps[-1][3]) if stamps else None
 
         if missing_headers or len(segments) < 2:
             problem = (f"missing required section header(s): {missing_headers}"
@@ -3862,12 +3514,12 @@ def _validate_and_normalize_spec(number, spec, allow_custom_beats=False, positiv
                       f"typed directly, not AI-composed): {message}", flush=True)
             else:
                 raise SystemExit(f"[dream_step] {message}")
-        elif not has_voice_tag:
+        elif beats_untagged_speech:
             message = (
-                f"positive_prompt has the required structure, but no "
-                f"'Voice A [role]:' (or Voice B/C/...) tag was found before any "
-                f"dialogue line -- every spoken line needs a voice tag, even "
-                f"when there's only one voice in the piece.\n"
+                f"positive_prompt has a spoken line with no voice tag in beat(s) "
+                f"{beats_untagged_speech} (counting from 1, in order): the Audio: line "
+                f"opens with quoted words. A spoken line goes after its tag, e.g. "
+                f"'- Audio: Voice A [who is speaking]: the words'.\n"
                 f"REQUIRED FORMAT:\n{BEAT_FORMAT_EXAMPLE}\n"
                 f"Pass --allow-custom-beats only if this specific rework has a "
                 f"documented reason to skip this.")
@@ -3876,42 +3528,12 @@ def _validate_and_normalize_spec(number, spec, allow_custom_beats=False, positiv
                       f"typed directly, not AI-composed): {message}", flush=True)
             else:
                 raise SystemExit(f"[dream_step] {message}")
-        elif beats_with_dialogue < required_dialogue_beats:
+        elif timeline_end is not None and timeline_end != clip_s:
             message = (
-                f"positive_prompt has the required structure, "
-                f"but only {beats_with_dialogue}/{len(segments)} beats contain "
-                f"a spoken line (Voice A [role]: the words, inside the beat's own "
-                f"Audio: line, with or without quote marks) -- confirmed too thin (Tale #81 had "
-                f"dialogue in only 1 of 4 beats and needed far more narrative).\n"
-                f"REQUIRED: at least {required_dialogue_beats} of {len(segments)} "
-                f"beats need a real spoken line, not just silent visual "
-                f"description. If your dialogue is one long line, SPLIT it "
-                f"across beats rather than compressing it into one -- see how "
-                f"each beat below carries its own piece of the "
-                f"line:\n{BEAT_FORMAT_EXAMPLE}\n"
-                f"Pass --allow-custom-beats only if this specific rework has a "
-                f"documented reason to skip this.")
-            if positive_prompt_is_human:
-                print(f"[dream_step] WARNING (proceeding -- positive_prompt was "
-                      f"typed directly, not AI-composed): {message}", flush=True)
-            else:
-                raise SystemExit(f"[dream_step] {message}")
-        elif beats_with_dialogue_missing_mouth:
-            message = (
-                f"positive_prompt has real dialogue in beat(s) "
-                f"{beats_with_dialogue_missing_mouth} (counting from 1, in order), "
-                f"but no mouth (or beak, bill, jaws, mandibles, snout, muzzle, lips) "
-                f"is mentioned anywhere in those beats -- "
-                f"golden_rules.md requires every beat with spoken dialogue to "
-                f"explicitly describe the mouth moving in the Video: line (or, for "
-                f"voiceover, explicitly keep the mouth closed/still) -- never mixed "
-                f"in the same clip. Confirmed to get silently dropped during a "
-                f"targeted revision that was focused on something else entirely.\n"
-                f"REQUIRED: for each beat listed above, either add \"mouth moving\" "
-                f"(or equivalent) to its Video: line if the dialogue is on-camera, "
-                f"or make clear the mouth stays closed/still if it's voiceover.\n"
-                f"Pass --allow-custom-beats only if this specific rework has a "
-                f"documented reason to skip this.")
+                f"positive_prompt's last beat ends at {timeline_end // 60:02d}:{timeline_end % 60:02d}, "
+                f"but the clip is {clip_s // 60:02d}:{clip_s % 60:02d} long: the last beat must end "
+                f"exactly there. Anything after it is cut off; anything short of it is left to "
+                f"the video model.")
             if positive_prompt_is_human:
                 print(f"[dream_step] WARNING (proceeding -- positive_prompt was "
                       f"typed directly, not AI-composed): {message}", flush=True)
@@ -5403,7 +5025,7 @@ def renumber_media_folder(folder_name, location, new_number):
         spec["fml2v_keyframe_prompts"] = script["fml2v_keyframe_prompts"]
     # allow_custom_beats: this is the script the video was really made
     # from, so it is recorded as it was, not checked against today's rules.
-    do_write_spec(new_number, json.dumps(spec), allow_custom_beats=True)
+    do_write_spec(new_number, json.dumps(spec), allow_custom_beats=True, negative_is_human=True)
 
     index = [e for e in index if not (isinstance(e, dict) and (
         e.get("number") == new_number or (e.get("number") == old_number and e.get("folder") == folder_name)))]
@@ -7195,8 +6817,7 @@ def build_creative_draft_payload(project_name, concept):
     writes afterward.
 
     concept can be blank -- same "blank means the AI has full creative
-    freedom" pattern as concept_directive/build_simple_spec_prompt's
-    title, not an error case (the button that triggers this used to
+    freedom" pattern as concept_directive's not an error case (the button that triggers this used to
     hard-block with an alert on empty input; that was a real
     inconsistency with how every other blank-is-valid field behaves)."""
     if concept:
@@ -7229,10 +6850,8 @@ def build_creative_draft_payload(project_name, concept):
 
 def draft_creative_fields(project_name, concept):
     payload = build_creative_draft_payload(project_name, concept)
-    # Drafting these facts is a style task -- format_rules.md's mechanical
-    # rules already apply to every project regardless of what's drafted
-    # here, so they don't belong duplicated into the draft itself either.
-    prompt = _render_creative_prompt(payload, include_format_rules=False)
+    # This drafts the Creative tab itself, so it is sent none of it.
+    prompt = _render_creative_prompt(payload, rules_for=None)
     content, history = _creative_completion(prompt)
     if not (content.get("genre") or content.get("style1")):
         raise SystemExit("[dream_step] model returned an empty creative draft.")
@@ -7243,7 +6862,7 @@ def draft_creative_fields(project_name, concept):
     }
 
 
-def save_creative_fields(project_name, genre, style1, style2, duration_s, resolution, concept_directive, template_body):
+def save_creative_fields(project_name, genre, style1, style2, duration_s, resolution, concept_directive):
     """The only path that writes the REAL CREATIVE.md -- takes the
     Creative tab FORM's current field values (a human clicking Save in
     their own tool, not an agent writing the file directly -- CREATIVE.md
@@ -7252,7 +6871,7 @@ def save_creative_fields(project_name, genre, style1, style2, duration_s, resolu
     this file's shape."""
     display_name = project_name
     text = compose_creative_md(display_name, genre, [style1, style2], duration_s,
-                                resolution, concept_directive, template_body)
+                                resolution, concept_directive)
     target = DATA_DIR / "CREATIVE.md"
     target.write_text(text, encoding="utf-8")
     return target
@@ -7352,12 +6971,9 @@ def do_new_project(name, args):
 
     # Scaffold the rest of a real project: empty index.json (machine-owned
     # from here on), Reviewed/ for finalized videos, and a CREATIVE.md STUB.
-    # 2026-08-12: CREATIVE.md's job narrowed to project-FACTS (genre,
-    # visual style) plus its own live copy of the spec-prompt template
-    # (see PROMPT_TEMPLATE_SECTION_HEADER/project_prompt_template) --
-    # every mechanical/render-quality RULE moved to the shared
-    # golden_rules.md instead, so a fresh project's stub no longer needs
-    # to scaffold sections for those. Genre/visual style come pre-filled
+    # CREATIVE.md holds the project's facts (genre, visual style, clip
+    # length, concept directive); its rules are in golden_rules.md, so a
+    # fresh project's stub has no rule sections to scaffold. Genre/visual style come pre-filled
     # with sensible defaults (this pipeline's own proven starting point)
     # that a human is expected to edit, not blank placeholders -- a new
     # project should work immediately, tweak from there. Never
@@ -7379,7 +6995,7 @@ def do_new_project(name, args):
                 name, genre="Comedy", styles=list(_FALLBACK_STYLE_OPTIONS),
                 duration_s=_FALLBACK_RENDER_DURATION_S,
                 resolution=f"{_FALLBACK_RENDER_WIDTH}x{_FALLBACK_RENDER_HEIGHT}",
-                concept_directive="", template_body=default_spec_prompt_template()),
+                concept_directive=""),
             encoding="utf-8")
 
     print(f"[dream_step] >>> Created project '{name}' at {project_dir}, with "
@@ -7808,7 +7424,7 @@ def apply_channel_setup(fields):
         cf = creative_fields()
         save_creative_fields(PROJECT_DIR.name, (fields.get("genre") or cf["genre"]).strip(),
                              (fields.get("style1") or cf["style1"]).strip(), (fields.get("style2") or cf["style2"]).strip(),
-                             cf["duration_s"], cf["resolution"], premise, cf["template"])
+                             cf["duration_s"], cf["resolution"], premise)
     draft = load_json(youtube_dir / "channel_setup.json", {})
     save_json(youtube_dir / "channel_setup.json", {**draft, "applied_at": datetime.now().strftime("%Y-%m-%dT%H:%M:%S")})
     if name != PROJECT_DIR.name:
@@ -8094,7 +7710,8 @@ def _merge_and_validate_spec(number, updates):
     existing = json.loads(spec_path.read_text(encoding="utf-8")) if spec_path.exists() else {}
     existing.update(updates)
     existing.pop("number", None)
-    return _validate_and_normalize_spec(number, existing, allow_custom_beats=True)
+    # A partial save (pictures, weights) never rewrites the saved negative.
+    return _validate_and_normalize_spec(number, existing, allow_custom_beats=True, negative_is_human=True)
 
 
 def merge_and_write_spec(number, updates):
@@ -8319,6 +7936,8 @@ def _generate_spec_content(number, prompt, code_owned, max_validation_retries=3,
         if verbose:
             print(f"[dream_step] #{number}: attempt {attempt} raw model response:\n"
                   f"{json.dumps(content, indent=2)}\n")
+        ai_negative = "negative_prompt" in content and not (
+            extra_locked_fields and "negative_prompt" in extra_locked_fields)
         content = {**existing_on_disk, **content}
         for field in CODE_OWNED_SPEC_FIELDS:
             content.pop(field, None)  # never trust the model's copy, even if present
@@ -8333,7 +7952,8 @@ def _generate_spec_content(number, prompt, code_owned, max_validation_retries=3,
         # because some OTHER field on the same row was AI-composed.
         positive_prompt_is_human = bool(extra_locked_fields and "positive_prompt" in extra_locked_fields)
         try:
-            content = _validate_and_normalize_spec(number, content, positive_prompt_is_human=positive_prompt_is_human)
+            content = _validate_and_normalize_spec(number, content, positive_prompt_is_human=positive_prompt_is_human,
+                                                   negative_is_human=not ai_negative)
             record_script_check(number, attempt, None)
             return content
         except SystemExit as e:
@@ -8485,12 +8105,8 @@ def _interactive_spec(s):
             print(f"[dream_step] >>> #{number}: {error} Skipping for now.")
             continue
 
-        if using_strong_creative_backend():
-            prompt = build_simple_spec_prompt(number, note, workflow)
-        else:
-            payload = build_spec_request_payload(number, note, workflow=workflow)
-            prompt = _render_creative_prompt(payload)
-        _generate_and_write_spec(number, prompt, code_owned)
+        payload = build_spec_request_payload(number, note, workflow=workflow)
+        _generate_and_write_spec(number, _render_creative_prompt(payload, rules_for="scripts"), code_owned)
 
 
 def _generate_keyframes_content(number, prompt, max_validation_retries=3,
@@ -8569,7 +8185,7 @@ def _interactive_keyframes(s):
         if payload is None:
             print(f"[dream_step] >>> #{number}: no spec exists yet -- skipping.")
             continue
-        prompt = _render_creative_prompt(payload)
+        prompt = _render_creative_prompt(payload, rules_for="pictures")
         _generate_and_write_keyframes(number, prompt)
 
 
@@ -8619,10 +8235,7 @@ def _interactive_new_project(name):
     if count_str.strip().isdigit():
         count = int(count_str.strip())
         payload = build_concepts_request_payload(name, count, web_search_available=True)
-        # Concepts are title/premise/animal/role/line only -- no
-        # positive_prompt involved, so format_rules.md's mechanical rules
-        # have nothing to compose here.
-        prompt = _render_creative_prompt(payload, include_format_rules=False)
+        prompt = _render_creative_prompt(payload, rules_for="ideas")
         print(f"[dream_step] researching {count} concepts (this dispatches a real "
               f"web-search-capable request via the local Ollama model, may take a "
               f"while)...", flush=True)
@@ -8636,38 +8249,31 @@ def _interactive_new_project(name):
     run_interactive(name)
 
 
-def _render_creative_prompt(payload, include_format_rules=True):
-    """Turn a request payload (build_spec_request_payload/
-    build_keyframes_request_payload/build_concepts_request_payload's
-    shape) into a single completion prompt -- no file, no separate
-    process, the model just gets the full context in one string and
-    returns JSON directly.
+def _render_creative_prompt(payload, rules_for="scripts"):
+    """Turn a request payload into one completion prompt. The model gets,
+    in this order: this project's rules (project_rules_text: its Creative
+    tab, the parts meant for rules_for), for scripts the tool's SCRIPT
+    FORMAT, then the task and its context as JSON.
 
-    format_rules (the shared, pipeline-wide mechanical prompt-format
-    rules) and creative_guidance (this project's own CREATIVE.md, its
-    STYLE) are pulled out of the JSON context blob and given their own
-    explicit, clearly labeled sections up front instead -- a small model
-    is more likely to actually follow a short standalone instruction
-    block than a large doc string buried as one more value inside a big
-    JSON object. include_format_rules=False for calls that never touch
-    positive_prompt (e.g. concepts, which only ask for title/premise) --
-    there's nothing in format_rules.md relevant to compose, and every
-    token spent on it is one the model isn't spending on the actual task.
-    A human's own typed field content always wins verbatim regardless --
+    rules_for: "scripts" (scripts and the help chat), "ideas", "pictures",
+    or None for a request that drafts the Creative tab itself. The rules
+    are labelled as this project's, not as format rules: until v1.11.0
+    they went out as "FORMAT RULES -- mechanical, apply to every project",
+    next to a format check of the tool's own that could disagree with them
+    (#201-202 failed 15 Gemini calls on quote marks, 22 Dec 2026).
+    A person's own typed field content always wins verbatim regardless --
     see write_row_spec's locked_fields / positive_prompt_is_human."""
     shape = "array" if isinstance(payload.get("schema_hint"), list) else "object"
     instructions = payload.pop("instructions")
-    creative_style = payload.pop("creative_guidance", None)
+    payload.pop("creative_guidance", None)   # older payload shape: now in the rules section
     sections = []
-    if include_format_rules:
-        rules = format_rules()
-        if rules:
-            sections.append(
-                "=== FORMAT RULES -- mechanical, apply to every project, do not "
-                f"deviate unless a human typed the field content directly ===\n{rules}")
-    if creative_style:
-        sections.append(
-            f"=== THIS PROJECT'S CREATIVE STYLE (its own CREATIVE.md) ===\n{creative_style}")
+    rules = project_rules_text(rules_for) if rules_for else ""
+    if rules:
+        sections.append("=== THIS PROJECT'S RULES (from its Creative tab: they decide what the "
+                        f"video is and how it plays) ===\n{rules}")
+    if rules_for == "scripts":
+        sections.append("=== SCRIPT FORMAT (the tool's own, the same for every project) ===\n"
+                        + script_format_text())
     sections.append(f"=== TASK ===\n{instructions}")
     sections.append(f"Context (JSON):\n{json.dumps(payload, indent=2)}")
     sections.append(

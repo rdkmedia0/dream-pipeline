@@ -4,7 +4,7 @@ Run from the repo root:  python -m unittest discover -s tests
 
 ComfyUI gets positive_prompt word for word as the positive prompt, so a
 "no second tail" in it names a second tail to the model. The writer is told
-this on both paths (Gemini's lean hint and the local model's full hint), the
+this in the script format sent with every script request, the
 help chat is told it, and the Tale page's label says it to the person.
 """
 import sys
@@ -21,11 +21,10 @@ DATA_ROOT = _test_root.ROOT  # the throwaway data folder dream_step reads
 
 
 class PositivePromptTest(unittest.TestCase):
-    def test_both_writer_hints_say_it_is_the_positive_prompt(self):
+    def test_the_script_format_says_it_is_the_positive_prompt(self):
         self.assertIn("positive prompt", ds.POSITIVE_PROMPT_PURPOSE)
         self.assertIn("negative_prompt", ds.POSITIVE_PROMPT_PURPOSE)
-        self.assertTrue(ds.SPEC_SCHEMA_HINT["positive_prompt"].endswith(ds.POSITIVE_PROMPT_PURPOSE))
-        self.assertTrue(ds.lean_positive_prompt_hint().endswith(ds.POSITIVE_PROMPT_PURPOSE))
+        self.assertIn(ds.POSITIVE_PROMPT_PURPOSE.strip(), ds.script_format_text())
 
     def test_chat_is_told_too(self):
         self.assertIn("sent to the video model as its positive prompt", ds.CHAT_TOOL_BRIEFING)
