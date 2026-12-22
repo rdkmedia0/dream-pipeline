@@ -3206,7 +3206,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.13.10</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.13.11</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
@@ -9947,7 +9947,9 @@ async function removeSlotImages(items) {
 }
 
 // The pictures a slot had before (ds.keep_earlier_picture), each shown next
-// to the one in use: which is better is a question for the eye. One that is
+// to the one in use: which is better is a question for the eye. Use and
+// Delete sit under the previous picture and say so (the user, 22 December:
+// "this menu is a little confusing, which will it delete?"). One that is
 // put back changes places with the one in use, so nothing is lost by trying.
 async function openEarlierPictures(number, slot) {
   const overlay = document.createElement('div');
@@ -9981,15 +9983,17 @@ async function openEarlierPictures(number, slot) {
                ${caption('In use', ((row.pictures || {})[slot] || {}).info || {})}`
             : '<div class="mf-no-picture muted">No picture in use</div>'}</figure>
           <figure><img src="${address(p)}" alt="The previous image">
-            ${caption(pictures.length > 1 ? `Previous, ${chosen + 1} of ${pictures.length}` : 'Previous', p)}</figure>
+            ${caption(pictures.length > 1 ? `Previous, ${chosen + 1} of ${pictures.length}` : 'Previous', p)}
+            ${p.prompt ? `<details><summary>The words it was drawn from</summary><p class="mf-confirm-message">${esc(p.prompt)}</p></details>` : ''}
+            <div class="mf-earlier-actions">
+              <button type="button" id="earlier-use" class="btn-primary">Use previous</button>
+              <button type="button" id="earlier-delete">Delete previous</button>
+            </div></figure>
         </div>
         ${pictures.length > 1 ? `<div class="mf-earlier-strip">${pictures.map((q, i) =>
           `<button type="button" aria-pressed="${i === chosen}" aria-label="Previous image ${i + 1}"><img src="${address(q)}" alt=""></button>`).join('')}</div>` : ''}
-        ${p.prompt ? `<details><summary>The words it was drawn from</summary><p class="mf-confirm-message">${esc(p.prompt)}</p></details>` : ''}
         <div class="mt-5 row row-end">
-          <button type="button" id="earlier-delete">Delete</button>
           <button type="button" id="earlier-close">Close</button>
-          <button type="button" id="earlier-use" class="btn-primary">Use this one</button>
         </div>
       </div>`;
     overlay.querySelectorAll('.mf-earlier-strip button').forEach((b, i) => { b.onclick = () => { chosen = i; draw(); }; });

@@ -237,5 +237,20 @@ class ReservePointsToTheTalePageTest(unittest.TestCase):
         self.assertIn("under the video (Reserve). ` +", PAGE)
 
 
+class PreviousImageButtonsTest(unittest.TestCase):
+    """The user (22 December), on the previous-images window: "this menu is
+    a little confusing, which will it delete?" Use and Delete act on the
+    previous picture, so they sit under it and say so; Close stays apart."""
+
+    def test_buttons_under_the_previous_picture(self):
+        i = PAGE.index('<img src="${address(p)}" alt="The previous image">')
+        j = PAGE.index('</figure>', i)
+        under = PAGE[i:j]
+        self.assertIn('id="earlier-use" class="btn-primary">Use previous</button>', under)
+        self.assertIn('id="earlier-delete">Delete previous</button>', under)
+        self.assertNotIn("earlier-close", under)
+        self.assertNotIn(">Use this one<", PAGE)
+
+
 if __name__ == "__main__":
     unittest.main()
