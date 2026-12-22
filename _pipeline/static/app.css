@@ -898,8 +898,8 @@ button.badge { border: none; min-height: 0; line-height: inherit; cursor: pointe
 .mf-slot:has(.mf-write-tick:checked) .mf-mark-write { display: inline-flex; }
 .mf-pic-ref { display: none; position: absolute; left: 50%; bottom: 46px; transform: translateX(-50%); padding: 2px 8px; border-radius: 999px; background: var(--accent); color: var(--accent-fg); font-size: 11px; white-space: nowrap; pointer-events: none; }
 .mf-slot:has(.mf-ref-tick:checked) .mf-pic-ref { display: block; }
-.mf-ref-note { display: none; margin: 0; font-size: 12px; color: var(--accent); }
-.mf-slot:has(.mf-ref-tick:checked) .mf-ref-note { display: block; }
+.mf-ref-note { visibility: hidden; margin: 0; font-size: 12px; line-height: 1.4; color: var(--accent); }
+.mf-slot:has(.mf-ref-tick:checked) .mf-ref-note { visibility: visible; }
 .mf-ctl { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
 .mf-ctl-head { display: none; }
 .mf-ctl-row { display: flex; flex-wrap: wrap; gap: 8px; }

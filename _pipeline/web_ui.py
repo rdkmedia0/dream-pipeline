@@ -3206,7 +3206,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.13.14</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.13.15</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
@@ -9881,8 +9881,12 @@ function manageSlotHtml(number, workflow, slot, hasImage, promptValue, promptFie
         `${isRef ? ' checked' : ''} onchange="setRefSlot(${number}, '${slot}', this.checked)"`) : '')
     : writeChip;
   // Said in words while it is on, not only in the tooltip: a phone has no
-  // hover, and a first-time user can't guess what Reference does.
-  const refNote = fml && hasImage ? `<p class="mf-ref-note">${REF_NOTE}</p>` : '';
+  // hover, and a first-time user can't guess what Reference does. Every
+  // frame keeps the line's space, shown or not, so switching Reference on
+  // doesn't push the prompt down or put the three frames out of line (the
+  // user, 22 December: "there should be space for it rather than pushing
+  // the box down").
+  const refNote = fml ? `<p class="mf-ref-note">${REF_NOTE}</p>` : '';
   // The prompt box always exists, even with a picture: Write prompt fills
   // it, and a render reads it. Two lines until it is tapped.
   const prompt = `<textarea class="mf-slot-prompt" data-field="${promptField}" rows="2" aria-label="${name} prompt"

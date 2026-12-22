@@ -300,7 +300,10 @@ class ReferenceSaysWhatItDoesTest(unittest.TestCase):
         self.assertIn("chip('mf-ref-tick', 'pin', 'Reference', REF_NOTE,", PAGE)
         self.assertIn('<p class="mf-ref-note">${REF_NOTE}</p>', PAGE)
         css = (Path(web_ui.__file__).parent / "static" / "app.css").read_text(encoding="utf-8")
-        self.assertIn(".mf-slot:has(.mf-ref-tick:checked) .mf-ref-note { display: block; }", css)
+        # Its space is kept when it is off, so nothing below it moves.
+        self.assertIn(".mf-slot:has(.mf-ref-tick:checked) .mf-ref-note { visibility: visible; }", css)
+        self.assertIn(".mf-ref-note { visibility: hidden;", css)
+        self.assertIn("const refNote = fml ? `<p class=\"mf-ref-note\">${REF_NOTE}</p>` : '';", PAGE)
 
     def test_no_remove_all_pictures(self):
         self.assertNotIn("Remove all pictures\n", PAGE)
