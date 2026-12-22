@@ -3205,7 +3205,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.13.5</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.13.6</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
@@ -9703,11 +9703,11 @@ const WORKFLOW_TABS = [['t2v', 'Text only'], ['i2v', '1 picture'], ['fml', '3 pi
 // picture and 3 pictures are missing info about how they work"). Shown as
 // text, not a tooltip: the user runs the tool from a phone.
 const WORKFLOW_HOW = {
-  i2v: 'The video starts from this picture and moves as the script says. ' +
-       'Draw it from its prompt, choose a file, or leave it empty: Render draws it.',
-  fml: 'The video starts at F, passes through M and ends at L, as the script says. ' +
-       'Draw F first: M and L are drawn from it. Weight: how closely the video keeps to that picture. ' +
-       'Render draws any picture left empty.',
+  i2v: 'One key frame guides the video: it starts from this picture. ' +
+       "Draw it from its prompt or choose a file. If it's empty, it's drawn when you render.",
+  fml: 'Three key frames guide the video: First (F), Middle (M) and Last (L). ' +
+       'Weight sets how closely the video matches each picture. ' +
+       'Draw F first: M and L are drawn from it. Empty pictures are drawn when you render.',
 };
 function manageSlotsHtml(row, type) {
   if (!(state.view === 'tales' && inNewShell())) return manageSlotsInnerHtml(row, type);

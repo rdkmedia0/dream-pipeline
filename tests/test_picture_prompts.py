@@ -116,8 +116,9 @@ class WorkflowHowTest(unittest.TestCase):
 
     def test_each_picture_type_says_how_it_works(self):
         self.assertIn("const WORKFLOW_HOW = {", PAGE)
-        self.assertIn("'The video starts from this picture and moves as the script says. '", PAGE)
-        self.assertIn("'The video starts at F, passes through M and ends at L, as the script says. '", PAGE)
+        self.assertIn("'One key frame guides the video: it starts from this picture. '", PAGE)
+        self.assertIn("'Three key frames guide the video: First (F), Middle (M) and Last (L). '", PAGE)
+        self.assertIn("'Weight sets how closely the video matches each picture. '", PAGE)
         self.assertIn('<p class="mf-wf-none mf-wf-how muted">${WORKFLOW_HOW[type]}</p>', PAGE)
         self.assertIn('aria-label="Weight: how closely the video keeps to this picture, 0 to 1"', PAGE)
 
