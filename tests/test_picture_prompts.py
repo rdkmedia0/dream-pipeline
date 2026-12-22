@@ -103,10 +103,22 @@ class WritePromptsTest(_Case):
             self.draft(["first"], type_="t2v")
 
     def test_the_page_offers_one_or_all(self):
+        # The user (22 December): "Instead of the extra button for write all
+        # prompts and Write prompt. Add another tick box next to Generate F,
+        # M, L for Write Prompt." Generate now writes the ticked ones first.
         self.assertIn('("POST", "/api/manage/draft-keyframe-prompts"): h_draft_keyframe_prompts', PAGE)
-        self.assertIn("onclick=\"writeSlotPrompts(${number}, ['${slot}'], this)\"", PAGE)
-        self.assertIn('onclick="writeSlotPrompts(${row.number}, FML2V_SLOTS, this)"', PAGE)
-        self.assertIn("async function writeSlotPrompts(number, slots, btn)", PAGE)
+        self.assertIn('<input type="checkbox" class="mf-write-tick" data-slot="${slot}"> Write prompt', PAGE)
+        self.assertIn("async function writeSlotPrompts(number, slots)", PAGE)
+        self.assertIn("const ok = await writeSlotPrompts(number, toWrite);", PAGE)
+        self.assertIn("if (write && !await writeSlotPrompts(number, [slot])) return;", PAGE)
+        self.assertNotIn("mf-write-all-prompts-btn", PAGE)
+        self.assertNotIn("mf-write-prompt-btn", PAGE)
+        self.assertNotIn("Write all prompts", PAGE)
+
+    def test_previous_image(self):
+        # The user: "Earlier (1) should be previous image".
+        self.assertIn("${picture.earlier > 1 ? `Previous images (${picture.earlier})` : 'Previous image'}", PAGE)
+        self.assertNotIn("under Earlier", PAGE)
 
 
 class WorkflowHowTest(unittest.TestCase):

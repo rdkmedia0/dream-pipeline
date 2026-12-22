@@ -1670,7 +1670,7 @@ def h_manage_generate_keyframe_image(qs, body):
 
 
 def h_draft_keyframe_prompts(qs, body):
-    """Write prompt / Write all prompts under the pictures: AI-written
+    """The Write prompt ticks under the pictures: AI-written
     picture prompts for the slots asked for, returned for the page's
     prompt boxes and not saved (see ds.draft_keyframe_prompts). fields:
     the words in every prompt box now, saved or not."""
@@ -1690,7 +1690,7 @@ def h_manage_clear_staged_image(qs, body):
 
 
 def h_manage_delete_image(qs, body):
-    """Takes a picture out of its slot; it stays under Earlier pictures."""
+    """Takes a picture out of its slot; it is kept as a previous image."""
     _project_from_body(body)
     number = int(body["number"])
     slot = body["slot"]
@@ -3205,7 +3205,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.13.6</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.13.7</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
@@ -9733,7 +9733,7 @@ function manageSlotsInnerHtml(row, type) {
   const deleteAllBtn = rowItems.length > 1
     ? `<button type="button" class="text-xs w-full mb-3"
          onclick="deleteSlotImagesBulk(getRowImageItems(state.manageRows.find(r=>r.number===${row.number}), '${type}'))"
-         title="Takes every picture out of this Tale. The next render draws new ones; these stay under Earlier.">
+         title="Takes every picture out of this Tale. The next render draws new ones; these are kept as previous images.">
          Remove all pictures
        </button>`
     : '';
@@ -9752,17 +9752,12 @@ function manageSlotsInnerHtml(row, type) {
   // are ticked under their pictures -- see generateTickedKeyframes.
   const generateBtn = `<button type="button" class="text-xs w-full mt-3 mf-generate-ticked-btn"
        onclick="generateTickedKeyframes(${row.number})"
-       title="Generates every frame ticked above from its prompt, F first, with the service Settings' kf_backend selects. Each new picture replaces that frame's picture, which stays under Earlier. Asks before it starts.">
+       title="Writes the ticked prompts, then draws the ticked frames, F first. Asks before it starts.">
        Generate now
-     </button>`;
-  const writeAllBtn = `<button type="button" class="text-xs w-full mt-3 mf-write-all-prompts-btn"
-       onclick="writeSlotPrompts(${row.number}, FML2V_SLOTS, this)"
-       title="AI writes the F, M and L prompts from the script. Save keeps them.">
-       Write all prompts
      </button>`;
   return deleteAllBtn + ['first', 'middle', 'last'].map(slot =>
     manageSlotHtml(row.number, 'fml2v', slot, !!slotHas[slot], row.fml_prompts[slot], slot,
-      guideStrengths[slot], (row.pictures || {})[slot])).join('') + writeAllBtn + generateBtn;
+      guideStrengths[slot], (row.pictures || {})[slot])).join('') + generateBtn;
 }
 
 const FML2V_SLOTS = ['first', 'middle', 'last'];
@@ -9809,7 +9804,7 @@ function manageSlotHtml(number, workflow, slot, hasImage, promptValue, promptFie
   const doubt = info.note ? ` <button type="button" class="badge badge-warn" title="${esc(info.note)}">look closely</button>` : '';
   const thumb = hasImage
     ? `<div class="mf-picture-head text-xs muted"><span>${pictureBy(info)}${doubt}</span>
-         <button type="button" aria-label="Remove this picture" title="Takes this picture out. The next render draws a new one; this one stays under Earlier."
+         <button type="button" aria-label="Remove this picture" title="Takes this picture out. The next render draws a new one; this one is kept as a previous image."
                  onclick="deleteSlotImage(${number}, '${slot}')">&times;</button>
        </div>
        <img src="/slot-image/${encodeURIComponent(state.project)}/${number}/${workflow}/${slot}?t=${Date.now()}" alt="${SLOT_NAME[slot]}" style="width:48px;height:48px;object-fit:cover;border-radius:4px;display:block;cursor:zoom-in" onclick="enlargeSlotImage(this.src)" title="Click to enlarge">
@@ -9817,7 +9812,7 @@ function manageSlotHtml(number, workflow, slot, hasImage, promptValue, promptFie
     : `<div class="text-xs muted">${(promptValue || '').trim() ? `The next render draws it with ${picture.service === 'gemini' ? 'Gemini (billed)' : 'ComfyUI'}` : 'No picture yet'}</div>`;
   const earlierBtn = picture.earlier
     ? `<button type="button" class="text-xs w-full" onclick="openEarlierPictures(${number}, '${slot}')"
-         title="The pictures this slot had before, next to the one in use">Earlier (${picture.earlier})</button>`
+         title="The pictures this slot had before, next to the one in use">${picture.earlier > 1 ? `Previous images (${picture.earlier})` : 'Previous image'}</button>`
     : '';
   // The prompt textarea ALWAYS exists in the DOM, even when an image
   // already satisfies this slot -- if it only rendered in the "no image
@@ -9827,12 +9822,7 @@ function manageSlotHtml(number, workflow, slot, hasImage, promptValue, promptFie
   // a <details> disclosure when an image is already showing, so the
   // thumbnail stays the visual default without permanently eating
   // column space.
-  // Write prompt: the AI's words go into the box, unsaved, so Generate
-  // now can use them at once (see writeSlotPrompts).
-  const promptField_html = `<textarea class="mf-slot-prompt" data-field="${promptField}" rows="2" placeholder="${slot} prompt">${esc(promptValue)}</textarea>
-    <button type="button" class="text-xs w-full mt-1 mf-write-prompt-btn" data-slot="${slot}"
-            onclick="writeSlotPrompts(${number}, ['${slot}'], this)"
-            title="AI writes this picture's prompt from the script. Save keeps it.">Write prompt</button>`;
+  const promptField_html = `<textarea class="mf-slot-prompt" data-field="${promptField}" rows="2" placeholder="${slot} prompt">${esc(promptValue)}</textarea>`;
   const promptSection = hasImage
     ? `<details class="mt-2"><summary class="text-xs pointer">Edit prompt</summary>${promptField_html}</details>`
     : promptField_html;
@@ -9842,16 +9832,19 @@ function manageSlotHtml(number, workflow, slot, hasImage, promptValue, promptFie
   // Renders from the slot's own prompt via whichever service draws this
   // frame (ds.picture_service). middle/last need the first frame as their
   // I2I/image-edit base.
-  // fml2v: a tick under the picture, used by the row's one "Generate
-  // now" button (manageSlotsHtml). i2v has a single slot, so it keeps
-  // its own button.
+  // fml2v: two ticks under the picture, Generate and Write prompt, used by
+  // the row's one "Generate now" button (manageSlotsHtml). i2v has a single
+  // slot, so it keeps its own button, with its own Write prompt tick.
+  const writeTick = `<label class="text-xs row gap-2 items-center pointer" title="AI writes this prompt from the script first">
+         <input type="checkbox" class="mf-write-tick" data-slot="${slot}"> Write prompt
+       </label>`;
   const generateBtn = workflow === 'fml2v'
-    ? `<label class="text-xs row gap-2 items-center pointer" title="Tick, then press Generate now below the pictures">
+    ? `<div class="mf-ticks"><label class="text-xs row gap-2 items-center pointer" title="Tick, then press Generate now below the pictures">
          <input type="checkbox" class="mf-gen-tick" data-slot="${slot}"> Generate ${SLOT_LETTER[slot]}
-       </label>`
+       </label>${writeTick}</div>`
     : `<button type="button" class="text-xs w-full mt-2 mf-generate-keyframe-btn"
          onclick="generateSlotKeyframeImage(${number}, '${slot}', '${workflowToType(workflow)}')"
-         title="Draws a new picture from the prompt now. It replaces this one, which stays under Earlier.">
+         title="Draws a new picture from the prompt now. It replaces this one, which is kept as a previous image.">
          Generate new
        </button>`;
   const tick = workflow === 'fml2v' ? generateBtn : '';
@@ -9863,8 +9856,8 @@ function manageSlotHtml(number, workflow, slot, hasImage, promptValue, promptFie
       ${tick}
       ${promptSection}
       ${weightInput}
-      <input type="file" accept="image/*" class="text-xxs" onchange="uploadSlotImage(${number}, '${slot}', this)" title="Choose a picture for this slot. It replaces the current one, which stays under Earlier, and the next render uses it.">
-      ${workflow === 'fml2v' ? '' : generateBtn}
+      <input type="file" accept="image/*" class="text-xxs" onchange="uploadSlotImage(${number}, '${slot}', this)" title="Choose a picture for this slot. It replaces the current one, which is kept as a previous image, and the next render uses it.">
+      ${workflow === 'fml2v' ? '' : `<div class="mf-ticks">${writeTick}</div>` + generateBtn}
     </div>`;
 }
 
@@ -9892,11 +9885,11 @@ function enlargeSlotImage(src) {
 }
 
 // Takes a picture out of its slot, so the next render draws a new one. The
-// picture stays under Earlier (ds.delete_slot_image), and text typed but not
+// picture is kept as a previous image (ds.delete_slot_image), and text typed but not
 // saved yet stays in the form (renderManageRowSlots).
 async function deleteSlotImage(number, slot) {
   if (!await confirmModal(`Remove the ${SLOT_NAME[slot]} of #${number}? The next render draws a new one. ` +
-    `This one stays under Earlier.`, 'Remove')) return;
+    `This one is kept as a previous image.`, 'Remove')) return;
   await removeSlotImages([{ number, slot }]);
 }
 
@@ -9905,7 +9898,7 @@ async function deleteSlotImagesBulk(items) {
   if (!items.length) { alert('There are no pictures to remove.'); return; }
   const tales = fmtRanges([...new Set(items.map(it => it.number))]);
   if (!await confirmModal(`Remove all ${items.length} pictures of #${tales}? The next render draws new ones. ` +
-    `These stay under Earlier.`, 'Remove')) return;
+    `These are kept as previous images.`, 'Remove')) return;
   await removeSlotImages(items);
 }
 
@@ -9947,18 +9940,18 @@ async function openEarlierPictures(number, slot) {
     const strip = overlay.querySelector('.mf-earlier-strip');
     const scrolled = strip ? strip.scrollLeft : 0;
     overlay.innerHTML = `
-      <div class="card mf-confirm-card mf-earlier" role="dialog" aria-label="Earlier pictures">
+      <div class="card mf-confirm-card mf-earlier" role="dialog" aria-label="Previous images">
         <h3>#${number}: ${SLOT_NAME[slot]}</h3>
         <div class="mf-compare">
           <figure>${inUse
             ? `<img src="/slot-image/${encodeURIComponent(state.project)}/${number}/${slot === 'image' ? 'i2v' : 'fml2v'}/${slot}?t=${Date.now()}" alt="The picture in use">
                ${caption('In use', ((row.pictures || {})[slot] || {}).info || {})}`
             : '<div class="mf-no-picture muted">No picture in use</div>'}</figure>
-          <figure><img src="${address(p)}" alt="The earlier picture">
-            ${caption(pictures.length > 1 ? `Earlier, ${chosen + 1} of ${pictures.length}` : 'Earlier', p)}</figure>
+          <figure><img src="${address(p)}" alt="The previous image">
+            ${caption(pictures.length > 1 ? `Previous, ${chosen + 1} of ${pictures.length}` : 'Previous', p)}</figure>
         </div>
         ${pictures.length > 1 ? `<div class="mf-earlier-strip">${pictures.map((q, i) =>
-          `<button type="button" aria-pressed="${i === chosen}" aria-label="Earlier picture ${i + 1}"><img src="${address(q)}" alt=""></button>`).join('')}</div>` : ''}
+          `<button type="button" aria-pressed="${i === chosen}" aria-label="Previous image ${i + 1}"><img src="${address(q)}" alt=""></button>`).join('')}</div>` : ''}
         ${p.prompt ? `<details><summary>The words it was drawn from</summary><p class="mf-confirm-message">${esc(p.prompt)}</p></details>` : ''}
         <div class="mt-5 row row-end">
           <button type="button" id="earlier-delete">Delete</button>
@@ -9973,10 +9966,10 @@ async function openEarlierPictures(number, slot) {
       if (!await post('/api/manage/use-earlier-picture', p.id)) return;
       close();
       const results = document.getElementById('manage-results');
-      if (results) results.innerHTML = `<pre>#${number}: the earlier ${esc(SLOT_NAME[slot])} is back, and the next render uses it.${inUse ? ' The one it replaced is under Earlier.' : ''}</pre>`;
+      if (results) results.innerHTML = `<pre>#${number}: the previous ${esc(SLOT_NAME[slot])} is back, and the next render uses it.${inUse ? ' The one it replaced is kept as a previous image.' : ''}</pre>`;
     };
     overlay.querySelector('#earlier-delete').onclick = async () => {
-      if (!await confirmModal('Delete this earlier picture for good?', 'Delete')) return;
+      if (!await confirmModal('Delete this previous image for good?', 'Delete')) return;
       if (await post('/api/manage/delete-earlier-picture', p.id)) await load();
     };
   };
@@ -10019,7 +10012,7 @@ async function askAboutPictures(rows, when = 'the next render draws') {
   const which = affected.map(a => `#${a.number}: ${a.slots.map(s => SLOT_NAME[s]).join(', ')}`).join('\n');
   const answer = await choiceModal(
     `You changed the words ${one ? 'this picture was' : 'these pictures were'} drawn from.\n\n${which}\n\n` +
-    `Redraw: ${when} ${one ? 'a new one' : 'new ones'}. ${one ? 'The one it has now stays' : 'The ones they have now stay'} under Earlier.\n\n` +
+    `Redraw: ${when} ${one ? 'a new one' : 'new ones'}. ${one ? 'The one it has now is kept as a previous image' : 'The ones they have now are kept as previous images'}.\n\n` +
     `Keep: ${one ? 'the picture stays' : 'the pictures stay'} in use, with the new words.`,
     [{ label: one ? 'Keep picture' : 'Keep pictures', value: 'keep' }, { label: 'Redraw', value: 'redraw', primary: true }]);
   if (!answer) return null;
@@ -10052,19 +10045,25 @@ async function renameSlotImage(number, workflow, fromSlot, toSlot) {
 async function generateSlotKeyframeImage(number, slot, type) {
   const tr = document.querySelector(`tr[data-number="${number}"]`);
   const liveTextarea = tr.querySelector(`.mf-slot[data-slot="${slot}"] .mf-slot-prompt`);
-  const promptText = liveTextarea ? liveTextarea.value.trim() : '';
-  if (!promptText) { alert(`Type a prompt for the ${slot} slot first.`); return; }
+  const write = !!tr.querySelector(`.mf-slot[data-slot="${slot}"] .mf-write-tick:checked`);
+  if (!write && !(liveTextarea && liveTextarea.value.trim())) {
+    alert(`Type a prompt for the ${slot} slot first, or tick Write prompt.`); return;
+  }
   const row = (state.manageRows || []).find(r => r.number === number);
-  if (slotHasPicture(row, slot)) {
+  if (write || slotHasPicture(row, slot)) {
     const ok = await confirmModal(
+      (write ? 'The AI writes the prompt from the script first. Save keeps it.\n\n' : '') +
       `This will generate a new picture for #${number}, using ${keyframeServiceText(row, [slot])}. ` +
-      `The current one stays under Earlier. Continue?`);
+      (slotHasPicture(row, slot) ? 'The current one is kept as a previous image. ' : '') + 'Continue?');
     if (!ok) return;
   }
   const btn = tr.querySelector(`.mf-slot[data-slot="${slot}"] .mf-generate-keyframe-btn`);
   if (!await comfyuiReadyFor(row, [slot], btn)) return;
-  if (btn) { btn.disabled = true; btn.textContent = 'Generating...'; }
+  if (btn) { btn.disabled = true; btn.textContent = write ? 'Writing the prompt...' : 'Generating...'; }
   try {
+    if (write && !await writeSlotPrompts(number, [slot])) return;
+    if (btn) btn.textContent = 'Generating...';
+    const promptText = tr.querySelector(`.mf-slot[data-slot="${slot}"] .mf-slot-prompt`).value.trim();
     await api('POST', '/api/manage/generate-keyframe-image', {
       project: state.project, number, type, slot, prompt_text: promptText,
     });
@@ -10077,7 +10076,7 @@ async function generateSlotKeyframeImage(number, slot, type) {
   } catch (e) {
     alert(e.message);
   } finally {
-    if (btn) { btn.disabled = false; btn.textContent = 'Generate new'; }
+    if (btn && btn.isConnected) { btn.disabled = false; btn.textContent = 'Generate new'; }
   }
 }
 
@@ -10137,38 +10136,59 @@ async function comfyuiReadyFor(row, slots, btn) {
 async function generateTickedKeyframes(number) {
   const tr = document.querySelector(`tr[data-number="${number}"]`);
   const row = (state.manageRows || []).find(r => r.number === number);
-  const ticked = new Set([...tr.querySelectorAll('.mf-gen-tick:checked')].map(el => el.dataset.slot));
-  if (!ticked.size) { alert('Tick Generate under F, M or L first.'); return; }
+  const tickedOf = cls => new Set([...tr.querySelectorAll(`.${cls}:checked`)].map(el => el.dataset.slot));
+  const ticked = tickedOf('mf-gen-tick');
+  const toWrite = FML2V_SLOTS.filter(s => tickedOf('mf-write-tick').has(s));
+  if (!ticked.size && !toWrite.length) { alert('Tick Generate or Write prompt under F, M or L first.'); return; }
   // A blocker, not something to fix silently (the human's rule): with no
   // F picture and F not ticked, nothing runs until they tick F too or
   // generate F on its own first.
-  if (!ticked.has('first') && !slotHasPicture(row, 'first')) {
+  if (ticked.size && !ticked.has('first') && !slotHasPicture(row, 'first')) {
     await noticeModal('You must first generate the F frame.\n\n' +
       'Close this, then tick Generate F as well, or generate F on its own first.');
     return;
   }
   const lines = [];
   const slots = FML2V_SLOTS.filter(s => ticked.has(s));
-  const prompts = {};
-  for (const slot of slots) {
+  const promptOf = slot => {
     const textarea = tr.querySelector(`.mf-slot[data-slot="${slot}"] .mf-slot-prompt`);
-    prompts[slot] = textarea ? textarea.value.trim() : '';
-    if (!prompts[slot]) {
-      alert(`Type a prompt for ${SLOT_LETTER[slot]} first (under its picture: Edit prompt).`);
+    return textarea ? textarea.value.trim() : '';
+  };
+  for (const slot of slots) {
+    if (!toWrite.includes(slot) && !promptOf(slot)) {
+      alert(`Type a prompt for ${SLOT_LETTER[slot]} first (under its picture: Edit prompt), or tick its Write prompt.`);
       return;
     }
   }
   const letters = list => list.map(s => SLOT_LETTER[s]).join(', ');
-  lines.push(`You will now generate ${slots.length > 1 ? 'frames' : 'frame'} ${letters(slots)}, ` +
-    `using ${keyframeServiceText(row, slots)}.`);
+  if (toWrite.length) {
+    const replacing = toWrite.filter(s => promptOf(s));
+    lines.push(`The AI writes the ${toWrite.length > 1 ? 'prompts' : 'prompt'} for ${letters(toWrite)} from the script` +
+      (replacing.length ? `, replacing the words in ${letters(replacing)}` : '') + '. Save keeps them.');
+  }
+  if (slots.length) {
+    lines.push(`${toWrite.length ? 'Then you' : 'You'} will generate ${slots.length > 1 ? 'frames' : 'frame'} ${letters(slots)}, ` +
+      `using ${keyframeServiceText(row, slots)}.`);
+  }
   const overwritten = slots.filter(s => slotHasPicture(row, s));
   if (overwritten.length) {
     lines.push(`This will overwrite the current ${overwritten.length > 1 ? 'images' : 'image'} ` +
-      `for ${letters(overwritten)}. ${overwritten.length > 1 ? 'They stay' : 'It stays'} under Earlier.`);
+      `for ${letters(overwritten)}. ${overwritten.length > 1 ? 'They are kept as previous images' : 'It is kept as a previous image'}.`);
   }
   lines.push('Click Proceed, or Cancel to go back.');
   if (!(await confirmModal(lines.join('\n\n'), 'Proceed'))) return;
-  if (!await comfyuiReadyFor(row, slots, tr.querySelector('.mf-generate-ticked-btn'))) return;
+  if (slots.length && !await comfyuiReadyFor(row, slots, tr.querySelector('.mf-generate-ticked-btn'))) return;
+  if (toWrite.length) {
+    const btn = tr.querySelector('.mf-generate-ticked-btn');
+    if (btn) { btn.disabled = true; btn.textContent = `Writing ${toWrite.length > 1 ? 'prompts' : 'the prompt'} for ${letters(toWrite)}...`; }
+    const ok = await writeSlotPrompts(number, toWrite);
+    if (btn) { btn.disabled = false; btn.textContent = 'Generate now'; }
+    if (!ok) return;
+    tr.querySelectorAll('.mf-write-tick:checked').forEach(el => { el.checked = false; });
+    if (!slots.length) return;
+  }
+  const prompts = {};
+  for (const slot of slots) prompts[slot] = promptOf(slot);
   const results = document.getElementById('manage-results');
   // Re-rendering after each frame replaces the button and the ticks, so
   // the button is looked up again each time.
@@ -10199,45 +10219,35 @@ async function generateTickedKeyframes(number) {
   }
 }
 
-// Write prompt (one slot) and Write all prompts (F, M and L), 2026-12-22,
-// the user: "an option to generate single prompts or all for the images".
-// The AI's words go into the prompt boxes and are not saved: Generate now
-// reads the boxes, so it can draw from them at once, and Save keeps them.
-// The other boxes' words go along so the new prompt fits them.
-async function writeSlotPrompts(number, slots, btn) {
+// Write prompt ticks, 2026-12-22, the user: "Add another tick box next to
+// Generate F, M, L for Write Prompt. If it is selected, when a user clicks
+// generate now it will write the prompt first then gen the frame." One AI
+// call for all the ticked frames, so their prompts fit each other; the
+// other boxes' words go along too. The words go into the prompt boxes and
+// are not saved: Save keeps them. Returns false when it failed.
+async function writeSlotPrompts(number, slots) {
   const tr = document.querySelector(`tr[data-number="${number}"]`);
   const type = tr.querySelector('.mf-type').value;
-  const boxes = {};
-  tr.querySelectorAll('.mf-images .mf-slot-prompt').forEach(el => {
-    boxes[el.dataset.field === 'i2v_generate_image_prompt' ? 'image' : el.dataset.field] = el;
-  });
+  const slotOf = el => el.dataset.field === 'i2v_generate_image_prompt' ? 'image' : el.dataset.field;
   const fields = {};
-  Object.entries(boxes).forEach(([slot, el]) => { fields[slot] = el.value; });
-  const name = s => SLOT_LETTER[s] || 'the picture';
-  const replacing = slots.filter(s => (fields[s] || '').trim());
-  if (replacing.length && !(await confirmModal(
-      `Replace the prompt for ${replacing.map(name).join(', ')} with one the AI writes?\n\n` +
-      'It goes in the box. Save keeps it.', 'Write'))) return;
-  const label = btn.textContent;
-  btn.disabled = true;
-  btn.textContent = 'Writing...';
+  tr.querySelectorAll('.mf-images .mf-slot-prompt').forEach(el => { fields[slotOf(el)] = el.value; });
   try {
     const r = await api('POST', '/api/manage/draft-keyframe-prompts', {
       project: state.project, number, type, slots, fields,
     });
     // The slots may have been drawn again meanwhile: look the boxes up anew.
     tr.querySelectorAll('.mf-images .mf-slot-prompt').forEach(el => {
-      const slot = el.dataset.field === 'i2v_generate_image_prompt' ? 'image' : el.dataset.field;
+      const slot = slotOf(el);
       if (!(slot in r.prompts)) return;
       el.value = r.prompts[slot];
       const details = el.closest('details');
       if (details) details.open = true;
       el.dispatchEvent(new Event('input', { bubbles: true }));
     });
+    return true;
   } catch (e) {
     alert(`#${number}: writing the prompt failed.\n\n${e.message}`);
-  } finally {
-    if (btn.isConnected) { btn.disabled = false; btn.textContent = label; }
+    return false;
   }
 }
 
@@ -11064,7 +11074,7 @@ async function runManageClearContent() {
   const numbers = selected.map(r => r.number);
   if (!await confirmModal(
     `Delete the script of #${fmtRanges(numbers)}? The idea stays, so the script can be written again. ` +
-    `Videos are not touched. A copy of the old script is kept, and the pictures stay under Earlier.`)) return;
+    `Videos are not touched. A copy of the old script is kept, and the pictures are kept as previous images.`)) return;
   const btn = document.getElementById('manage-clear-btn');
   btn.disabled = true;
   const originalLabel = btn.textContent;

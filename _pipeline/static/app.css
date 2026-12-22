@@ -868,7 +868,9 @@ pre {
 button.badge { border: none; min-height: 0; line-height: inherit; cursor: pointer; }
 /* The Generate tick under each picture: the box at its own size with
    its label beside it, not stretched to the column like other inputs. */
-.mf-slot .mf-gen-tick { width: auto; display: inline-block; flex: none; margin: 0; }
+.mf-slot .mf-gen-tick, .mf-slot .mf-write-tick { width: auto; display: inline-block; flex: none; margin: 0; }
+/* Generate and Write prompt side by side, wrapping on a narrow column. */
+.mf-ticks { display: flex; flex-wrap: wrap; justify-content: center; gap: 0 0.9rem; }
 
 /* subtle themed scrollbars (webkit only -- harmless no-op elsewhere) */
 ::-webkit-scrollbar { width: 10px; height: 10px; }
@@ -1488,7 +1490,7 @@ body.new-shell:not(.chat-open) .sidebar { display: none; }
 #tale-page .mf-wf-body > button { margin: 0; min-height: 40px; }
 #tale-page .mf-wf-fml { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
 #tale-page .mf-wf-fml > button { grid-column: 1 / -1; }
-#tale-page .mf-wf-fml > button:not(.mf-generate-ticked-btn):not(.mf-write-all-prompts-btn) { order: 2; }   /* Remove all pictures: last, not first */
+#tale-page .mf-wf-fml > button:not(.mf-generate-ticked-btn) { order: 2; }   /* Remove all pictures: last, not first */
 #tale-page .mf-wf-i2v { display: flex; flex-direction: column; gap: 10px; }
 /* A frame with a picture: the picture left, everything else beside it. */
 #tale-page .mf-wf-i2v .mf-slot:has(> img) { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 6px 12px; align-items: start; align-content: start; }
@@ -1503,7 +1505,8 @@ body.new-shell:not(.chat-open) .sidebar { display: none; }
   #tale-page .mf-wf-fml .mf-slot:first-of-type { padding-top: 0; border-top: 0; }
   #tale-page .mf-wf-fml .mf-slot > * { flex: 1 1 100%; min-width: 0; order: 3; }
   #tale-page .mf-wf-fml .mf-slot > .muted:first-child { flex: 1 1 auto; order: 0; }
-  #tale-page .mf-wf-fml .mf-slot > label { flex: 0 0 auto; order: 1; min-height: 40px; }
+  #tale-page .mf-wf-fml .mf-slot > .mf-ticks { flex: 0 0 auto; order: 1; }
+  #tale-page .mf-wf-fml .mf-slot > .mf-ticks > label { min-height: 40px; }
   #tale-page .mf-wf-fml .mf-slot > img,
   #tale-page .mf-wf-fml .mf-slot > div.text-xs.muted:not(.mf-picture-head),
   #tale-page .mf-wf-fml .mf-slot > .mf-picture-head { order: 2; }

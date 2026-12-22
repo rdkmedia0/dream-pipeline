@@ -2176,7 +2176,7 @@ def _settle_changed_prompts(number, workflow, saved, typed, keep_pictures):
             continue
         delete_slot_image(number, slot)
         print(f"[dream_step] #{number}: {names[slot]} has a new description, so the next render draws it "
-              f"again. The picture it had is under Earlier pictures.", flush=True)
+              f"again. The picture it had is kept as a previous image.", flush=True)
 
 
 def resolve_slot_image_lenient(number, workflow, slot):
