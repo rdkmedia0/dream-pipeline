@@ -383,9 +383,15 @@ def load_workflow_template(workflow_name):
 # the spec where it is visible, not injected here.
 
 CANDIDATE_PORTS = [8188, 8000, 8300]
-MIN_DURATION_S = 18.0
-MAX_DURATION_S = 30.0
 MAX_ATTEMPTS = 2
+
+
+def duration_band(target_s):
+    """The lengths a finished video may have for a project whose clips are
+    target_s long: a quarter either side. It was a fixed 18-30 s, the band
+    around the 24 s the pipeline started with, so every render of a
+    project set to 60 s or longer was thrown away as broken."""
+    return 0.75 * target_s, 1.25 * target_s
 
 
 # --- When ComfyUI does not answer ----------------------------------------
@@ -1223,7 +1229,7 @@ def generate_i2v_first_frame(spec, prompt_text, comfyui_base, comfyui_output_dir
         **({"tries": 1} if by_gemini else {}))
 
 
-def ffprobe_check(path):
+def ffprobe_check(path, target_s=None):
     """Confirms a render actually produced a real, playable video within
     the expected duration band. Uses PyAV (a Python binding to ffmpeg's
     own decoding libraries, pip-installed -- see requirements.txt)
@@ -1246,8 +1252,9 @@ def ffprobe_check(path):
         raise RuntimeError("could not read video duration")
     if path.stat().st_size <= 0:
         raise RuntimeError("output file is empty")
-    if not (MIN_DURATION_S <= duration <= MAX_DURATION_S):
-        raise RuntimeError(f"duration {duration:.2f}s outside expected [{MIN_DURATION_S},{MAX_DURATION_S}]s band")
+    low, high = duration_band(target_s or dream_step.project_render_settings()[2])
+    if not (low <= duration <= high):
+        raise RuntimeError(f"duration {duration:.2f}s outside expected [{low:g},{high:g}]s band")
     return duration
 
 
@@ -1590,7 +1597,8 @@ def _render(args, result):
             dest_filename = f"fml2v_dream_{spec['number']}_{role}{src_image.suffix}"
             upload_image_to_comfyui(comfyui_base, src_image, dest_filename)
             fml2v_image_filenames[role] = dest_filename
-        fml2v_guide_strengths = spec.get("fml2v_guide_strengths")
+        # The Tale's own weights over the project's (Creative tab).
+        fml2v_guide_strengths = dream_step.render_guide_strengths(spec)
 
     reroll = False
     failures = []

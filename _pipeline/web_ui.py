@@ -861,12 +861,37 @@ def h_creative_fields_get(qs, body):
         "style_options": list(ds.STYLE_OPTIONS),
         "duration_options": list(ds.DURATION_OPTIONS),
         "resolution_options": list(ds.RESOLUTION_OPTIONS),
-        # Gates the Creative tab's golden-rules section -- that section
-        # is drafted FROM this project's concept (see
-        # generate_golden_rules_draft), so it has nothing real to work
-        # from until the concept has been saved at least once.
-        "creative_md_exists": (ds.DATA_DIR / "CREATIVE.md").exists(),
     }
+
+
+def h_creative_page_get(qs, body):
+    """Everything the Creative tab shows, in one call (v1.12.0): its fields,
+    its rules with what each is sent with, the video defaults, and which
+    AI a draft would call (Gemini is paid per call)."""
+    _project_from_qs(qs)
+    uses = ds.golden_rules_section_uses()
+    return {
+        **h_creative_fields_get(qs, body),
+        "sections": ds.golden_rules_sections(),
+        "section_defs": [{"key": k, "label": l, "hint": h, "uses": sorted(uses.get(k, ()))}
+                         for k, l, h in ds.golden_rules_section_defs()],
+        "word_limit": ds.GOLDEN_RULES_WORD_LIMIT,
+        "max_duration_s": ds.MAX_DURATION_S,
+        "backend": ds.load_config().get("creative_backend", "ollama"),
+    }
+
+
+def h_creative_page_save(qs, body):
+    """The Creative tab's one Save: see ds.save_creative_page."""
+    project = _project_from_body(body)
+    ds.save_creative_page(project, body.get("fields"), body.get("sections"), body.get("guide_strengths"))
+    return h_creative_page_get({"project": [project]}, {})
+
+
+def h_creative_page_draft(qs, body):
+    """Draft from a sentence: fills the form, writes nothing."""
+    _project_from_body(body)
+    return ds.draft_creative_page(body.get("sentence"), body.get("parts"), body.get("current"))
 
 
 def h_concept_list_get(qs, body):
@@ -899,25 +924,6 @@ def h_concept_list_replace(qs, body):
     return {"ok": True}
 
 
-def h_creative_fields_save(qs, body):
-    project = _project_from_body(body)
-    ds.save_creative_fields(
-        project, body.get("genre"), body.get("style1"), body.get("style2"),
-        body.get("duration_s"), body.get("resolution"),
-        body.get("concept_directive"))
-    return ds.creative_fields()
-
-
-def h_creative_draft_generate(qs, body):
-    project = _project_from_body(body)
-    # Blank concept is valid -- draft_creative_fields/
-    # build_creative_draft_payload handle it by having the AI invent a
-    # genre/style from scratch, same "blank means full creative freedom"
-    # pattern as Concept directive, not an error case.
-    concept = (body.get("concept") or "").strip()
-    return ds.draft_creative_fields(project, concept)
-
-
 def h_script_checks(qs, body):
     """The last script attempts and the check each one failed, newest last:
     read-only, for finding out why scripts keep needing retries."""
@@ -937,25 +943,10 @@ def h_golden_rules_get(qs, body):
     }
 
 
-def h_golden_rules_save(qs, body):
-    _project_from_body(body)
-    ds.save_golden_rules_sections(body.get("sections") or {})
-    return {"ok": True}
-
-
-def h_golden_rules_generate(qs, body):
-    """AI-drafts this project's rules from its Creative tab -- read-only,
-    returns a draft for the form, never writes anything until the human
-    hits Save."""
-    _project_from_body(body)
-    return {"sections": ds.generate_golden_rules_draft()}
-
-
 def h_golden_rules_discuss(qs, body):
-    """Chat-based propose/discuss step behind the Creative tab's 'Review
-    with AI' -- see ds.discuss_golden_rules. Never writes to disk;
-    h_golden_rules_save (called only when the human hits Accept) is the
-    only place that happens."""
+    """Chat-based propose/discuss step behind the Creative tab's 'Check
+    the rules' -- see ds.discuss_golden_rules. Never writes to disk: an
+    accepted change goes into the form, and the tab's Save writes it."""
     _project_from_body(body)
     sections = body.get("sections") or {}
     message = (body.get("message") or "").strip()
@@ -2865,7 +2856,9 @@ ROUTES = {
     ("POST", "/api/manage/rename-image"): h_manage_rename_image,
     ("POST", "/api/manage/guide-strengths"): h_manage_guide_strengths_save,
     ("GET", "/api/creative-fields"): h_creative_fields_get,
-    ("POST", "/api/creative-fields"): h_creative_fields_save,
+    ("GET", "/api/creative-page"): h_creative_page_get,
+    ("POST", "/api/creative-page"): h_creative_page_save,
+    ("POST", "/api/creative-page/draft"): h_creative_page_draft,
     ("GET", "/api/concept-list"): h_concept_list_get,
     ("POST", "/api/concept-list/replace"): h_concept_list_replace,
     ("POST", "/api/concept-list/idea"): h_concept_list_idea,
@@ -2873,10 +2866,7 @@ ROUTES = {
     ("POST", "/api/concept-list/remove"): h_concept_list_remove,
     ("GET", "/api/golden-rules"): h_golden_rules_get,
     ("GET", "/api/script-checks"): h_script_checks,
-    ("POST", "/api/golden-rules"): h_golden_rules_save,
-    ("POST", "/api/golden-rules/generate"): h_golden_rules_generate,
     ("POST", "/api/golden-rules/discuss"): h_golden_rules_discuss,
-    ("POST", "/api/creative-draft"): h_creative_draft_generate,
     ("POST", "/api/chat"): h_chat,
     ("POST", "/api/chat/confirm-action"): h_chat_confirm_action,
     ("GET", "/api/config"): h_config_get,
@@ -3211,7 +3201,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.11.1</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.12.0</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
@@ -6664,7 +6654,7 @@ function feedbackChatLogHtml(review, actionsHtml) {
   const bubbles = history.map((msg, i) => {
     const isLastAssistant = !review.generating && msg.role === 'assistant' && i === history.length - 1;
     return `
-    <div class="text-danger chat-msg ${msg.role === 'user' ? 'chat-user' : 'chat-assistant'}"${msg.isError ? '' : ''}>${esc(msg.text)}${msg.model ? `<div class="muted" style="font-size:0.8em;margin-top:0.2rem">via ${esc(msg.model)}</div>` : ''}${msg.diffHtml || ''}${isLastAssistant && actionsHtml ? actionsHtml : ''}</div>`;
+    <div class="chat-msg ${msg.role === 'user' ? 'chat-user' : 'chat-assistant'}${msg.isError ? ' text-danger' : ''}">${esc(msg.text)}${msg.model ? `<div class="muted" style="font-size:0.8em;margin-top:0.2rem">via ${esc(msg.model)}</div>` : ''}${msg.diffHtml || ''}${isLastAssistant && actionsHtml ? actionsHtml : ''}</div>`;
   }).join('');
   const generatingBubble = review.generating
     ? `<div class="chat-msg chat-assistant"><span class="mf-spinner"></span>Asking the AI to revise this...</div>` : '';
@@ -6879,7 +6869,7 @@ async function pollFeedbackQueueOnce() {
 }
 
 const VIEWS = [
-  { key: 'creative', label: 'Creative', always: true, title: 'Creative Content Editor', body: () => creativeEditorForm() },
+  { key: 'creative', label: 'Creative', always: true, title: 'Creative', body: () => creativeEditorForm() },
   { key: 'manage', label: 'Manage', always: true, title: 'Manage', body: () => manageForm() },
   { key: 'upload', label: 'Upload', when: s => s.rendered_not_uploaded.length || s.upload_template_error || state.channelAsked === state.project, title: 'Upload to YouTube', body: () => uploadForm() },
   // Gated on youtube_authorized (a real OAuth token existing -- see
@@ -6929,9 +6919,10 @@ function renderMenu(activeKey) {
       return;
     }
     const view = VIEWS.find(v => v.key === activeKey);
-    const title = { analytics: 'Numbers', upload: 'Publish', creative: 'Creative rules' }[activeKey];
+    const title = { analytics: 'Numbers', upload: 'Publish', creative: 'Creative' }[activeKey];
     const scrollY = window.scrollY;
-    app.innerHTML = `<div class="card place-card"><h2 class="place-title">${title}</h2>${view.body(s)}</div><div id="results"></div>`;
+    // Creative's sections are cards of their own, on the page (v1.12.0).
+    app.innerHTML = `<div class="card place-card${activeKey === 'creative' ? ' place-bare' : ''}"><h2 class="place-title">${title}</h2>${view.body(s)}</div><div id="results"></div>`;
     window.scrollTo(0, scrollY);
     if (activeKey === 'upload') loadUploadTab(scrollY);
     if (activeKey === 'creative') loadCreativeEditor();
@@ -7149,7 +7140,7 @@ function toggleMoreMenu(btn) {
   menu.setAttribute('role', 'menu');
   const item = (action, label, hint) => `<button type="button" role="menuitem" data-more="${action}"><span>${label}</span>${hint ? `<span class="more-hint">${hint}</span>` : ''}</button>`;
   menu.innerHTML = `
-    ${item('creative', 'Creative rules', 'What ideas and scripts follow')}
+    ${item('creative', 'Creative', 'The channel, its videos and rules')}
     ${item('settings', 'Settings', 'Connections, models, theme')}
     ${item('help', 'Help')}
     <hr>
@@ -7738,6 +7729,8 @@ async function removeLocalVideo(n) {
 
 // Unsaved edits on the open Tale: ask before they are thrown away.
 async function leaveTaleOk() {
+  if (state.view === 'creative' && creativePageChanges()
+      && !await confirmModal('The Creative page has changes that are not saved. Leave without saving them?', 'Leave without saving')) return false;
   if (state.view !== 'tales' || !state.tales || !state.tales.open) return true;
   const ideaForm = document.querySelector('#tale-page [data-tale-idea]');
   const openRow = (state.manageRows || [])[0];
@@ -11349,26 +11342,8 @@ app.addEventListener('click', ev => {
   if (ev.target.closest('[data-cs-later]')) { state.setup = null; goToPlace('tales'); }
 });
 
-// CREATIVE.md is human-approved-only everywhere else in this pipeline (no
-// agent, this web UI included, ever writes it directly) -- these only
-// ever write to CREATIVE.draft.md until the human explicitly clicks Save
-// with whatever text is currently in the textarea, edits included.
-// A real FORM instead of free-text "paste/edit raw CREATIVE.md markdown"
-// -- genre/style/duration/resolution as dropdown-plus-custom fields (a
-// <datalist> lets a native <input> offer suggestions while still
-// accepting anything typed), concept-source as plain text. A human doesn't need to know or preserve
-// CREATIVE.md's exact marker-line/fence syntax by hand -- ds.creative_fields()/
-// ds.compose_creative_md() are the only things that need to agree on
-// that shape.
-// Shared by two entry points: right after a brand-new project is created
-// (isOnboarding=true, state.pendingNewProject set), and the standing
-// "Creative" tab for an already-selected project (isOnboarding=false) --
-// same fields/Draft-with-AI/Save mechanics either way, only what happens
-// after Save differs (move into the project vs. stay and refresh).
-// project name is read from state, never string-embedded into an onclick
-// (the video-folder apostrophe bug earlier taught that lesson the hard way).
-// Shared responsive-Save-button feedback -- every form's Save button
-// (Creative fields, golden rules, more later) routes its actual save
+// Shared responsive-Save-button feedback -- a form's Save button
+// (the concept list's) routes its actual save
 // call through this instead of a silent success/alert()-only failure:
 // disables mid-flight ("Saving..."), then flashes .btn-success (green,
 // "Saved") or .btn-danger (red, "Save failed", hover for the real
@@ -11400,134 +11375,15 @@ async function withSaveButtonFeedback(btn, fn) {
   if (error) throw error;
 }
 
-// OK/NOK completeness pill for the Creative fields form -- confirms at
-// a glance whether the fields actually needed for generation (genre,
-// visual style, duration, resolution -- concept directive is
-// optional, blank is a valid deliberate choice for those) are filled,
-// without having to scroll through and check each one. Recomputed live
-// via oninput on those fields, not just at page load.
-function creativeFieldsStatusHtml(fields) {
-  const missing = [];
-  if (!(fields.genre || '').trim()) missing.push('Genre');
-  if (!(fields.style1 || '').trim()) missing.push('Visual style');
-  if (!fields.duration_s) missing.push('Duration');
-  if (!fields.resolution) missing.push('Resolution');
-  return settingsPill(!missing.length,
-    missing.length ? `Still needed: ${missing.join(', ')}` : 'Genre, visual style, duration, and resolution are all filled in.');
-}
-
-// Recomputes from the DOM's CURRENT (possibly unsaved) values -- called
-// on every relevant field's input/change, not just at page load, so
-// the pill tracks what's actually in the form right now.
-function updateCreativeFieldsStatus() {
-  const el = document.getElementById('cf-status-pill');
-  if (!el) return;
-  el.innerHTML = creativeFieldsStatusHtml({
-    genre: document.getElementById('cf-genre')?.value,
-    style1: document.getElementById('cf-style1')?.value,
-    duration_s: creativeFieldValue('cf-duration'),
-    resolution: creativeFieldValue('cf-resolution'),
-  });
-}
-
-function creativeFieldsBody(f, isOnboarding) {
-  const intro = isOnboarding
-    ? `<p class="muted">Describe the channel and let AI suggest a genre and style, or fill in
-        the fields yourself. The project's rules come next, on the Creative tab. You can skip
-        this and come back later.</p>`
-    : `<p class="muted">What this project is. These fields and the rules below are sent with
-        every idea and script it writes. Nothing changes until you click Save.</p>`;
-  const styleDatalist = `<datalist id="cf-style-options">${(f.style_options || []).map(s => `<option value="${esc(s)}">`).join('')}</datalist>`;
-  // Real <select> + explicit "Custom..." option instead of an <input
-  // list=...> datalist -- a plain input's datalist suggestions have no
-  // visible dropdown arrow in most browsers, so it wouldn't read as a
-  // dropdown at all. A <select> is unambiguous; picking "Custom..."
-  // reveals a plain input underneath for anything not in the preset list.
-  const formatDurationLabel = s => s >= 60 ? `${s / 60} min` : `${s}s`;
-  const selectField = (id, label, options, current, formatLabel) => {
-    const isPreset = options.some(o => String(o) === String(current));
-    const opts = options.map(o => `<option value="${esc(o)}"${String(o) === String(current) ? ' selected' : ''}>${esc(formatLabel ? formatLabel(o) : o)}</option>`).join('');
-    return `<label>${label}
-      <select id="${id}-select" onchange="toggleCreativeCustomField('${id}')">
-        ${opts}
-        <option value="__custom__"${isPreset ? '' : ' selected'}>Custom...</option>
-      </select>
-      <input id="${id}-custom" style="margin-top:0.3rem;display:${isPreset ? 'none' : ''}" value="${esc(current || '')}">
-    </label>`;
-  };
-  return `
-    ${intro}
-    <label>Concept for AI draft (optional)
-      <span class="mf-help" title="A one-off idea used ONLY by the 'Draft genre/style with AI' button below, to suggest a Genre and Visual style for you -- it is not saved anywhere itself and has no effect on actual story generation once you've saved. Leave blank and the AI invents a genre/style from scratch instead of drafting from this.">?</span>
-      <input id="cf-concept" placeholder="e.g. small pets doing weird jobs, deadpan voiceover"></label>
-    <div class="row">
-      <button onclick="generateCreativeDraft()">Draft genre/style with AI</button>
-      ${isOnboarding ? `<button onclick="selectProject(state.pendingNewProject)">Skip for now</button>` : ''}
-    </div>
-    <p class="muted" style="margin-top:0.5em">Fills in Genre and Visual style only.</p>
-    <hr style="margin:1em 0;border-color:var(--border-soft)">
-    <h4 class="pill-h4"><span>Creative fields</span><span id="cf-status-pill">${creativeFieldsStatusHtml(f)}</span></h4>
-    <label>Genre
-      <span class="mf-help" title="The kind of channel, e.g. Comedy. Sent with every idea and script. Type anything, or clear the box to see suggestions.">?</span>
-      <input id="cf-genre" list="cf-genre-options" value="${esc(f.genre || '')}" oninput="updateCreativeFieldsStatus()"></label>
-    <datalist id="cf-genre-options">${(f.genre_options || []).map(g => `<option value="${esc(g)}">`).join('')}</datalist>
-    <label>Visual style
-      <span class="mf-help" title="How the videos look. Type anything, or clear the box to see suggestions.">?</span>
-      <input id="cf-style1" list="cf-style-options" value="${esc(f.style1 || '')}" oninput="updateCreativeFieldsStatus()"></label>
-    <label>Visual style (optional 2nd option)
-      <span class="mf-help" title="A second look. Each video uses one of the two.">?</span>
-      <input id="cf-style2" list="cf-style-options" value="${esc(f.style2 || '')}"></label>
-    ${styleDatalist}
-    <div class="row" onchange="updateCreativeFieldsStatus()" oninput="updateCreativeFieldsStatus()">
-      <div class="flex-1">${selectField('cf-duration', 'Duration <span class="mf-help" title="How long each rendered video is, in seconds -- sets the target length every story is written to fill and how long ComfyUI actually renders. Changing this later does not retroactively resize stories already written.">?</span>', f.duration_options || [], f.duration_s, formatDurationLabel)}</div>
-      <div class="flex-1">${selectField('cf-resolution', 'Resolution (WxH) <span class="mf-help" title="Output video pixel dimensions -- directly drives render time and GPU VRAM usage per video (see the note below for specifics). This pipeline was built and tuned around 512x896.">?</span>', f.resolution_options || [], f.resolution, null)}</div>
-    </div>
-    <p class="mt-3 muted">Higher duration and resolution both mean
-      significantly more render time and VRAM for every single video, and (if using Gemini/
-      Claude for story generation) a longer, more expensive prompt to fill that much timeline
-      with real content -- this pipeline was built and tuned around 24s @ 512x896; larger
-      values may exceed your GPU's VRAM capacity or simply take much longer per video, test one
-      video first before committing a whole batch to a new setting.</p>
-    <label>Concept directive
-      <span class="mf-help" title="Leave blank and the AI originates a completely new idea from scratch for every story. Or write a standing instruction here (e.g. 'always about self-help and psychological principles') and it's included in EVERY story request for this project until you change it -- distinct from a one-off note on a single number's regen.">?</span>
-      <input id="cf-concept-directive" placeholder="leave blank to generate new ideas each time, or describe a standing directive" value="${esc(f.concept_directive || '')}">
-    </label>
-    <div class="row">
-      <button class="btn-primary" onclick="saveCreativeFields(event)">Save</button>
-    </div>`;
-}
-
-function toggleCreativeCustomField(id) {
-  const select = document.getElementById(`${id}-select`);
-  const custom = document.getElementById(`${id}-custom`);
-  if (select.value === '__custom__') {
-    custom.style.display = '';
-    custom.focus();
-  } else {
-    custom.style.display = 'none';
-    custom.value = select.value;
-  }
-}
-
-function creativeFieldValue(id) {
-  const select = document.getElementById(`${id}-select`);
-  const custom = document.getElementById(`${id}-custom`);
-  return select.value === '__custom__' ? custom.value : select.value;
-}
-
+// A new project's setup is its Creative page, with the draft open.
 function showCreativeDraftStep() {
   const name = state.pendingNewProject;
-  const defaults = {genre: 'Comedy', style1: 'Warm, modern feature-film animated style',
-    style2: 'Photorealistic nature-documentary style', duration_s: 24, resolution: '512x896',
-    concept_directive: '', concept_list_total: 0, concept_list_remaining: 0,
-    genre_options: [], style_options: [],
-    duration_options: [15, 24, 30, 45, 60],
-    resolution_options: ['512x896', '1080x1920', '720x1280', '1024x1024', '1920x1080', '1280x720']};
-  app.innerHTML = `<div class="card"><h2>${esc(name)} created</h2>${creativeFieldsBody(defaults, true)}</div>`;
+  app.innerHTML = `<div class="card place-card place-bare"><h2 class="place-title">Set up ${esc(name)}</h2>${creativeEditorForm()}</div>`;
+  loadCreativeEditor(name, true).then(() => { if (document.getElementById('cp-save')) openCreativeDraft(); });
 }
 
 function creativeEditorForm() {
-  return `<div id="creative-editor-content"><div class="muted">loading...</div></div>`;
+  return `<div id="creative-editor-content"><p class="muted">Loading…</p></div>`;
 }
 
 // YouTube Analytics -- manual pull only. loadAnalyticsTab() (called once
@@ -12126,66 +11982,260 @@ async function runAiReview() {
   }
 }
 
-async function loadCreativeEditor() {
-  const container = document.getElementById('creative-editor-content');
-  if (!container) return;
-  let data;
-  try {
-    data = await api('GET', `/api/creative-fields?project=${encodeURIComponent(state.project)}`);
-  } catch (e) {
-    container.innerHTML = `<pre>ERROR: ${e.message}</pre>`;
-    return;
-  }
-  // Golden rules is drafted FROM the concept (generate_golden_rules_draft
-  // reads this project's CREATIVE.md as one of its two inputs), so the
-  // section stays hidden until the concept has actually been saved once
-  // -- nothing real for it to work from before that.
-  if (!data.creative_md_exists) {
-    container.innerHTML = creativeFieldsBody(data, false);
-    return;
-  }
-  let goldenRules;
-  try {
-    goldenRules = await api('GET', `/api/golden-rules?project=${encodeURIComponent(state.project)}`);
-  } catch (e) {
-    container.innerHTML = creativeFieldsBody(data, false) + `<pre>ERROR: ${e.message}</pre>`;
-    return;
-  }
-  window.__grWordLimit = goldenRules.word_limit || 1000;
-  window.__grSectionDefs = goldenRules.section_defs || [];
-  container.innerHTML = creativeFieldsBody(data, false) + goldenRulesEditorHtml(goldenRules);
-  updateGoldenRulesWordCount();
+// ---- The Creative tab (v1.12.0) ------------------------------------------
+// One page with one Save: the channel (genre, looks, what every idea must
+// have), the video (length, picture size, 3-picture weights) and the
+// project's rules. Until v1.12.0 the fields and the rules had a Save each,
+// and saving the fields reloaded the page and lost rule edits not saved
+// yet. Nothing here is used until Save, AI drafts and checks included.
+// The page keeps the project it was opened for: a new project's setup is
+// this page too, and state.pendingNewProject used to stay set after it,
+// so a later Save on another project's page wrote the new one's files.
+const creativePage = { data: null, project: null, onboarding: false, saved: null, note: '', sentence: '', justSaved: false, lastLength: 24 };
+const CP_WEIGHTS = [['first', 'First'], ['middle', 'Middle'], ['last', 'Last']];
+const CP_CHEVRON = '<svg class="cp-chev" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>';
+const CP_NEXT = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>';
+const CP_CROSS = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>';
+const CP_MAX_LOOKS = 6;
+// Browsers that size a text box to its text themselves need no script.
+const CP_SIZES_ITSELF = window.CSS && CSS.supports && CSS.supports('field-sizing', 'content');
+
+function fmtLength(s) {
+  s = Math.round(Number(s) || 0);
+  if (s < 60) return `${s} s`;
+  const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), sec = s % 60;
+  return [h && `${h} h`, m && `${m} min`, sec && `${sec} s`].filter(Boolean).join(' ');
 }
 
-// Until v1.11.0 the first visit drafted the rules with AI and saved the
-// draft at once, before anyone had read it: rules that then went out
-// with every script. A draft now only fills the form, like every other
-// draft here, and nothing is sent until the person saves it.
-function goldenRulesEditorHtml(gr) {
-  const defs = gr.section_defs || [];
-  const sections = gr.sections || {};
-  const hasAnyContent = defs.some(d => (sections[d.key] || '').trim());
-  const fieldsHtml = defs.map(d => `
-    <div class="mb-9">
-      <label for="gr-${d.key}" class="fw-600">${esc(d.label)}</label>
-      <div class="muted" style="font-size:0.82em;margin-bottom:0.2rem">${esc(d.hint)}</div>
-      <textarea id="gr-${d.key}" data-gr-key="${esc(d.key)}" rows="3"
-        style="width:100%;box-sizing:border-box;font-size:0.9em"
-        oninput="updateGoldenRulesWordCount()"
-        placeholder="Not set -- leave blank if this doesn't apply to this project">${esc(sections[d.key] || '')}</textarea>
-    </div>`).join('');
-  return `
-    <hr style="margin:1.5em 0;border-color:var(--border-soft)">
-    <h4 class="pill-h4"><span>Golden rules</span><span id="gr-word-count"></span></h4>
-    <p class="muted">This project's rules for its ideas and scripts. The script's layout is the
-      tool's and needs no rule here.</p>
-    <p><button type="button" onclick="generateGoldenRules()">${hasAnyContent ? 'Re-draft with AI' : 'Draft with AI'}</button></p>
-    <div id="gr-fields">${fieldsHtml}</div>
-    <div class="mt-3 items-center gap-6 row">
-      <button type="button" onclick="reviewGoldenRules()">Review with AI</button>
-      <button type="button" class="btn-primary" onclick="saveGoldenRules(event)">Save</button>
+// A chip's label: short enough for a phone's row of five.
+function cpChipLabel(s) {
+  return s < 60 ? `${s} s` : s % 3600 === 0 ? `${s / 3600} h` : s % 60 === 0 ? `${s / 60} min` : fmtLength(s);
+}
+
+function cpWords(text) {
+  const t = (text || '').trim();
+  return t ? t.split(/\s+/).length : 0;
+}
+
+function cpSizeLabel(r) {
+  const [w, h] = r.split('x').map(Number);
+  return `${w} × ${h} · ${w < h ? 'tall' : w > h ? 'wide' : 'square'}${r === '512x896' ? ', tested' : ''}`;
+}
+
+// Text boxes show all their text: a rule is read whole, not through a
+// three-line window.
+function cpGrow(ta) {
+  if (CP_SIZES_ITSELF || !ta.offsetParent) return;
+  ta.style.height = 'auto';
+  ta.style.height = `${ta.scrollHeight + 2}px`;
+}
+
+// A look is a sentence and is shown whole; it stays one line, as
+// CREATIVE.md keeps each look on a line of its own.
+function cpLookRow(value, i) {
+  return `<div class="cp-look"><textarea class="cp-grow cp-one-line" rows="1" aria-label="Look ${i + 1}" placeholder="How the videos look">${esc(value)}</textarea>
+    <button type="button" class="cp-icon" data-cp="remove-look" aria-label="Remove look ${i + 1}">${CP_CROSS}</button></div>`;
+}
+
+function cpLooksTidy() {
+  const rows = [...document.querySelectorAll('#cp-looks .cp-look')];
+  rows.forEach((row, i) => {
+    row.querySelector('textarea').setAttribute('aria-label', `Look ${i + 1}`);
+    const x = row.querySelector('[data-cp="remove-look"]');
+    x.setAttribute('aria-label', `Remove look ${i + 1}`);
+    x.hidden = rows.length === 1;
+  });
+  const add = document.querySelector('[data-cp="add-look"]');
+  if (add) add.hidden = rows.length >= CP_MAX_LOOKS;
+}
+
+function cpRuleHtml(def, text) {
+  return `<details class="cp-rule" data-key="${esc(def.key)}">
+    <summary>
+      <span class="cp-rule-main"><span class="cp-rule-label">${esc(def.label)}</span><span class="cp-rule-preview${text.trim() ? '' : ' is-empty'}">${text.trim() ? esc(text) : 'Not set'}</span></span>
+      <span class="cp-rule-count">${cpWords(text)} w</span>${CP_CHEVRON}
+    </summary>
+    <div class="cp-rule-body">
+      <span class="cp-help">${esc(def.hint)}</span>
+      <textarea id="gr-${esc(def.key)}" data-gr-key="${esc(def.key)}" class="cp-grow" rows="3" aria-label="${esc(def.label)}" placeholder="Not set. Leave it blank if it does not apply.">${esc(text)}</textarea>
+      <span class="cp-help">Sent with: <b class="cp-uses">${esc((def.uses || []).join(', '))}</b></span>
     </div>
-    <div id="gr-review-result"></div>`;
+  </details>`;
+}
+
+function creativePageHtml(d) {
+  const presets = (d.duration_options || []).map(Number);
+  const len = Number(d.duration_s) || 24;
+  const lenCustom = !presets.includes(len);
+  const sizes = d.resolution_options || [];
+  const sizeCustom = !sizes.includes(d.resolution);
+  const defs = d.section_defs || [];
+  const looks = d.styles && d.styles.length ? d.styles : [''];
+  const w = d.guide_strengths || {};
+  const unit = (k, label, value, name) => `<label class="cp-num"><input id="cp-len-${k}" type="number" inputmode="numeric" min="0" step="1" value="${value}" aria-label="${name}"><span aria-hidden="true">${label}</span></label>`;
+  return `
+  <p class="cp-sub">${esc(creativePage.project)} · ${creativePage.onboarding ? 'new project. Draft it with AI or fill it in, then save.' : 'sent with every idea and script'}</p>
+  <div class="cp">
+    <section class="cp-card" aria-labelledby="cp-h-channel">
+      <h3 class="cp-h" id="cp-h-channel">The channel</h3>
+      <label class="cp-field"><span class="cp-label">Genre</span>
+        <input id="cp-genre" value="${esc(d.genre || '')}" list="cp-genre-options" autocomplete="off"></label>
+      <datalist id="cp-genre-options">${(d.genre_options || []).map(g => `<option value="${esc(g)}">`).join('')}</datalist>
+      <div class="cp-field" role="group" aria-labelledby="cp-looks-label">
+        <span class="cp-label" id="cp-looks-label">Looks</span>
+        <span class="cp-help">Each video uses one of these.</span>
+        <div id="cp-looks" class="cp-looks">${looks.map(cpLookRow).join('')}</div>
+        <button type="button" class="cp-add" data-cp="add-look">+ Add a look</button>
+      </div>
+      <label class="cp-field"><span class="cp-label">Every idea must have</span>
+        <span class="cp-help">Blank: the AI picks freely.</span>
+        <textarea id="cp-directive" class="cp-grow" rows="3">${esc(d.concept_directive || '')}</textarea></label>
+    </section>
+
+    <section class="cp-card" aria-labelledby="cp-h-video">
+      <h3 class="cp-h" id="cp-h-video">Video</h3>
+      <fieldset class="cp-field cp-set">
+        <legend class="cp-label">Length</legend>
+        <div class="cp-chips">
+          ${presets.map(v => `<label class="cp-chip"><input type="radio" name="cp-length" value="${v}"${!lenCustom && v === len ? ' checked' : ''}><span>${cpChipLabel(v)}</span></label>`).join('')}
+          <label class="cp-chip"><input type="radio" name="cp-length" value="custom"${lenCustom ? ' checked' : ''}><span>Custom</span></label>
+        </div>
+        <div class="cp-custom" id="cp-len-custom"${lenCustom ? '' : ' hidden'}>
+          ${unit('h', 'h', Math.floor(len / 3600), 'Hours')}${unit('m', 'min', Math.floor(len % 3600 / 60), 'Minutes')}${unit('s', 's', len % 60, 'Seconds')}
+          <span id="cp-len-sum" class="cp-len-sum"></span>
+        </div>
+        <span class="cp-help" id="cp-long-note" hidden>The whole video is one render, so a long one needs a GPU or ComfyUI service that can render that length.</span>
+      </fieldset>
+      <label class="cp-field"><span class="cp-label">Picture size</span>
+        <select id="cp-size">${sizes.map(r => `<option value="${esc(r)}"${r === d.resolution ? ' selected' : ''}>${esc(cpSizeLabel(r))}</option>`).join('')}<option value="custom"${sizeCustom ? ' selected' : ''}>Custom</option></select></label>
+      <label class="cp-field" id="cp-size-custom-wrap"${sizeCustom ? '' : ' hidden'}><span class="cp-label">Width x height, in pixels</span>
+        <input id="cp-size-custom" value="${sizeCustom ? esc(d.resolution || '') : ''}" placeholder="1440x2560" autocomplete="off" spellcheck="false"></label>
+      <p class="cp-help">Longer or bigger takes more render time. Try one video first.</p>
+      <div class="cp-field" role="group" aria-labelledby="cp-w-label">
+        <span class="cp-label" id="cp-w-label">3-picture weights</span>
+        <span class="cp-help">How closely the video keeps to each picture. A Tale can change its own.</span>
+        ${CP_WEIGHTS.map(([k, label]) => `<label class="cp-weight"><span>${label}</span>
+          <input type="range" id="cp-w-${k}" min="0" max="1" step="0.05" value="${Number(w[k])}" aria-label="${label} picture weight">
+          <output id="cp-w-${k}-out" for="cp-w-${k}">${Number(w[k]).toFixed(2)}</output></label>`).join('')}
+      </div>
+    </section>
+
+    <section class="cp-card cp-list" aria-labelledby="cp-h-rules">
+      <div class="cp-head"><h3 class="cp-h" id="cp-h-rules">Rules</h3><span id="gr-word-count" class="cp-pill"></span></div>
+      <p class="cp-help">What this project's ideas and scripts follow. The script's layout is the tool's.</p>
+      <div id="gr-fields" class="cp-rules">${defs.map(def => cpRuleHtml(def, (d.sections || {})[def.key] || '')).join('')}</div>
+    </section>
+
+    <section class="cp-card cp-list cp-ai" aria-labelledby="cp-h-ai">
+      <h3 class="cp-h" id="cp-h-ai">AI help</h3>
+      <button type="button" class="cp-row" data-cp="draft"><span><b>Draft from a sentence</b><span class="cp-help">Fills every field and rule. You check, then save.</span></span>${CP_NEXT}</button>
+      <button type="button" class="cp-row" data-cp="check"><span><b>Check the rules</b><span class="cp-help">Finds rules that clash or are missing.</span></span>${CP_NEXT}</button>
+    </section>
+
+    <div class="cp-bar" id="cp-bar">
+      <span id="cp-bar-text" class="cp-bar-text" role="status"></span>
+      ${creativePage.onboarding ? '<button type="button" data-cp="skip">Skip for now</button>' : ''}
+      <button type="button" data-cp="undo" id="cp-undo" hidden>Undo</button>
+      <button type="button" class="btn-primary" data-cp="save" id="cp-save">Save</button>
+    </div>
+  </div>`;
+}
+
+async function loadCreativeEditor(project, onboarding) {
+  const container = document.getElementById('creative-editor-content');
+  if (!container) return;
+  creativePage.project = project || state.project;
+  creativePage.onboarding = !!onboarding;
+  creativePage.note = '';
+  creativePage.justSaved = false;
+  let data;
+  try {
+    data = await api('GET', `/api/creative-page?project=${encodeURIComponent(creativePage.project)}`);
+  } catch (e) {
+    container.innerHTML = `<p class="cp-error">Could not load this page: ${esc(e.message)}</p>`;
+    return;
+  }
+  renderCreativePage(data);
+}
+
+// keep: after a save or an undo, the rules that were open stay open.
+function renderCreativePage(d, keep) {
+  const container = document.getElementById('creative-editor-content');
+  if (!container) return;
+  const open = keep ? [...container.querySelectorAll('details.cp-rule[open]')].map(el => el.dataset.key) : [];
+  creativePage.data = d;
+  creativePage.lastLength = Number(d.duration_s) || 24;
+  window.__grWordLimit = d.word_limit || 1000;
+  window.__grSectionDefs = d.section_defs || [];
+  container.innerHTML = creativePageHtml(d);
+  container.querySelectorAll('details.cp-rule').forEach(el => { el.open = open.includes(el.dataset.key); });
+  cpLooksTidy();
+  container.querySelectorAll('textarea.cp-grow').forEach(cpGrow);
+  creativePage.saved = cpCollect();
+  wireCreativePage(container);
+  updateCreativeState();
+}
+
+function wireCreativePage(container) {
+  if (container.dataset.wired) return;
+  container.dataset.wired = '1';
+  container.addEventListener('input', ev => {
+    const t = ev.target;
+    if (t.classList.contains('cp-one-line') && /\n/.test(t.value)) t.value = t.value.replace(/\s*\n\s*/g, ' ');
+    if (t.classList.contains('cp-grow')) cpGrow(t);
+    updateCreativeState();
+  });
+  container.addEventListener('keydown', ev => {
+    if (ev.key === 'Enter' && ev.target.classList.contains('cp-one-line')) ev.preventDefault();
+  });
+  container.addEventListener('change', ev => {
+    const t = ev.target;
+    if (t.name === 'cp-length') {
+      const box = document.getElementById('cp-len-custom');
+      box.hidden = t.value !== 'custom';
+      if (!box.hidden) {
+        // Custom starts from the length picked last, to change from there.
+        const s = creativePage.lastLength;
+        document.getElementById('cp-len-h').value = Math.floor(s / 3600);
+        document.getElementById('cp-len-m').value = Math.floor(s % 3600 / 60);
+        document.getElementById('cp-len-s').value = s % 60;
+        document.getElementById('cp-len-m').focus();
+      }
+    }
+    if (t.id === 'cp-size') {
+      const wrap = document.getElementById('cp-size-custom-wrap');
+      wrap.hidden = t.value !== 'custom';
+      if (!wrap.hidden) document.getElementById('cp-size-custom').focus();
+    }
+    updateCreativeState();
+  });
+  // toggle does not bubble: listen on the way down.
+  container.addEventListener('toggle', ev => {
+    if (ev.target.matches && ev.target.matches('details.cp-rule') && ev.target.open) ev.target.querySelectorAll('textarea').forEach(cpGrow);
+  }, true);
+  container.addEventListener('click', ev => {
+    const b = ev.target.closest('[data-cp]');
+    if (!b) return;
+    const act = b.dataset.cp;
+    if (act === 'add-look') {
+      const list = document.getElementById('cp-looks');
+      list.insertAdjacentHTML('beforeend', cpLookRow('', list.children.length));
+      cpLooksTidy();
+      list.lastElementChild.querySelector('textarea').focus();
+      updateCreativeState();
+    } else if (act === 'remove-look') {
+      const row = b.closest('.cp-look');
+      const next = row.nextElementSibling || row.previousElementSibling;
+      row.remove();
+      cpLooksTidy();
+      if (next) next.querySelector('textarea').focus();
+      updateCreativeState();
+    } else if (act === 'save') saveCreativePage();
+    else if (act === 'undo') undoCreativePage();
+    else if (act === 'skip') skipCreativeSetup();
+    else if (act === 'draft') openCreativeDraft();
+    else if (act === 'check') checkCreativeRules();
+  });
 }
 
 function collectGoldenRulesSections() {
@@ -12196,52 +12246,253 @@ function collectGoldenRulesSections() {
   return sections;
 }
 
-function updateGoldenRulesWordCount() {
-  const el = document.getElementById('gr-word-count');
-  if (!el) return;
-  const sections = collectGoldenRulesSections();
-  const filled = Object.values(sections).filter(v => v.trim()).length;
-  const total = Object.keys(sections).length;
-  const words = Object.values(sections)
-    .map(v => v.trim()).filter(Boolean)
-    .reduce((sum, v) => sum + v.split(/\s+/).length, 0);
-  const limit = window.__grWordLimit || 1000;
-  const overLimit = words > limit;
-  el.innerHTML = settingsPill(!overLimit,
-    overLimit ? `Over the ${limit}-word ceiling (${words} words) -- trim before saving.`
-              : `${filled}/${total} sections filled, ${words} / ${limit} words.`);
-}
-
-async function generateGoldenRules() {
-  const project = state.pendingNewProject || state.project;
-  const btn = event.target;
-  const originalLabel = btn.textContent;
-  btn.disabled = true;
-  btn.textContent = 'Drafting...';
-  try {
-    const result = await api('POST', '/api/golden-rules/generate', { project });
-    (window.__grSectionDefs || []).forEach(d => {
-      const ta = document.getElementById(`gr-${d.key}`);
-      if (ta) ta.value = result.sections[d.key] || '';
-    });
-    updateGoldenRulesWordCount();
-    const resultEl = document.getElementById('gr-review-result');
-    if (resultEl) resultEl.innerHTML =
-      '<p class="muted">Draft filled in. Nothing is used until you save.</p>';
-  } catch (e) {
-    alert(`ERROR: ${e.message}`);
-  } finally {
-    btn.disabled = false;
-    btn.textContent = originalLabel;
+// The page as it is now, in the shape Save sends.
+function cpCollect() {
+  const root = document.getElementById('creative-editor-content');
+  const q = sel => root.querySelector(sel);
+  const pick = q('input[name="cp-length"]:checked');
+  let duration_s;
+  if (!pick || pick.value === 'custom') {
+    const n = id => Math.max(0, Math.floor(Number(q(id).value) || 0));
+    duration_s = n('#cp-len-h') * 3600 + n('#cp-len-m') * 60 + n('#cp-len-s');
+  } else {
+    duration_s = Number(pick.value);
   }
+  const size = q('#cp-size').value;
+  return {
+    fields: {
+      genre: q('#cp-genre').value.trim(),
+      styles: [...root.querySelectorAll('#cp-looks textarea')].map(t => t.value.replace(/\s+/g, ' ').trim()).filter(Boolean),
+      concept_directive: q('#cp-directive').value,
+      duration_s,
+      resolution: size === 'custom' ? q('#cp-size-custom').value.trim() : size,
+    },
+    sections: collectGoldenRulesSections(),
+    guide_strengths: Object.fromEntries(CP_WEIGHTS.map(([k]) => [k, Number(q(`#cp-w-${k}`).value)])),
+  };
 }
 
-async function saveGoldenRules(ev) {
-  const project = state.pendingNewProject || state.project;
+// How many things differ from the last save: each field, each weight and
+// each rule counts once.
+function cpChanges(now, was) {
+  const f = now.fields, g = was.fields;
+  const pairs = [
+    [f.genre, g.genre], [f.styles.join('\n'), g.styles.join('\n')],
+    [f.concept_directive.trim(), g.concept_directive.trim()],
+    [f.duration_s, g.duration_s], [f.resolution, g.resolution],
+    ...CP_WEIGHTS.map(([k]) => [now.guide_strengths[k], was.guide_strengths[k]]),
+    ...Object.keys(was.sections).map(k => [(now.sections[k] || '').trim(), (was.sections[k] || '').trim()]),
+  ];
+  return pairs.filter(([a, b]) => String(a) !== String(b)).length;
+}
+
+function creativePageChanges() {
+  if (!document.getElementById('cp-save') || !creativePage.saved) return 0;
+  return cpChanges(cpCollect(), creativePage.saved);
+}
+
+function cpSavedText() {
+  if (creativePage.onboarding) return 'Starting settings';
+  if (creativePage.justSaved) return 'Saved just now';
+  const at = creativePage.data && creativePage.data.saved_at;
+  if (!at) return 'Not saved yet';
+  const when = new Date(at * 1000);
+  return when.toDateString() === new Date().toDateString() ? 'All saved today'
+    : `All saved · ${when.toLocaleDateString(undefined, { day: 'numeric', month: 'short' })}`;
+}
+
+// The bar, the counts and the notes, from what is on the page now.
+function updateCreativeState() {
+  const root = document.getElementById('creative-editor-content');
+  if (!root || !creativePage.saved || !document.getElementById('cp-save')) return;
+  const d = creativePage.data;
+  const now = cpCollect();
+  CP_WEIGHTS.forEach(([k]) => { document.getElementById(`cp-w-${k}-out`).textContent = now.guide_strengths[k].toFixed(2); });
+  const len = now.fields.duration_s;
+  const maxLen = d.max_duration_s || 43200;
+  if (!root.querySelector('input[name="cp-length"][value="custom"]:checked') && len) creativePage.lastLength = len;
+  document.getElementById('cp-len-sum').textContent = len ? `= ${fmtLength(len)}` : '';
+  document.getElementById('cp-long-note').hidden = !(len > 60);
+
+  const defs = d.section_defs || [];
+  let words = 0, filled = 0;
+  defs.forEach(def => {
+    const text = now.sections[def.key] || '';
+    const n = cpWords(text);
+    words += n;
+    if (n) filled++;
+    const el = root.querySelector(`details.cp-rule[data-key="${def.key}"]`);
+    if (!el) return;
+    el.querySelector('.cp-rule-count').textContent = `${n} w`;
+    const preview = el.querySelector('.cp-rule-preview');
+    preview.textContent = text.trim() || 'Not set';
+    preview.classList.toggle('is-empty', !text.trim());
+  });
+  const limit = d.word_limit || 1000;
+  const pill = document.getElementById('gr-word-count');
+  pill.textContent = words > limit ? `${words} / ${limit} words, ${words - limit} too many` : `${filled} of ${defs.length} · ${words} / ${limit} words`;
+  pill.classList.toggle('is-bad', words > limit);
+
+  const problem = !now.fields.genre ? 'Add a genre.'
+    : !now.fields.styles.length ? 'Add a look.'
+    : !(len >= 1 && len <= maxLen) ? `Length must be between 1 second and ${maxLen / 3600} hours.`
+    : !/^\s*\d+\s*[x×]\s*\d+\s*$/i.test(now.fields.resolution) ? 'Picture size must be width x height, for example 512x896.'
+    : words > limit ? `Cut ${words - limit} words from the rules.` : '';
+  const n = cpChanges(now, creativePage.saved);
+  const bar = document.getElementById('cp-bar-text');
+  const text = problem || (n ? `${creativePage.note ? `${creativePage.note} ` : ''}${n === 1 ? '1 change' : `${n} changes`} not saved` : cpSavedText());
+  if (bar.textContent !== text) bar.textContent = text;
+  bar.classList.toggle('is-bad', !!problem);
+  bar.classList.toggle('is-dirty', !problem && n > 0);
+  document.getElementById('cp-undo').hidden = !n;
+  document.getElementById('cp-save').disabled = !!problem || !(n || creativePage.onboarding);
+}
+
+async function saveCreativePage() {
+  const btn = document.getElementById('cp-save');
+  if (!btn || btn.disabled) return;
+  const body = { project: creativePage.project, ...cpCollect() };
+  btn.disabled = true;
+  btn.textContent = 'Saving…';
+  let data;
   try {
-    await withSaveButtonFeedback(ev?.target, () =>
-      api('POST', '/api/golden-rules', { project, sections: collectGoldenRulesSections() }));
-  } catch (e) { /* button itself already shows the failure */ }
+    data = await api('POST', '/api/creative-page', body);
+  } catch (e) {
+    btn.textContent = 'Save';
+    updateCreativeState();
+    const bar = document.getElementById('cp-bar-text');
+    bar.textContent = e.message;
+    bar.classList.add('is-bad');
+    return;
+  }
+  creativePage.note = '';
+  if (creativePage.onboarding) { await finishCreativeSetup(); return; }
+  creativePage.justSaved = true;
+  renderCreativePage(data, true);
+}
+
+async function undoCreativePage() {
+  const n = creativePageChanges();
+  if (!n || !await confirmModal(`Undo ${n === 1 ? 'the change' : `all ${n} changes`} since the last save?`, 'Undo')) return;
+  creativePage.note = '';
+  renderCreativePage(creativePage.data, true);
+}
+
+async function finishCreativeSetup() {
+  const name = creativePage.project;
+  state.pendingNewProject = null;
+  creativePage.onboarding = false;
+  creativePage.saved = null;
+  await selectProject(name);
+}
+
+async function skipCreativeSetup() {
+  const n = creativePageChanges();
+  if (n && !await confirmModal(`Skip without saving ${n === 1 ? 'the change' : `the ${n} changes`}? The project keeps the settings it started with.`, 'Skip')) return;
+  await finishCreativeSetup();
+}
+
+window.addEventListener('beforeunload', ev => {
+  if (creativePageChanges()) { ev.preventDefault(); ev.returnValue = ''; }
+});
+
+// Draft from a sentence: one AI call fills the ticked parts of the form.
+function openCreativeDraft() {
+  const d = creativePage.data;
+  if (!d || document.getElementById('cp-draft')) return;
+  const opener = document.activeElement;
+  const overlay = document.createElement('div');
+  overlay.className = 'mf-confirm-overlay cp-sheet-wrap';
+  overlay.id = 'cp-draft';
+  const call = d.backend === 'gemini' ? 'One Gemini call.' : 'One call to the local model.';
+  overlay.innerHTML = `
+    <div class="cp-sheet" role="dialog" aria-modal="true" aria-labelledby="cp-draft-title">
+      <span class="cp-grip" aria-hidden="true"></span>
+      <div class="cp-field">
+        <h2 id="cp-draft-title">Draft with AI</h2>
+        <p class="cp-help">Say what the channel is. The AI fills the form; nothing is used until you save.</p>
+      </div>
+      <label class="cp-field"><span class="cp-label">The channel in a sentence or two</span>
+        <textarea id="cp-draft-sentence" rows="4" placeholder="Proud animals with one real habit, a deadpan voice-over, and something that always fights back.">${esc(creativePage.sentence)}</textarea></label>
+      <fieldset class="cp-field cp-set cp-ticks"><legend class="cp-label">Fill in</legend>
+        <label><input type="checkbox" value="channel" checked>Genre and looks</label>
+        <label><input type="checkbox" value="directive" checked>Every idea must have</label>
+        <label><input type="checkbox" value="rules" checked>The ${(d.section_defs || []).length} rules</label>
+      </fieldset>
+      <p class="cp-help">${call} What you tick is replaced in the form.</p>
+      <p class="cp-sheet-error" role="alert" hidden></p>
+      <div class="cp-sheet-actions"><button type="button" data-act="cancel">Cancel</button><button type="button" class="btn-primary" data-act="draft">Draft</button></div>
+    </div>`;
+  document.body.appendChild(overlay);
+  let busy = false;
+  const onKey = ev => { if (ev.key === 'Escape') close(); };
+  const close = () => {
+    if (busy) return;
+    overlay.remove();
+    document.removeEventListener('keydown', onKey);
+    if (opener && opener.isConnected) opener.focus();
+  };
+  document.addEventListener('keydown', onKey);
+  overlay.addEventListener('click', async ev => {
+    if (ev.target === overlay) { close(); return; }
+    const btn = ev.target.closest('[data-act]');
+    if (!btn) return;
+    if (btn.dataset.act === 'cancel') { close(); return; }
+    const parts = [...overlay.querySelectorAll('.cp-ticks input:checked')].map(i => i.value);
+    const err = overlay.querySelector('.cp-sheet-error');
+    if (!parts.length) { err.textContent = 'Tick at least one part.'; err.hidden = false; return; }
+    const cancel = overlay.querySelector('[data-act="cancel"]');
+    creativePage.sentence = overlay.querySelector('#cp-draft-sentence').value.trim();
+    busy = true;
+    btn.disabled = cancel.disabled = true;
+    btn.innerHTML = '<span class="mf-spinner"></span>Drafting…';
+    err.hidden = true;
+    try {
+      const now = cpCollect();
+      const draft = await api('POST', '/api/creative-page/draft', {
+        project: creativePage.project, sentence: creativePage.sentence, parts,
+        current: { ...now.fields, sections: now.sections },
+      });
+      busy = false;
+      close();
+      applyCreativeDraft(draft);
+    } catch (e) {
+      busy = false;
+      btn.disabled = cancel.disabled = false;
+      btn.textContent = 'Draft';
+      err.textContent = e.message;
+      err.hidden = false;
+    }
+  });
+  // On a phone the keyboard would cover the sheet before it is read.
+  if (!phoneLayout.matches) overlay.querySelector('#cp-draft-sentence').focus();
+}
+
+// An empty answer for a part leaves what the form has.
+function applyCreativeDraft(draft) {
+  const root = document.getElementById('creative-editor-content');
+  if (!root || !document.getElementById('cp-save')) return;
+  if (draft.genre) root.querySelector('#cp-genre').value = draft.genre;
+  if (draft.styles && draft.styles.length) {
+    root.querySelector('#cp-looks').innerHTML = draft.styles.slice(0, CP_MAX_LOOKS).map(cpLookRow).join('');
+    cpLooksTidy();
+    root.querySelectorAll('#cp-looks textarea').forEach(cpGrow);
+  }
+  if (draft.concept_directive) {
+    const ta = root.querySelector('#cp-directive');
+    ta.value = draft.concept_directive;
+    cpGrow(ta);
+  }
+  Object.entries(draft.sections || {}).forEach(([key, text]) => {
+    const ta = document.getElementById(`gr-${key}`);
+    if (ta && text) { ta.value = text; cpGrow(ta); }
+  });
+  creativePage.note = 'Draft filled in.';
+  updateCreativeState();
+}
+
+function checkCreativeRules() {
+  goldenRulesReviewModal({ start: 'Check these rules. Do any clash with each other or with the script layout, and is anything missing that a video needs?' });
 }
 
 // "Review with AI" opens a propose/discuss/accept conversation, same
@@ -12309,13 +12560,15 @@ function goldenRulesDiffHtml(before, proposed, msgIndex, acceptedKeys) {
         <div class="mt-5 justify-end row">
           <button type="button" class="flex-none w-auto gr-diff-accept-btn ${applied ? 'btn-success' : 'btn-primary'}"
                  
-                  data-msg-index="${msgIndex}" data-key="${esc(key)}" ${applied ? 'disabled' : ''}>${applied ? 'Applied ✓' : 'Accept'}</button>
+                  data-msg-index="${msgIndex}" data-key="${esc(key)}" ${applied ? 'disabled' : ''}>${applied ? 'Accepted ✓' : 'Accept'}</button>
         </div>
       </div>`;
   }).join('');
 }
 
-function goldenRulesReviewModal() {
+// opts.start: the first question, asked as soon as it opens ("Check the
+// rules"). Accepted changes go into the page, which saves them.
+function goldenRulesReviewModal(opts = {}) {
   return new Promise((resolve) => {
     const overlay = document.createElement('div');
     overlay.className = 'mf-confirm-overlay';
@@ -12324,14 +12577,14 @@ function goldenRulesReviewModal() {
     // goldenRulesCurrentSummaryHtml's own comment.
     let review = {
       generating: false, appliedAny: false,
-      history: [{ role: 'assistant', text: "Here's what's currently saved. What would you like to change?",
+      history: [{ role: 'assistant', text: 'These are the rules as they are on the page.',
                   diffHtml: goldenRulesCurrentSummaryHtml(), isStaticSummary: true }],
     };
     const render = () => {
       // Diff blocks are recomputed fresh every render from each
       // message's own stored proposedSections/acceptedKeys (not baked
       // once at push-time) so an Accept click's effect (button ->
-      // "Applied ✓") shows up immediately on re-render.
+      // "Accepted ✓") shows up immediately on re-render.
       review.history.forEach((msg, i) => {
         if (msg.proposedSections) {
           msg.diffHtml = goldenRulesDiffHtml(msg.beforeSections, msg.proposedSections, i, msg.acceptedKeys || {});
@@ -12357,7 +12610,8 @@ function goldenRulesReviewModal() {
         </div>` : '';
       overlay.innerHTML = `
         <div class="card mf-confirm-card">
-          <p class="mf-confirm-message">Discuss golden rules with AI</p>
+          <p class="mf-confirm-message">Check the rules</p>
+          <p class="text-sm muted">An accepted change goes into the page. Save there to keep it.</p>
           <div class="chat-log" id="gr-modal-chat-log">${feedbackChatLogHtml(review, actionsHtml)}</div>
           ${!review.generating ? `
             <div class="mt-5 row row-end">
@@ -12396,7 +12650,7 @@ function goldenRulesReviewModal() {
       const beforeSections = collectGoldenRulesSections();
       review = { generating: true, history, appliedAny: review.appliedAny, lastMessage: apiMessage };
       render();
-      const project = state.pendingNewProject || state.project;
+      const project = creativePage.project || state.project;
       try {
         const apiHistory = history.filter(h => !h.isStaticSummary).map(h => ({ role: h.role, content: h.text }));
         const result = await api('POST', '/api/golden-rules/discuss', {
@@ -12425,16 +12679,16 @@ function goldenRulesReviewModal() {
       if (!msg || !msg.proposedSections || !keys.length) return;
       keys.forEach(key => {
         const ta = document.getElementById(`gr-${key}`);
-        if (ta) ta.value = msg.proposedSections[key] || '';
+        if (!ta) return;
+        ta.value = msg.proposedSections[key] || '';
+        const rule = ta.closest('details');
+        if (rule) rule.open = true;
+        cpGrow(ta);
       });
-      updateGoldenRulesWordCount();
-      const project = state.pendingNewProject || state.project;
-      try {
-        await api('POST', '/api/golden-rules', { project, sections: collectGoldenRulesSections() });
-        msg.acceptedKeys = { ...(msg.acceptedKeys || {}) };
-        keys.forEach(key => { msg.acceptedKeys[key] = true; });
-        review.appliedAny = true;
-      } catch (e) { alert(e.message); }
+      updateCreativeState();
+      msg.acceptedKeys = { ...(msg.acceptedKeys || {}) };
+      keys.forEach(key => { msg.acceptedKeys[key] = true; });
+      review.appliedAny = true;
       render();
     };
     const acceptOneSection = (msgIndex, key) => acceptKeysInMessage(msgIndex, [key]);
@@ -12443,13 +12697,8 @@ function goldenRulesReviewModal() {
     };
     overlay.onclick = (ev) => { if (ev.target === overlay && !review.generating) { overlay.remove(); resolve(review.appliedAny); } };
     render();
+    if (opts.start) generate(opts.start, opts.start);
   });
-}
-
-async function reviewGoldenRules() {
-  const applied = await goldenRulesReviewModal();
-  const resultEl = document.getElementById('gr-review-result');
-  if (applied && resultEl) resultEl.innerHTML = '<p class="muted">Updated from AI discussion.</p>';
 }
 
 // Master concept-list management -- lets a human review/rewrite raw
@@ -12581,57 +12830,6 @@ async function openConceptListModal() {
   };
   overlay.onclick = (ev) => { if (ev.target === overlay) close(); };
   await load();
-}
-
-async function generateCreativeDraft() {
-  // Blank is valid -- same "AI invents freely when nothing's given"
-  // pattern as Concept directive, not an error case.
-  const concept = document.getElementById('cf-concept').value.trim();
-  const project = state.pendingNewProject || state.project;
-  const btn = event.target;
-  const originalLabel = btn.textContent;
-  btn.disabled = true;
-  btn.textContent = 'drafting (calls the AI, may take a while)...';
-  try {
-    const data = await api('POST', '/api/creative-draft', { project, concept });
-    document.getElementById('cf-genre').value = data.genre || '';
-    document.getElementById('cf-style1').value = data.style1 || '';
-    document.getElementById('cf-style2').value = data.style2 || '';
-  } catch (e) {
-    alert(`ERROR: ${e.message}`);
-  } finally {
-    btn.disabled = false;
-    btn.textContent = originalLabel;
-  }
-}
-
-async function saveCreativeFields(ev) {
-  const project = state.pendingNewProject || state.project;
-  const body = {
-    project,
-    genre: document.getElementById('cf-genre').value,
-    style1: document.getElementById('cf-style1').value,
-    style2: document.getElementById('cf-style2').value,
-    duration_s: creativeFieldValue('cf-duration'),
-    resolution: creativeFieldValue('cf-resolution'),
-    concept_directive: document.getElementById('cf-concept-directive').value,
-  };
-  try {
-    // The button flip happens FIRST, while it's still attached to the
-    // DOM -- loadCreativeEditor/selectProject below tear down and
-    // rebuild this whole section (including a fresh Save button), so
-    // if the reload ran inside withSaveButtonFeedback's own callback
-    // the green flash would apply to an already-detached node and
-    // never actually be visible. A short pause after lets the human
-    // see it before the rebuild replaces it.
-    await withSaveButtonFeedback(ev?.target, () => api('POST', '/api/creative-fields', body));
-  } catch (e) { alert(e.message); return; }
-  await new Promise(r => setTimeout(r, 500));
-  if (state.pendingNewProject) {
-    await selectProject(state.pendingNewProject);
-  } else {
-    await loadCreativeEditor();
-  }
 }
 
 // ---------------------------------------------------------------------

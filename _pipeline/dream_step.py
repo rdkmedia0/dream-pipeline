@@ -774,10 +774,8 @@ DEFAULT_NEGATIVE_PROMPT = ("blurry image, low detail, camera shake, "
 # skip it without --allow-custom-beats.
 REQUIRED_POSITIVE_PROMPT_HEADERS = ["[Scene Setup]:", "[Timeline & Audio Sync]:"]
 
-# Single source of truth for the render's target length -- must stay in
-# sync with generate_dream.py's MIN_DURATION_S/MAX_DURATION_S accept band
-# (currently 18-30s around this) and the ComfyUI workflow's actual frame
-# count (currently 588 frames @ 24fps) if either is ever changed. Nothing
+# The length this pipeline was tuned on: the format example's default
+# (a project's own length is project_render_settings'). Nothing
 # in do_write_spec's validation mechanically requires the example's beat
 # count/timing -- this only keeps the illustrative EXAMPLE below from
 # quietly going stale (and misleading the model into anchoring on the old
@@ -1047,12 +1045,14 @@ STYLE_OPTIONS = (
     "Cinematic 3D animated style",
     "Flat, stylized 2D animated style",
 )
-# Most-used values as dropdown suggestions -- both fields stay a real
-# <select> with an explicit "Custom..." fallback (see selectField in
-# web_ui.py), so any value outside this list is still fully typeable.
-# Conventional sizes up through short-form (15-60s), then minute
-# increments up to a 30-minute cap.
-DURATION_OPTIONS = (15, 24, 30, 45, 60, 90, 120, 180, 300, 600, 900, 1200, 1800)
+# The Creative tab's suggestions; it takes any other length or size as
+# Custom. Lengths run well past a short's minute: a stronger GPU or a paid
+# ComfyUI service renders far longer clips than the 24 s this pipeline
+# was tuned on, up to a whole film.
+DURATION_OPTIONS = (15, 24, 30, 60, 180, 600, 1800, 5400)
+# YouTube's own upload limit (12 hours, verified channels). Anything
+# longer could never be published, so it is far more likely a slip.
+MAX_DURATION_S = 12 * 3600
 RESOLUTION_OPTIONS = (
     "512x896",   # this pipeline's original default -- fastest to render
     "1080x1920", # YouTube Shorts/TikTok/Reels standard vertical
@@ -1061,6 +1061,80 @@ RESOLUTION_OPTIONS = (
     "1920x1080", # standard landscape (16:9)
     "1280x720",  # landscape, lighter-weight than 1920x1080
 )
+
+
+def clean_duration_s(value):
+    """A clip length from the Creative tab in whole seconds, or ValueError
+    in words for the person who typed it."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        number = None
+    if number is None or not number.is_integer():
+        raise ValueError("Length must be a whole number of seconds.")
+    if not 1 <= number <= MAX_DURATION_S:
+        raise ValueError(f"Length must be between 1 second and {MAX_DURATION_S // 3600} hours.")
+    return int(number)
+
+
+def clean_resolution(value):
+    """'512x896' from what the Creative tab sends, or ValueError."""
+    m = re.fullmatch(r"\s*(\d+)\s*[x\u00d7]\s*(\d+)\s*", str(value or ""), re.I)
+    if not m or not all(16 <= int(n) <= 8192 for n in m.groups()):
+        raise ValueError("Picture size must be width x height in pixels, for example 512x896.")
+    return f"{int(m.group(1))}x{int(m.group(2))}"
+
+
+def clean_guide_strengths(strengths):
+    """The 3-picture weights the Creative tab sends, each 0 to 1."""
+    clean = {}
+    for role in _FALLBACK_GUIDE_STRENGTHS:
+        value = (strengths or {}).get(role)
+        if value is None:
+            continue
+        try:
+            value = float(value)
+        except (TypeError, ValueError):
+            value = -1.0
+        if not 0.0 <= value <= 1.0:
+            raise ValueError(f"The {role} picture's weight must be between 0 and 1.")
+        clean[role] = round(value, 2)
+    return clean
+
+
+def _video_defaults_path():
+    return DATA_DIR / "video_defaults.json"
+
+
+def project_guide_strengths_saved():
+    """The 3-picture weights this project set on its Creative tab, only the
+    ones it set. They are kept out of CREATIVE.md, which goes to the AI
+    with every idea and script: the weights are for ComfyUI."""
+    try:
+        raw = json.loads(_video_defaults_path().read_text(encoding="utf-8")).get("fml2v_guide_strengths")
+    except (OSError, ValueError, AttributeError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    return {role: float(raw[role]) for role in _FALLBACK_GUIDE_STRENGTHS
+            if isinstance(raw.get(role), (int, float))}
+
+
+def project_guide_strengths():
+    """The weight each picture of a 3-picture Tale starts at: the project's,
+    or the tool's own for one it has not set."""
+    return {**_FALLBACK_GUIDE_STRENGTHS, **project_guide_strengths_saved()}
+
+
+def render_guide_strengths(spec):
+    """What a 3-picture render sends ComfyUI: the Tale's own weights over the
+    project's, picture by picture (a Tale saves only the one it changed).
+    None when neither set any, so the workflow keeps its own values."""
+    own = spec.get("fml2v_guide_strengths") or {}
+    if not isinstance(own, dict):
+        own = {}
+    merged = {**project_guide_strengths_saved(), **{k: v for k, v in own.items() if v is not None}}
+    return merged or None
 
 
 def project_concept_directive():
@@ -1095,10 +1169,16 @@ def creative_fields():
     genre, styles = project_genre_and_styles()
     width, height, duration_s = project_render_settings()
     concept_path, concept_total, concept_remaining = concept_list_stats()
+    saved = [p.stat().st_mtime for p in (DATA_DIR / "CREATIVE.md", _project_golden_rules_path(),
+                                         _video_defaults_path()) if p.exists()]
     return {
         "genre": genre,
+        "styles": styles,
         "style1": styles[0] if len(styles) > 0 else "",
         "style2": styles[1] if len(styles) > 1 else "",
+        "guide_strengths": project_guide_strengths(),
+        # When this tab was last saved, for its "All saved" line.
+        "saved_at": int(max(saved)) if saved else None,
         "duration_s": duration_s,
         "resolution": f"{width}x{height}",
         "concept_directive": project_concept_directive(),
@@ -1242,16 +1322,6 @@ def _project_golden_rules_path():
     return DATA_DIR / "golden_rules.md"
 
 
-def golden_rules_text_for_project():
-    """This project's own golden_rules.md, raw verbatim text (empty
-    string if it doesn't exist yet) -- used as regeneration context by
-    generate_golden_rules_draft, distinct from format_rules() (which
-    also substitutes the live render-duration placeholder for actual
-    generation calls, not wanted here)."""
-    path = _project_golden_rules_path()
-    return path.read_text(encoding="utf-8") if path.exists() else ""
-
-
 def _assemble_golden_rules_text(sections):
     """sections: {key: body}. Renders the fixed header order into one
     markdown file -- the inverse of _parse_golden_rules_sections."""
@@ -1304,52 +1374,16 @@ def save_golden_rules_sections(sections):
     (human-edited or AI-drafted-then-accepted), so it can't be silently
     violated -- this file is loaded into every single generation call for
     this project, so its size is a real ongoing cost, not a one-time one."""
+    _project_golden_rules_path().write_text(_checked_golden_rules_text(sections), encoding="utf-8")
+
+
+def _checked_golden_rules_text(sections):
     text = _assemble_golden_rules_text(sections)
-    word_count = len(text.split())
-    if word_count > GOLDEN_RULES_WORD_LIMIT:
-        raise SystemExit(
-            f"golden_rules.md would be {word_count} words -- over its own stated "
-            f"{GOLDEN_RULES_WORD_LIMIT}-word ceiling. Trim or cut an existing rule before "
-            f"adding a new one.")
-    _project_golden_rules_path().write_text(text, encoding="utf-8")
-
-
-def generate_golden_rules_draft():
-    """AI-drafts this project's golden_rules.md as a first pass, using
-    this project's own creative idea (CREATIVE.md, via
-    creative_guidance_pointer()) as the only input -- there is no
-    pipeline-wide baseline file behind this (removed per explicit
-    instruction: one golden_rules.md per project, nothing shared). If
-    this project already has rules drafted, its own current content is
-    included too, so a re-draft refines what's there instead of
-    discarding it. Never writes anything, the GUI form is where a human
-    reviews/edits/saves it. Returns {key: body} for the same fixed
-    sections the form renders, so the result drops straight into it."""
-    existing = golden_rules_text_for_project()
-    creative = creative_guidance_pointer() or ""
-    section_hints = "\n".join(f"- {label} ({key}): {hint}"
-                               for key, label, hint in golden_rules_section_defs())
-    prompt = (
-        "Draft golden_rules.md for one project in a video pipeline: this project's own "
-        "rules for its ideas and scripts, sent with every idea and script it writes. No "
-        "changelog, no worked examples, and nothing CREATIVE.md below already says (genre, "
-        "visual style, the concept directive). Leave out the script's layout: the tool sets "
-        "it, the same for every project, as SCRIPT FORMAT below. A rule here must never "
-        "contradict it.\n\n"
-        + (("This project's own current golden_rules.md, if any (refine/reorganize into the "
-            "sections below, don't discard proven rules just because they're already there):\n"
-            "---\n" + existing + "\n---\n\n") if existing else "") +
-        "This project's creative idea (CREATIVE.md):\n---\n" + creative + "\n---\n\n"
-        "SCRIPT FORMAT (the tool's, not yours to restate):\n---\n" + script_format_text() + "\n---\n\n"
-        "Fill exactly these sections, each a rule body (not a restatement of the creative "
-        "idea itself):\n" + section_hints + "\n\n"
-        f"Total across all sections must stay under {GOLDEN_RULES_WORD_LIMIT} words -- prefer "
-        "fewer, sharper rules over exhaustive coverage. Reply with ONLY a JSON object mapping "
-        "each section key above to its body string (empty string if a section genuinely "
-        "doesn't apply)."
-    )
-    parsed, _history = _creative_completion(prompt)
-    return {key: (parsed.get(key) or "").strip() for key, _label, _hint in golden_rules_section_defs()}
+    words = sum(len((sections.get(key) or "").split()) for key, _label, _hint in golden_rules_section_defs())
+    if words > GOLDEN_RULES_WORD_LIMIT:
+        raise ValueError(f"The rules are {words} words and the limit is {GOLDEN_RULES_WORD_LIMIT}. "
+                         f"Cut {words - GOLDEN_RULES_WORD_LIMIT} words before saving.")
+    return text
 
 
 def discuss_golden_rules(sections, message, history):
@@ -2559,7 +2593,7 @@ def get_manage_row(number):
         guide_strengths = {}
     guide_strengths = {
         role: guide_strengths.get(role, default)
-        for role, default in _FALLBACK_GUIDE_STRENGTHS.items()
+        for role, default in project_guide_strengths().items()
     }
 
     kf = spec.get("fml2v_keyframe_prompts") or {}
@@ -2815,14 +2849,19 @@ def _chat_save_creative_fields(genre=None, style1=None, style2=None, duration_s=
     -- otherwise an omitted field would get blanked out instead of left
     alone, unlike every other tool here."""
     current = creative_fields()
-    save_creative_fields(
+    # The tab has as many looks as the project wants (v1.12.0); this tool
+    # names two, and a third one is kept, not dropped.
+    styles = list(current.get("styles") or []) + ["", ""]
+    styles[0] = style1 if style1 is not None else styles[0]
+    styles[1] = style2 if style2 is not None else styles[1]
+    text = compose_creative_md(
         PROJECT_DIR.name,
         genre if genre is not None else current.get("genre", ""),
-        style1 if style1 is not None else current.get("style1", ""),
-        style2 if style2 is not None else current.get("style2", ""),
+        styles,
         duration_s if duration_s is not None else current.get("duration_s"),
         resolution if resolution is not None else current.get("resolution"),
         concept_directive if concept_directive is not None else current.get("concept_directive", ""))
+    (DATA_DIR / "CREATIVE.md").write_text(text, encoding="utf-8")
     return "Saved. " + json.dumps(creative_fields())
 
 
@@ -3446,7 +3485,8 @@ def _validate_and_normalize_spec(number, spec, allow_custom_beats=False, positiv
         # lines under [Timeline & Audio Sync]: -- unlike the old fixed
         # 4x[00:00-00:05] format, beat count/timing is flexible now, so
         # this is a plain count rather than a fixed marker list.
-        segments = re.split(r"\d{2}:\d{2}-\d{2}:\d{2}:", positive_prompt)[1:]
+        # Minutes take three digits past 99 (a film-length clip).
+        segments = re.split(r"\d{2,3}:\d{2}-\d{2,3}:\d{2}:", positive_prompt)[1:]
         # Confirmed failure (2026-08-08, live render test): a beat with
         # Video: but no Audio: line at all pushed that beat's audio to the
         # WRONG place in the render (an earlier beat's audio bled into
@@ -3467,7 +3507,7 @@ def _validate_and_normalize_spec(number, spec, allow_custom_beats=False, positiv
         # The clip is cut at its length whatever the timeline says: a last
         # beat ending later loses its end (#141 and #143 lost their last
         # words), one ending sooner leaves the rest to the video model.
-        stamps = re.findall(r"(\d{2}):(\d{2})-(\d{2}):(\d{2}):", positive_prompt)
+        stamps = re.findall(r"(\d{2,3}):(\d{2})-(\d{2,3}):(\d{2}):", positive_prompt)
         _, _, clip_s = project_render_settings()
         timeline_end = int(stamps[-1][2]) * 60 + int(stamps[-1][3]) if stamps else None
 
@@ -6797,69 +6837,102 @@ def read_creative_md():
     return path.read_text(encoding="utf-8") if path.exists() else None
 
 
-def build_creative_draft_payload(project_name, concept):
-    """AI drafts genre/visual-style FIELDS (not raw markdown, and not
-    concept_directive -- see below) from a one-line concept -- 2026-08-12:
-    the Creative tab moved from a free-text markdown editor to a real
-    FORM (see creative_fields/compose_creative_md), so drafting now needs
-    to fill that form's fields directly, not hand back a whole document a
-    human then has to read/reconcile against the form. Used right after a
-    brand-new project is created, and later from the Creative tab to
-    redraft an existing project's facts from scratch -- the result only
-    ever fills the FORM (never written to CREATIVE.md itself until the
-    human clicks Save), same human-approved-only guarantee as before.
+# What the Creative tab's "Draft from a sentence" can fill, each a part of
+# the form the person ticks.
+CREATIVE_DRAFT_PARTS = ("channel", "directive", "rules")
 
-    Deliberately does NOT draft concept_directive: that field is a real,
-    functional standing instruction fed into every story generated for
-    this project (see project_concept_directive/$concept_directive) --
-    the human should write that intentionally if they want one, not have
-    the AI invent a directive that then silently governs everything it
-    writes afterward.
 
-    concept can be blank -- same "blank means the AI has full creative
-    freedom" pattern as concept_directive's not an error case (the button that triggers this used to
-    hard-block with an alert on empty input; that was a real
-    inconsistency with how every other blank-is-valid field behaves)."""
-    if concept:
-        concept_clause = f"this concept: {concept!r}"
-        tailored_clause = f"tailored specifically to {concept!r}, not generic"
-    else:
-        concept_clause = "a concept of your own choosing -- invent something original and specific, not generic"
-        tailored_clause = "specific and opinionated, not generic filler"
-    return {
-        "project": project_name,
-        "concept": concept,
-        "schema_hint": {
-            "genre": "string -- one word or short phrase, e.g. 'Comedy'",
-            "style1": "string -- a full visual-style description sentence",
-            "style2": "string, optional -- a second, genuinely different visual "
-                      "style a human can pick between per Tale; empty string if "
-                      "the concept clearly calls for only one",
-        },
-        "instructions": (
-            f"Propose genre/visual-style facts for a new short-form AI-animated-video "
-            f"channel with {concept_clause}. This is a FIRST DRAFT a human will review "
-            f"before it governs anything -- keep every field short and concrete, "
-            f"{tailored_clause}. Do NOT write rules, process, worked examples, or a "
-            f"voice pool -- every mechanical/render-quality rule belongs in this "
-            f"project's own golden_rules.md instead, not something this draft "
-            f"needs to state or reinvent."
-        ),
+def draft_creative_page(sentence, parts, current):
+    """Drafts the Creative tab from a sentence or two about the channel, in
+    one AI call, and writes nothing: the draft fills the form and the
+    person saves it (v1.12.0). Until then the genre and looks and the
+    rules were two drafts, and the rules one worked from the saved tab,
+    so a new project needed a save in between and two paid calls.
+
+    parts: which of CREATIVE_DRAFT_PARTS to fill. current: the form as it
+    is now, unsaved edits included. Only the parts not ticked are sent,
+    so what is drafted fits them; a ticked part is drafted afresh from the
+    sentence, not from the text it replaces."""
+    parts = [p for p in CREATIVE_DRAFT_PARTS if p in (parts or ())]
+    if not parts:
+        raise ValueError("Tick at least one part to draft.")
+    current = current or {}
+    defs = golden_rules_section_defs()
+    uses = golden_rules_section_uses()
+    sentence = (sentence or "").strip()
+    asked = {
+        "channel": ('"genre": one word or a short phrase. "styles": a list of one to three visual '
+                    'styles, each one full sentence on how the videos look; every video uses one.'),
+        "directive": ('"concept_directive": what every idea for this channel must have, in two to '
+                      'five plain sentences. It goes with every idea and script request.'),
+        "rules": ('"sections": an object with exactly these keys, each the rule for that part '
+                  'of the work, plain and specific:\n' + "\n".join(
+                      f"  {key} ({label}, sent with {', '.join(sorted(uses.get(key, ())))}): {hint}"
+                      for key, label, hint in defs)
+                  + f"\nAll sections together stay under {GOLDEN_RULES_WORD_LIMIT} words. Rules never "
+                    "repeat the genre, looks or what every idea must have, and never the script's "
+                    "layout below, which a rule must not contradict either."),
     }
+    now = {"length_seconds": current.get("duration_s")}
+    if "channel" not in parts:
+        now["genre"] = current.get("genre") or ""
+        now["styles"] = [s for s in current.get("styles") or [] if (s or "").strip()]
+    if "directive" not in parts:
+        now["concept_directive"] = current.get("concept_directive") or ""
+    if "rules" not in parts:
+        now["sections"] = {key: (current.get("sections") or {}).get(key) or "" for key, _l, _h in defs}
+    prompt = (
+        "Draft the settings of one channel in a tool that makes AI-animated videos. "
+        + (f"The owner describes the channel like this: {sentence!r}. " if sentence else
+           "The owner gave no description: invent a channel that is original and specific. ")
+        + "The owner reads the draft before anything uses it.\n\n"
+        "The settings that stay as they are (what you draft must fit them):\n"
+        + json.dumps(now, ensure_ascii=False, indent=1) + "\n\n"
+        "The script layout the tool uses for every channel:\n---\n" + script_format_text() + "\n---\n\n"
+        "Reply with only a JSON object with these keys:\n"
+        + "\n".join(f"- {asked[p]}" for p in parts))
+    parsed, _history = _creative_completion(prompt)
+    draft = {}
+    if "channel" in parts:
+        styles = parsed.get("styles")
+        styles = [str(s).strip() for s in (styles if isinstance(styles, list) else [styles]) if s and str(s).strip()]
+        draft["genre"] = str(parsed.get("genre") or "").strip()
+        draft["styles"] = styles[:4]
+    if "directive" in parts:
+        draft["concept_directive"] = str(parsed.get("concept_directive") or "").strip()
+    if "rules" in parts:
+        sections = parsed.get("sections") if isinstance(parsed.get("sections"), dict) else {}
+        draft["sections"] = {key: str(sections.get(key) or "").strip() for key, _l, _h in defs}
+    if not any(draft.get(k) for k in ("genre", "styles", "concept_directive")) and not any(
+            (draft.get("sections") or {}).values()):
+        raise SystemExit("The AI sent back an empty draft. Try again.")
+    return draft
 
 
-def draft_creative_fields(project_name, concept):
-    payload = build_creative_draft_payload(project_name, concept)
-    # This drafts the Creative tab itself, so it is sent none of it.
-    prompt = _render_creative_prompt(payload, rules_for=None)
-    content, history = _creative_completion(prompt)
-    if not (content.get("genre") or content.get("style1")):
-        raise SystemExit("[dream_step] model returned an empty creative draft.")
-    return {
-        "genre": (content.get("genre") or "Comedy").strip(),
-        "style1": (content.get("style1") or "").strip(),
-        "style2": (content.get("style2") or "").strip(),
-    }
+def save_creative_page(project_name, fields, sections, guide_strengths):
+    """The Creative tab's one Save (v1.12.0): its fields, rules and video
+    defaults, all checked before any is written, so rules over their word
+    limit no longer leave the fields saved and the rules not. Until then
+    each part had its own Save, and saving the fields reloaded the tab and
+    lost any rule edits not saved yet."""
+    fields = fields or {}
+    genre = (fields.get("genre") or "").strip()
+    styles = [s.strip() for s in fields.get("styles") or [] if (s or "").strip()]
+    if not genre:
+        raise ValueError("Add a genre.")
+    if not styles:
+        raise ValueError("Add at least one look.")
+    duration_s = clean_duration_s(fields.get("duration_s"))
+    resolution = clean_resolution(fields.get("resolution"))
+    rules_text = _checked_golden_rules_text(sections or {})
+    strengths = clean_guide_strengths(guide_strengths)
+    (DATA_DIR / "CREATIVE.md").write_text(
+        compose_creative_md(project_name, genre, styles, duration_s, resolution,
+                            fields.get("concept_directive")), encoding="utf-8")
+    _project_golden_rules_path().write_text(rules_text, encoding="utf-8")
+    _video_defaults_path().write_text(
+        json.dumps({"fml2v_guide_strengths": strengths}, indent=2) + "\n", encoding="utf-8")
+    return creative_fields()
 
 
 def save_creative_fields(project_name, genre, style1, style2, duration_s, resolution, concept_directive):

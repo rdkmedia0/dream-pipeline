@@ -122,11 +122,6 @@ class OtherRequestsTest(RulesFixture):
         self.assertIn(RULES["fml2v_prompts"], text)
         self.assertNotIn(RULES["premise_atmosphere_tone"], text)
 
-    def test_drafting_the_creative_tab_sends_none_of_it(self):
-        text = ds._render_creative_prompt(ds.build_creative_draft_payload(PROJECT, ""), rules_for=None)
-        self.assertNotIn("DIRECTIVE", text)
-        self.assertNotIn("TONE-RULE", text)
-
     def test_every_section_says_what_it_is_for(self):
         uses = ds.golden_rules_section_uses()
         self.assertEqual(set(uses), {key for key, _l, _h in ds.golden_rules_section_defs()})
@@ -183,9 +178,10 @@ class OldCreativeFileTest(RulesFixture):
 
 class CreativeTabPageTest(unittest.TestCase):
     def test_no_template_box_and_no_self_saving_draft(self):
+        # Drafting the tab is test_creative_page's DraftTest (v1.12.0).
         self.assertNotIn("cf-template", SOURCE)
         self.assertNotIn("autoGenerateGoldenRules", SOURCE)
-        self.assertIn("'Draft with AI'", SOURCE)
+        self.assertIn(">Draft with AI</h2>", SOURCE)
 
 
 if __name__ == "__main__":
