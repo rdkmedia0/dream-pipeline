@@ -152,10 +152,12 @@ class OneGenerateTest(unittest.TestCase):
 
 class StartFromTest(_Case):
     """The user (22 December), after Tale #147's L drifted from F once and
-    every redraw from that L kept the drift: "Do you think it would be
-    beneficial to be able to choose which base to use, ie fml for
-    regens?" Start from, under each picture, picks what Generate now draws
-    the frame from. M and L start from F unless told otherwise."""
+    every redraw from that L kept the drift, then on the Start from menus:
+    "this is confusing maybe change it for another tick box called
+    reference image, if it is selected then all generations use that for
+    the base, only one can be selected at a time, if none selected it uses
+    either F or last render as available."
+    """
 
     def setUp(self):
         super().setUp()
@@ -175,12 +177,14 @@ class StartFromTest(_Case):
 
     def test_choices(self):
         self.assertEqual(self.base("last", "middle"), b"middle")
+        self.assertEqual(self.base("first", "last"), b"last")      # any frame can be the reference
+        self.assertEqual(self.base("middle", "last"), b"last")
         self.assertEqual(self.base("last", "own"), b"last")
         self.assertEqual(self.base("last", "last"), b"last")
         self.assertIsNone(self.base("first", "prompt"))
 
     def test_refused(self):
-        for slot, base in (("middle", "prompt"), ("first", "middle"), ("middle", "x")):
+        for slot, base in (("middle", "prompt"), ("image", "first"), ("middle", "x")):
             with self.assertRaises(SystemExit):
                 self.base(slot, base)
         ds.delete_slot_image(NUMBER, "middle")
@@ -210,8 +214,12 @@ class StartFromTest(_Case):
         self.assertEqual(ds.resolve_slot_image_lenient(NUMBER, "fml2v", "last").read_bytes(), b"new L")
 
     def test_the_page(self):
-        self.assertIn("const BASE_NAME = { own: 'This picture', prompt: 'Prompt only', first: 'F', middle: 'M' };", PAGE)
-        self.assertIn("return slot === 'middle' ? ['first', ...own] : ['first', 'middle', ...own];", PAGE)
+        self.assertIn('<input type="checkbox" class="mf-ref-tick" data-slot="${slot}"', PAGE)
+        self.assertIn("> Reference image", PAGE)
+        self.assertIn("el.checked = on && el.dataset.slot === slot;", PAGE)       # one at a time
+        self.assertIn("if (ref) return ref === slot ? 'own' : ref;", PAGE)
+        self.assertIn("return 'first';", PAGE)
+        self.assertNotIn("mf-base-row", PAGE)
         self.assertIn("base: bases[slots[i]],", PAGE)
         self.assertIn("prompt_text: promptText, base,", PAGE)
 

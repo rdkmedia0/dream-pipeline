@@ -3206,7 +3206,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.13.9</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.13.10</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
@@ -9772,23 +9772,29 @@ function pictureBy(info) {
 
 // picture: { info: what is recorded about the slot's picture, service: who
 // draws the next one, earlier: how many are kept } -- see ds.get_manage_row.
-// "Start from" under each picture: which picture Generate now draws this
-// frame from (ds.keyframe_base_path). Kept per Tale and frame while the page
-// is open, so redrawing a frame doesn't reset it.
-const BASE_NAME = { own: 'This picture', prompt: 'Prompt only', first: 'F', middle: 'M' };
-function slotBaseChoices(slot, hasImage) {
-  const own = hasImage ? ['own'] : [];
-  if (slot === 'first' || slot === 'image') return [...own, 'prompt'];
-  return slot === 'middle' ? ['first', ...own] : ['first', 'middle', ...own];
+// "Reference image", a tick under each picture (the user, 22 December):
+// "if it is selected then all generations use that for the base, only one
+// can be selected at a time, if none selected it uses either F or last
+// render as available." Kept per Tale while the page is open, so drawing a
+// frame doesn't clear it; only a frame with a picture can be the reference.
+function refSlotOf(number, row) {
+  const slot = (state.refSlot || {})[number];
+  return slot && slotHasPicture(row, slot) ? slot : null;
 }
-function slotBaseOf(number, slot, hasImage) {
-  const choices = slotBaseChoices(slot, hasImage);
-  const chosen = (state.slotBase || {})[`${number}:${slot}`];
-  return choices.includes(chosen) ? chosen : choices[0];
+function setRefSlot(number, slot, on) {
+  state.refSlot = state.refSlot || {};
+  state.refSlot[number] = on ? slot : null;
+  document.querySelectorAll(`tr[data-number="${number}"] .mf-ref-tick`).forEach(el => {
+    el.checked = on && el.dataset.slot === slot;
+  });
 }
-function setSlotBase(number, slot, value) {
-  state.slotBase = state.slotBase || {};
-  state.slotBase[`${number}:${slot}`] = value;
+// What Generate now draws a frame from (ds.keyframe_base_path): the ticked
+// reference, else F for M and L, else the frame's own picture or its words.
+function slotBaseFor(number, row, slot) {
+  const ref = refSlotOf(number, row);
+  if (ref) return ref === slot ? 'own' : ref;
+  if (slot === 'first' || slot === 'image') return slotHasPicture(row, slot) ? 'own' : 'prompt';
+  return 'first';
 }
 
 function manageSlotHtml(number, workflow, slot, hasImage, promptValue, promptField, guideStrength, picture = {}) {
@@ -9855,20 +9861,20 @@ function manageSlotHtml(number, workflow, slot, hasImage, promptValue, promptFie
   // fml2v: two ticks under the picture, Generate and Write prompt, used by
   // the row's one "Generate now" button (manageSlotsHtml). i2v has a single
   // slot, so it keeps its own button, with its own Write prompt tick.
-  const baseChoices = slotBaseChoices(slot, hasImage);
-  const baseNow = slotBaseOf(number, slot, hasImage);
-  const baseMenu = baseChoices.length < 2 ? '' :
-    `<label class="text-xs mf-base-row" title="The picture the new one is drawn from">Start from
-       <select class="mf-base" data-slot="${slot}" aria-label="Start from" onchange="setSlotBase(${number}, '${slot}', this.value)">
-         ${baseChoices.map(b => `<option value="${b}"${b === baseNow ? ' selected' : ''}>${BASE_NAME[b]}</option>`).join('')}
-       </select></label>`;
+  const isRef = hasImage && workflow === 'fml2v' &&
+    refSlotOf(number, (state.manageRows || []).find(r => r.number === number)) === slot;
+  const refTick = hasImage && workflow === 'fml2v'
+    ? `<label class="text-xs row gap-2 items-center pointer" title="Every picture Generate now draws starts from this one">
+         <input type="checkbox" class="mf-ref-tick" data-slot="${slot}"${isRef ? ' checked' : ''}
+                onchange="setRefSlot(${number}, '${slot}', this.checked)"> Reference image
+       </label>` : '';
   const writeTick = `<label class="text-xs row gap-2 items-center pointer" title="AI writes this prompt from the script first">
          <input type="checkbox" class="mf-write-tick" data-slot="${slot}"> Write prompt
        </label>`;
   const generateBtn = workflow === 'fml2v'
     ? `<div class="mf-ticks"><label class="text-xs row gap-2 items-center pointer" title="Tick, then press Generate now below the pictures">
          <input type="checkbox" class="mf-gen-tick" data-slot="${slot}"> Generate ${SLOT_LETTER[slot]}
-       </label>${writeTick}</div>${baseMenu}`
+       </label>${writeTick}${refTick}</div>`
     : `<button type="button" class="text-xs w-full mt-2 mf-generate-keyframe-btn"
          onclick="generateSlotKeyframeImage(${number}, '${slot}', '${workflowToType(workflow)}')"
          title="Draws a new picture from the prompt now. It replaces this one, which is kept as a previous image.">
@@ -9884,7 +9890,7 @@ function manageSlotHtml(number, workflow, slot, hasImage, promptValue, promptFie
       ${promptSection}
       ${weightInput}
       <input type="file" accept="image/*" class="text-xxs" onchange="uploadSlotImage(${number}, '${slot}', this)" title="Choose a picture for this slot. It replaces the current one, which is kept as a previous image, and the next render uses it.">
-      ${workflow === 'fml2v' ? '' : `<div class="mf-ticks">${writeTick}</div>` + baseMenu + generateBtn}
+      ${workflow === 'fml2v' ? '' : `<div class="mf-ticks">${writeTick}</div>` + generateBtn}
     </div>`;
 }
 
@@ -10077,7 +10083,7 @@ async function generateSlotKeyframeImage(number, slot, type) {
     alert(`Type a prompt for the ${slot} slot first, or tick Write prompt.`); return;
   }
   const row = (state.manageRows || []).find(r => r.number === number);
-  const base = slotBaseOf(number, slot, slotHasPicture(row, slot));
+  const base = slotBaseFor(number, row, slot);
   if (write || slotHasPicture(row, slot)) {
     const ok = await confirmModal(
       (write ? 'The AI writes the prompt from the script first. Save keeps it.\n\n' : '') +
@@ -10191,16 +10197,8 @@ async function generateTickedKeyframes(number) {
   }
   const letters = list => list.map(s => SLOT_LETTER[s]).join(', ');
   const bases = {};
-  for (const slot of slots) {
-    bases[slot] = slotBaseOf(number, slot, slotHasPicture(row, slot));
-    const from = bases[slot];
-    if ((from === 'first' || from === 'middle') && !slotHasPicture(row, from) && !ticked.has(from)) {
-      alert(`${SLOT_LETTER[slot]} starts from ${SLOT_LETTER[from]}, but ${SLOT_LETTER[from]} has no picture.\n\n` +
-        `Tick Generate ${SLOT_LETTER[from]} as well, or choose another Start from.`);
-      return;
-    }
-  }
-  const fromText = s => ({ own: 'its own picture', prompt: 'its prompt only', first: 'F', middle: 'M' })[bases[s]];
+  for (const slot of slots) bases[slot] = slotBaseFor(number, row, slot);
+  const fromText = s => ({ own: 'its own picture', prompt: 'its prompt only', first: 'F', middle: 'M', last: 'L' })[bases[s]];
   if (toWrite.length) {
     const replacing = toWrite.filter(s => promptOf(s));
     lines.push(`The AI writes the ${toWrite.length > 1 ? 'prompts' : 'prompt'} for ${letters(toWrite)} from the script` +

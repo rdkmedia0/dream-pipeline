@@ -871,9 +871,7 @@ button.badge { border: none; min-height: 0; line-height: inherit; cursor: pointe
 .mf-slot .mf-gen-tick, .mf-slot .mf-write-tick { width: auto; display: inline-block; flex: none; margin: 0; }
 /* Generate and Write prompt side by side, wrapping on a narrow column. */
 .mf-ticks { display: flex; flex-wrap: wrap; justify-content: center; gap: 0 0.9rem; }
-/* Start from: the label and a menu only as wide as its words. */
-.mf-base-row { display: flex; align-items: center; justify-content: center; gap: 0.5rem; }
-.mf-base-row select { width: auto; min-width: 8.5rem; flex: 0 1 auto; }
+.mf-slot .mf-ref-tick { width: auto; display: inline-block; flex: none; margin: 0; }
 
 /* subtle themed scrollbars (webkit only -- harmless no-op elsewhere) */
 ::-webkit-scrollbar { width: 10px; height: 10px; }

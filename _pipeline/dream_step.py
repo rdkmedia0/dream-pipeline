@@ -4470,21 +4470,22 @@ def delete_slot_image(number, slot):
     return changed
 
 
-KEYFRAME_BASES = ("own", "prompt", "first", "middle")
+KEYFRAME_BASES = ("own", "prompt", "first", "middle", "last")
 
 
 def keyframe_base_path(number, workflow, slot, base=None):
     """The picture Generate now draws this frame from, or None for the
-    prompt alone. Chosen per frame under its picture ("Start from"), the
-    user, 22 December: "Do you think it would be beneficial to be able to
-    choose which base to use, ie fml for regens?" -- after Tale #147's L
-    drifted from F once and every redraw from that L kept the drift.
+    prompt alone. After Tale #147's L drifted from F once and every redraw
+    from that L kept the drift, the user chose (22 December) a "Reference
+    image" tick under the pictures: "if it is selected then all generations
+    use that for the base, only one can be selected at a time, if none
+    selected it uses either F or last render as available."
 
-    base: "own" (this frame's picture), "prompt" (F or the 1-picture frame
-    only: start fresh), "first" (F, for M and L) or "middle" (M, for L).
-    None is the default: F and the 1-picture frame from their own picture
-    when they have one, else the prompt; M and L from F, so a redraw keeps
-    F's look. M and L always need an F picture."""
+    base: "own" (this frame's picture), "first", "middle" or "last" (that
+    frame's picture: the ticked reference), or "prompt" (F or the
+    1-picture frame only: its words alone). None, no reference ticked: F
+    and the 1-picture frame from their own picture when they have one,
+    else the prompt; M and L from F. M and L always need an F picture."""
     role = {"image": "first", "first": "first", "middle": "middle", "last": "last"}.get(slot)
     if role is None:
         raise SystemExit(f"[dream_step] #{number}: invalid slot {slot!r} for keyframe generation.")
@@ -4498,15 +4499,16 @@ def keyframe_base_path(number, workflow, slot, base=None):
         base = ("own" if own else "prompt") if role == "first" else "first"
     if base == slot:
         base = "own"
-    allowed = {"image": ("own", "prompt"), "first": ("own", "prompt"),
-               "middle": ("own", "first"), "last": ("own", "first", "middle")}[slot]
+    frames = ("own", "first", "middle", "last")
+    allowed = {"image": ("own", "prompt"), "first": frames + ("prompt",),
+               "middle": frames, "last": frames}[slot]
     if base not in allowed:
         raise SystemExit(f"[dream_step] #{number}: the {slot} picture can't start from {base!r}.")
     if base == "prompt":
         return None
     path = own if base == "own" else resolve_slot_image_lenient(number, workflow, base)
     if path is None:
-        name = "this frame" if base == "own" else {"first": "F", "middle": "M"}[base]
+        name = "this frame" if base == "own" else {"first": "F", "middle": "M", "last": "L"}[base]
         raise SystemExit(f"[dream_step] #{number}: {name} has no picture to start from.")
     return path
 
