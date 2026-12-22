@@ -3206,7 +3206,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.13.13</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.13.14</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
@@ -9683,17 +9683,6 @@ function applyBulkGraphType() {
   alert(`Set Graph type to "${value}" on ${applied} selected row(s). Click the button below (Auto-generate missing content / Render video) to write it.`);
 }
 
-// Every currently-populated image slot for one row, in the shape
-// deleteSlotImagesBulk expects -- feeds the per-row "Delete all images"
-// button.
-function getRowImageItems(row, type) {
-  if (type === 'i2v') return row.image_status.single ? [{ number: row.number, slot: 'image' }] : [];
-  const slotHas = row.slot_has_image || {};
-  return ['first', 'middle', 'last']
-    .filter(slot => slotHas[slot])
-    .map(slot => ({ number: row.number, slot }));
-}
-
 // On a Tale's page the pictures sit in a Workflow frame whose tabs choose
 // the type: the type decides what the frame holds, so the two live in one
 // place instead of a dropdown folded away with the text. The tabs only set
@@ -9727,19 +9716,10 @@ function manageSlotsInnerHtml(row, type) {
   // (2026-12-18, the human's rule): choosing or generating a picture
   // replaces it, so there is no separate "Current"/"New" pair to show --
   // see ds.replace_slot_image / resolve_slot_image_lenient.
-  const rowItems = getRowImageItems(row, type);
-  // Only shown once there's more than one populated slot -- for a
-  // single-slot row (i2v, or fml2v with just one image so far) this
-  // would just duplicate that slot's own delete (x) button right above it.
-  const deleteAllBtn = rowItems.length > 1
-    ? `<button type="button" class="text-xs w-full mb-3"
-         onclick="deleteSlotImagesBulk(getRowImageItems(state.manageRows.find(r=>r.number===${row.number}), '${type}'))"
-         title="Takes every picture out of this Tale. The next render draws new ones; these are kept as previous images.">
-         Remove all pictures
-       </button>`
-    : '';
+  // Remove all pictures was here until v1.13.14: each picture has its own
+  // remove button, and the user found it took more room than it saved.
   if (type === 'i2v') {
-    return deleteAllBtn + manageSlotHtml(row.number, 'i2v', 'image', row.image_status.single, row.i2v_prompt,
+    return manageSlotHtml(row.number, 'i2v', 'image', row.image_status.single, row.i2v_prompt,
       'i2v_generate_image_prompt', undefined, (row.pictures || {}).image);
   }
   // 2026-08-12: per-slot now, not row.image_status.triple -- that flag
@@ -9756,7 +9736,7 @@ function manageSlotsInnerHtml(row, type) {
        title="Writes the prompts and draws the frames you switched on, F first. Asks before it starts.">
        Generate now
      </button>`;
-  return deleteAllBtn + ['first', 'middle', 'last'].map(slot =>
+  return ['first', 'middle', 'last'].map(slot =>
     manageSlotHtml(row.number, 'fml2v', slot, !!slotHas[slot], row.fml_prompts[slot], slot,
       guideStrengths[slot], (row.pictures || {})[slot])).join('') + generateBtn;
 }
@@ -9809,6 +9789,7 @@ const MF_ICON = {
   upload: '<path d="M12 16V4"/><path d="m7 9 5-5 5 5"/><path d="M5 20h14"/>',
 };
 const mfIcon = (key, size = 16) => `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${MF_ICON[key]}</svg>`;
+const REF_NOTE = 'All new images will be generated from this reference.';
 const fmtWeight = v => (v === '' || v === undefined || v === null) ? '' : String(Math.round(Number(v) * 100) / 100);
 
 // On a phone the three pictures sit in one row and only one frame's
@@ -9896,9 +9877,12 @@ function manageSlotHtml(number, workflow, slot, hasImage, promptValue, promptFie
   const writeChip = chip('mf-write-tick', 'write', 'Write prompt', 'AI writes this prompt from the script first');
   const chips = fml
     ? chip('mf-gen-tick', 'draw', 'Draw', 'Draws this frame when you press Generate now') + writeChip +
-      (hasImage ? chip('mf-ref-tick', 'pin', 'Reference', 'Every picture Generate now draws starts from this one',
+      (hasImage ? chip('mf-ref-tick', 'pin', 'Reference', REF_NOTE,
         `${isRef ? ' checked' : ''} onchange="setRefSlot(${number}, '${slot}', this.checked)"`) : '')
     : writeChip;
+  // Said in words while it is on, not only in the tooltip: a phone has no
+  // hover, and a first-time user can't guess what Reference does.
+  const refNote = fml && hasImage ? `<p class="mf-ref-note">${REF_NOTE}</p>` : '';
   // The prompt box always exists, even with a picture: Write prompt fills
   // it, and a render reads it. Two lines until it is tapped.
   const prompt = `<textarea class="mf-slot-prompt" data-field="${promptField}" rows="2" aria-label="${name} prompt"
@@ -9933,6 +9917,7 @@ function manageSlotHtml(number, workflow, slot, hasImage, promptValue, promptFie
       <div class="mf-ctl">
         ${fml ? `<div class="mf-ctl-head"><b>${name}</b><span>${by}${doubt}</span></div>` : ''}
         <div class="mf-chips">${chips}</div>
+        ${refNote}
         ${prompt}
         ${weight}
         <div class="mf-ctl-row">${file}${generateNew}</div>
@@ -9970,15 +9955,6 @@ async function deleteSlotImage(number, slot) {
   if (!await confirmModal(`Remove the ${SLOT_NAME[slot]} of #${number}? The next render draws a new one. ` +
     `This one is kept as a previous image.`, 'Remove')) return;
   await removeSlotImages([{ number, slot }]);
-}
-
-// The same for several at once, behind one question: "Remove all pictures".
-async function deleteSlotImagesBulk(items) {
-  if (!items.length) { alert('There are no pictures to remove.'); return; }
-  const tales = fmtRanges([...new Set(items.map(it => it.number))]);
-  if (!await confirmModal(`Remove all ${items.length} pictures of #${tales}? The next render draws new ones. ` +
-    `These are kept as previous images.`, 'Remove')) return;
-  await removeSlotImages(items);
 }
 
 async function removeSlotImages(items) {

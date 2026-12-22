@@ -288,3 +288,22 @@ class FrameButtonsTest(unittest.TestCase):
         self.assertIn("#tale-page .mf-wf-fml .mf-slot { display: contents; }", css)
         self.assertIn("#tale-page .mf-wf-fml .mf-slot.mf-sel > .mf-ctl { display: flex; }", css)
 
+
+class ReferenceSaysWhatItDoesTest(unittest.TestCase):
+    """The user (22 December): "i dont think it will be clear to a first
+    time user. Reference info may be better as 'all new images will be
+    generated from this reference.'" and "lets remove the remove all
+    pictures"."""
+
+    def test_reference_says_it_in_words(self):
+        self.assertIn("const REF_NOTE = 'All new images will be generated from this reference.';", PAGE)
+        self.assertIn("chip('mf-ref-tick', 'pin', 'Reference', REF_NOTE,", PAGE)
+        self.assertIn('<p class="mf-ref-note">${REF_NOTE}</p>', PAGE)
+        css = (Path(web_ui.__file__).parent / "static" / "app.css").read_text(encoding="utf-8")
+        self.assertIn(".mf-slot:has(.mf-ref-tick:checked) .mf-ref-note { display: block; }", css)
+
+    def test_no_remove_all_pictures(self):
+        self.assertNotIn("Remove all pictures\n", PAGE)
+        self.assertNotIn("deleteSlotImagesBulk", PAGE)
+        self.assertNotIn("getRowImageItems", PAGE)
+

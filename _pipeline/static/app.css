@@ -898,6 +898,8 @@ button.badge { border: none; min-height: 0; line-height: inherit; cursor: pointe
 .mf-slot:has(.mf-write-tick:checked) .mf-mark-write { display: inline-flex; }
 .mf-pic-ref { display: none; position: absolute; left: 50%; bottom: 46px; transform: translateX(-50%); padding: 2px 8px; border-radius: 999px; background: var(--accent); color: var(--accent-fg); font-size: 11px; white-space: nowrap; pointer-events: none; }
 .mf-slot:has(.mf-ref-tick:checked) .mf-pic-ref { display: block; }
+.mf-ref-note { display: none; margin: 0; font-size: 12px; color: var(--accent); }
+.mf-slot:has(.mf-ref-tick:checked) .mf-ref-note { display: block; }
 .mf-ctl { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
 .mf-ctl-head { display: none; }
 .mf-ctl-row { display: flex; flex-wrap: wrap; gap: 8px; }
@@ -1531,7 +1533,6 @@ body.new-shell:not(.chat-open) .sidebar { display: none; }
 #tale-page .mf-wf-body > button { margin: 0; min-height: 40px; }
 #tale-page .mf-wf-fml { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px 12px; }
 #tale-page .mf-wf-fml > button { grid-column: 1 / -1; }
-#tale-page .mf-wf-fml > button:not(.mf-generate-ticked-btn) { order: 2; }   /* Remove all pictures: last, not first */
 #tale-page .mf-wf-i2v { display: flex; flex-direction: column; gap: 10px; }
 #tale-page .mf-wf-i2v .mf-slot { display: grid; grid-template-columns: minmax(120px, 200px) minmax(0, 1fr); gap: 8px 16px; align-items: start; }
 #tale-page .mf-wf-i2v .mf-frame-name { display: none; }
@@ -1562,7 +1563,6 @@ body.new-shell:not(.chat-open) .sidebar { display: none; }
   #tale-page .mf-wf-fml .mf-pic-marks { top: 34px; }
   #tale-page .mf-wf-fml .mf-pic-ref { bottom: 38px; }
   #tale-page .mf-wf-fml > .mf-generate-ticked-btn { grid-row: 4; margin-top: 4px; }
-  #tale-page .mf-wf-fml > button:not(.mf-generate-ticked-btn) { grid-row: 5; }
   #tale-page .mf-wf-i2v .mf-slot { grid-template-columns: 120px minmax(0, 1fr); gap: 8px 12px; }
 }
 
