@@ -109,5 +109,18 @@ class WritePromptsTest(_Case):
         self.assertIn("async function writeSlotPrompts(number, slots, btn)", PAGE)
 
 
+class WorkflowHowTest(unittest.TestCase):
+    """The user (22 December): "1 picture and 3 pictures are missing info
+    about how they work in manage". Text only said what it does; the other
+    two said nothing, and the ? was a tooltip a phone never shows."""
+
+    def test_each_picture_type_says_how_it_works(self):
+        self.assertIn("const WORKFLOW_HOW = {", PAGE)
+        self.assertIn("'The video starts from this picture and moves as the script says. '", PAGE)
+        self.assertIn("'The video starts at F, passes through M and ends at L, as the script says. '", PAGE)
+        self.assertIn('<p class="mf-wf-none mf-wf-how muted">${WORKFLOW_HOW[type]}</p>', PAGE)
+        self.assertIn('aria-label="Weight: how closely the video keeps to this picture, 0 to 1"', PAGE)
+
+
 if __name__ == "__main__":
     unittest.main()

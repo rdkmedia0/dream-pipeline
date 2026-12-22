@@ -3217,7 +3217,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.13.3</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.13.4</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
@@ -9722,6 +9722,16 @@ function getRowImageItems(row, type) {
 // the row's own .mf-type select and fire its change, so unsaved-changes,
 // Save and Render read the type exactly as they do in Manage.
 const WORKFLOW_TABS = [['t2v', 'Text only'], ['i2v', '1 picture'], ['fml', '3 pictures']];
+// How each type works, in view under the tabs (v1.13.4, the user: "1
+// picture and 3 pictures are missing info about how they work"). Shown as
+// text, not a tooltip: the user runs the tool from a phone.
+const WORKFLOW_HOW = {
+  i2v: 'The video starts from this picture and moves as the script says. ' +
+       'Draw it from its prompt, choose a file, or leave it empty: Render draws it.',
+  fml: 'The video starts at F, passes through M and ends at L, as the script says. ' +
+       'Draw F first: M and L are drawn from it. Weight: how closely the video keeps to that picture. ' +
+       'Render draws any picture left empty.',
+};
 function manageSlotsHtml(row, type) {
   if (!(state.view === 'tales' && inNewShell())) return manageSlotsInnerHtml(row, type);
   const locked = !!row.uploaded;   // changing an uploaded Tale's type does nothing
@@ -9729,7 +9739,7 @@ function manageSlotsHtml(row, type) {
     `<button type="button" role="radio" aria-checked="${value === type}" data-wf="${value}"${locked ? ' disabled' : ''}>${label}</button>`).join('')}</div>`;
   const body = type === 't2v'
     ? '<p class="mf-wf-none muted">No pictures: the video is made from the script alone.</p>'
-    : `<div class="mf-wf-body mf-wf-${type}">${manageSlotsInnerHtml(row, type)}</div>`;
+    : `<p class="mf-wf-none mf-wf-how muted">${WORKFLOW_HOW[type]}</p><div class="mf-wf-body mf-wf-${type}">${manageSlotsInnerHtml(row, type)}</div>`;
   return taleFieldHelpHtml('workflow') + tabs + (locked ? '<p class="mf-wf-none muted">Uploaded: the workflow is fixed.</p>' : '') + body;
 }
 
@@ -9805,8 +9815,9 @@ function manageSlotHtml(number, workflow, slot, hasImage, promptValue, promptFie
   // baked-in defaults via get_manage_row) so there's something real to
   // edit even before a spec has ever set this field.
   const weightInput = workflow === 'fml2v'
-    ? `<div class="text-xs mt-2">weight
+    ? `<div class="text-xs mt-2" title="How closely the video keeps to this picture, 0 to 1">weight
          <input type="number" min="0" max="1" step="0.05" value="${guideStrength}" style="width:5.5em;font-size:1em"
+                aria-label="Weight: how closely the video keeps to this picture, 0 to 1"
                 onchange="saveGuideStrength(${number}, '${slot}', this.value)">
        </div>`
     : '';
@@ -9894,7 +9905,7 @@ function manageSlotHtml(number, workflow, slot, hasImage, promptValue, promptFie
        </label>`
     : `<button type="button" class="text-xs w-full mt-2 mf-generate-keyframe-btn"
          onclick="generateSlotKeyframeImage(${number}, '${slot}', '${workflowToType(workflow)}')"
-         title="Generate a new picture for this slot from its own prompt, via whichever backend Settings' kf_backend currently selects (local ComfyUI or Gemini). Replaces this slot's picture, which the next render then uses.">
+         title="Draws a new picture from the prompt now. It replaces this one, which stays under Earlier.">
          Generate new
        </button>`;
   const tick = workflow === 'fml2v' ? generateBtn : '';
