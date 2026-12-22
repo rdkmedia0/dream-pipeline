@@ -146,6 +146,36 @@ class ScriptChecksTest(unittest.TestCase):
         self.assertEqual(web_ui.h_script_checks({"project": [PROJECT]}, {})["checks"], checks)
 
 
+class UnquotedLinesTest(ScriptChecksTest):
+    """ChatAiMals' rules say spoken lines go WITHOUT quote marks; the check
+    counted only quoted ones, so #201-202 failed every try (22 Dec 2026).
+    Runs ScriptChecksTest's own tests too, with the quotes taken out."""
+
+    BEATS = ScriptChecksTest.BEATS.replace('"', "")
+
+    def test_an_empty_voice_tag_is_not_a_line(self):
+        spec = self.spec()
+        spec["positive_prompt"] = spec["positive_prompt"].replace("Star map loaded, baby!", "") \
+            .replace("Wait. Wrong galaxy.", "")
+        with self.assertRaises(SystemExit) as e:
+            ds._validate_and_normalize_spec(201, spec)
+        self.assertIn("only 0/2 beats contain a spoken line", str(e.exception))
+
+    def test_a_beat_with_no_voice_and_no_quotes_is_silent(self):
+        self.assertFalse(ds.has_spoken_line("- Video: Waves.\n- Audio: Soft waves, no voice at all.\n"))
+        self.assertFalse(ds.has_spoken_line("- Audio: It's quiet, don't move.\n"))
+
+    def test_the_example_passes_every_check_it_is_shown_with(self):
+        spec = self.spec()
+        spec["positive_prompt"] = ds.BEAT_FORMAT_EXAMPLE
+        ds._validate_and_normalize_spec(201, spec)
+        self.assertNotIn('"', ds.BEAT_FORMAT_EXAMPLE)
+
+    def test_the_writer_is_not_asked_for_quotes(self):
+        self.assertNotIn("quoted", ds.SPEC_SCHEMA_HINT["positive_prompt"])
+        self.assertNotIn("quoted", ds.CHAT_TOOL_BRIEFING)
+
+
 class NegativeTermsTest(unittest.TestCase):
     """Dream #96 had burned-in subtitles: its negative prompt had no
     "subtitles" or "text overlay" (review 2026-12-21)."""

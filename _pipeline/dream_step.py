@@ -849,15 +849,21 @@ def _build_beat_format_example():
     # place in the render (audio from an earlier beat bled into it) --
     # every beat needs both lines, always, even when there's no dialogue.
     # A "silent" beat still gets an Audio: line, just one describing
-    # ambient sound/music/sfx instead of a quoted Voice line.
+    # ambient sound/music/sfx instead of a Voice line.
+    # The example must pass every check it is shown with: it used to have
+    # an owl talking with no beak in its Video: lines, so a model copying
+    # it "character for character" failed the mouth check, and was then
+    # shown the same example again (#201-202, 22 Dec 2026). Its spoken
+    # lines carry no quote marks either way: whether to use them is the
+    # project's own rule, and ChatAiMals' says not to.
     beats = [
-        (0, "The owl sits still, looking around calmly, eyes wide open.",
-         'Voice A [Deadpan Night-Watch Narrator]: "23:14. All quiet."'),
-        (1, "The owl blinks once, unhurried, continuing its watch.",
-         'Voice A [Deadpan Night-Watch Narrator]: "23:15. Still quiet."'),
-        (2, "The owl tilts its head, surveying the branch below.",
-         'Voice A [Deadpan Night-Watch Narrator]: "This job is mostly quiet."'),
-        (3, "The owl settles back into its still, watchful pose as the camera "
+        (0, "The owl sits still on the rafter, eyes wide open, beak moving as it speaks.",
+         "Voice A [Deadpan night-watch owl]: 23:14. All quiet."),
+        (1, "The owl blinks once, unhurried, beak moving as it speaks.",
+         "Voice A [Deadpan night-watch owl]: 23:15. Still quiet."),
+        (2, "The owl tilts its head toward the branch below, beak moving as it speaks.",
+         "Voice A [Deadpan night-watch owl]: This job is mostly quiet."),
+        (3, "The owl settles back into its watchful pose, beak closed, as the camera "
             "stays steady.", "Low ambient barn hum, no dialogue."),
     ]
     for i, video, audio in beats:
@@ -876,7 +882,8 @@ def _build_beat_format_example():
         "actually configured to render), "
         "not necessarily 4 beats. Use ONE voice (Voice A only) for single-narrator/"
         "single-character content; add Voice B, Voice C, etc. only when the content "
-        "genuinely needs more than one distinct voice trading lines.)")
+        "genuinely needs more than one distinct voice trading lines. Quote marks "
+        "around a spoken line are optional: follow this project's own rules on them.)")
     return "\n".join(lines)
 
 
@@ -1614,7 +1621,7 @@ POSITIVE_PROMPT_PURPOSE = (" This text is the video model's positive prompt: "
 SPEC_SCHEMA_HINT = {
     "title": "string",
     "premise": "string",
-    "positive_prompt": "string -- MUST use the [Scene Setup]:/[Timeline & Audio Sync]: structure (see format rules), with at least 2 timestamped beats each carrying Video:/Audio: lines, and Voice A (plus Voice B/C/... only if the content genuinely needs more than one voice) tagging quoted dialogue in most beats." + POSITIVE_PROMPT_PURPOSE,
+    "positive_prompt": "string -- MUST use the [Scene Setup]:/[Timeline & Audio Sync]: structure (see format rules), with at least 2 timestamped beats each carrying Video:/Audio: lines, and Voice A (plus Voice B/C/... only if the content genuinely needs more than one voice) tagging a spoken line in most beats." + POSITIVE_PROMPT_PURPOSE,
     "negative_prompt": "string (optional -- a confirmed default is applied if omitted)",
     "description": "string, 1-2 sentence summary only, no channel boilerplate",
     "tags": "single comma-separated STRING, e.g. 'loris,night,alibi' -- never a JSON array",
@@ -2904,7 +2911,7 @@ CONCEPTS:
   summary), tags, and workflow (t2v/i2v/fml).
 - positive_prompt MUST use the [Scene Setup]:/[Timeline & Audio Sync]: structure (see
   format_rules.md) -- timestamped beats each with Video:/Audio: lines, most beats carrying
-  real quoted spoken dialogue tagged with a voice (Voice A alone for one narrator/character;
+  a real spoken line tagged with a voice (Voice A alone for one narrator/character;
   Voice B/C/... only if the content genuinely needs more than one distinct voice).
 - workflow t2v = pure text-to-video, no reference image needed. i2v = needs exactly 1
   reference image (uploaded or already in the Dream's folder) -- positive_prompt/
@@ -3648,6 +3655,20 @@ def sync_master_list_entry(number, title, premise):
 # "mandibles" failed the check three times in a row (review 2026-12-21).
 MOUTH_WORDS = re.compile(r"\b(mouth\w*|beaks?|bills?|jaws?|mandibles?|snouts?|muzzles?|lips|maw)\b", re.I)
 
+# A spoken line is what follows a "Voice A [role]:" tag, or anything in
+# quote marks. Counting only quoted lines failed every script that obeyed
+# ChatAiMals' own rule to write lines WITHOUT quote marks (they make the
+# video model draw subtitles): #201-202 used 15 Gemini calls on
+# 21-22 Dec 2026 and got no script. The quote pattern includes the plain
+# apostrophe ' because smaller local models quote with it; the lookarounds
+# keep contractions (it's, don't) from counting as a quote pair.
+_QUOTED_LINE = re.compile(r'(?<![A-Za-z])[\'"‘’“”].{3,}[\'"‘’“”](?![A-Za-z])')
+_VOICE_LINE = re.compile(r"Voice [A-Z]\s*\[[^\]\n]*\]\s*:[ \t]*\S[^\n]{2,}")
+
+
+def has_spoken_line(beat):
+    return bool(_VOICE_LINE.search(beat) or _QUOTED_LINE.search(beat))
+
 _HEADER_VARIANTS = (
     ("[Scene Setup]:", r"^[ \t*#]*\[?[ \t]*scene[ \t]+setup[ \t]*\]?[ \t]*:?[ \t*]*(?=\S|$)"),
     ("[Timeline & Audio Sync]:", r"^[ \t*#]*\[?[ \t]*timeline[ \t]*(?:&|and|\+)[ \t]*audio[ \t]+sync[ \t]*\]?[ \t]*:?[ \t*]*(?=\S|$)"),
@@ -3751,17 +3772,8 @@ def _validate_and_normalize_spec(number, spec, allow_custom_beats=False, positiv
         beats_missing_lines = [i + 1 for i, seg in enumerate(segments)
                                 if "- Video:" not in seg or "- Audio:" not in seg]
         has_voice_tag = bool(re.search(r"Voice [A-Z]\s*\[", positive_prompt))
-        # The char class includes the plain apostrophe ' because smaller
-        # local models often quote dialogue with straight single quotes
-        # ('like this') rather than curly/double ones; omitting it scores
-        # real dialogue as 0 beats and gets the model told to "fix"
-        # prompts that are already fine. The lookarounds keep
-        # contractions (it's, don't) from being
-        # miscounted as a quote pair -- a bare ' next to a letter on the
-        # inward side is a contraction, not a quote boundary.
-        beats_with_dialogue = sum(
-            1 for seg in segments
-            if re.search(r'(?<![A-Za-z])[\'"‘’“”].{3,}[\'"‘’“”](?![A-Za-z])', seg))
+        # Quoted or not: see has_spoken_line.
+        beats_with_dialogue = sum(1 for seg in segments if has_spoken_line(seg))
         # Confirmed failure (Tale #81): beats present, but only ONE beat
         # carried any actual spoken dialogue -- the rest were pure silent
         # visual description, and most of the original line got dropped
@@ -3804,8 +3816,7 @@ def _validate_and_normalize_spec(number, spec, allow_custom_beats=False, positiv
         ).lower()
         beats_with_dialogue_missing_mouth = [
             i + 1 for i, seg in enumerate(segments)
-            if re.search(r'(?<![A-Za-z])[\'"‘’“”].{3,}[\'"‘’“”](?![A-Za-z])', seg)
-            and not MOUTH_WORDS.search(seg)
+            if has_spoken_line(seg) and not MOUTH_WORDS.search(seg)
         ] if project_requires_mouth_rule else []
 
         if missing_headers or len(segments) < 2:
@@ -3869,8 +3880,8 @@ def _validate_and_normalize_spec(number, spec, allow_custom_beats=False, positiv
             message = (
                 f"positive_prompt has the required structure, "
                 f"but only {beats_with_dialogue}/{len(segments)} beats contain "
-                f"actual quoted dialogue (a real \"line like this\" inside the "
-                f"beat's own Audio: line) -- confirmed too thin (Tale #81 had "
+                f"a spoken line (Voice A [role]: the words, inside the beat's own "
+                f"Audio: line, with or without quote marks) -- confirmed too thin (Tale #81 had "
                 f"dialogue in only 1 of 4 beats and needed far more narrative).\n"
                 f"REQUIRED: at least {required_dialogue_beats} of {len(segments)} "
                 f"beats need a real spoken line, not just silent visual "
