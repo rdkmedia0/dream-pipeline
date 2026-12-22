@@ -286,6 +286,11 @@ class FrameButtonsTest(unittest.TestCase):
         self.assertIn("getComputedStyle(slotEl).display === 'contents'", PAGE)
         css = (Path(web_ui.__file__).parent / "static" / "app.css").read_text(encoding="utf-8")
         self.assertIn("#tale-page .mf-wf-fml .mf-slot { display: contents; }", css)
+        # v1.13.17: by the Workflow box's own width, so a narrow box beside
+        # the idea on a wide screen gets this layout too.
+        self.assertIn("#tale-page td.mf-images { container: wfbox / inline-size; }", css)
+        self.assertIn("@container wfbox (width <= 600px) {\n  #tale-page .mf-wf-fml { gap: 6px 8px; }", css)
+        self.assertIn("@container wfbox (width > 600px) {\n  #tale-page .mf-wf-fml { row-gap: 0; }", css)
         self.assertIn("#tale-page .mf-wf-fml .mf-slot.mf-sel > .mf-ctl { display: flex; }", css)
 
 
