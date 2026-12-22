@@ -216,5 +216,18 @@ class StartFromTest(_Case):
         self.assertIn("prompt_text: promptText, base,", PAGE)
 
 
+class ReservePointsToTheTalePageTest(unittest.TestCase):
+    """The user (22 December), on the render question: "what does this
+    mean, where is videos so that one can be restored?" The Reserve list
+    is on the Tale's page, under its video; the old Videos tab is gone."""
+
+    def test_no_videos_tab_in_the_wording(self):
+        self.assertNotIn("under the player in Videos", PAGE)
+        self.assertNotIn("(Videos, under the player)", PAGE)
+        self.assertNotIn("Select it in Videos", PAGE)
+        self.assertIn("'s page`", PAGE)
+        self.assertIn("under the video (Reserve). ` +", PAGE)
+
+
 if __name__ == "__main__":
     unittest.main()

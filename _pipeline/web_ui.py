@@ -3206,7 +3206,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.13.8</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.13.9</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
@@ -4458,7 +4458,7 @@ function settingsFormHtml(config) {
     </div>
 
     <div class="settings-section">
-      <h4><span>Reserve <span class="mf-help" title="When a re-render replaces a video, the old one can be kept and restored later (Videos, under the player). This is how many each Tale keeps before the oldest is removed. 0 turns it off.">?</span></span></h4>
+      <h4><span>Reserve <span class="mf-help" title="When a re-render replaces a video, the old one can be kept and restored later (on the Tale's page, Reserve under its video). This is how many each Tale keeps before the oldest is removed. 0 turns it off.">?</span></span></h4>
       <label>Earlier videos kept per Tale <input id="cfg-reserve-limit" type="number" min="0" max="20" value="${esc(config.reserve_limit)}" class="w-6r" onchange="autoSaveField(this,'reserve_limit','int')"></label>
     </div>
 
@@ -4991,9 +4991,9 @@ function renderConfirmModal(message, videos, limit) {
         // More than one when the number in Settings was lowered since.
         note.textContent = full.map(v => `#${v.number}'s reserve is full (${limit}). When the new render succeeds, the one there longest is ` +
           `removed for good: rendered ${v.reserve.slice(limit - 1).map(r => fmtWhen(r.rendered_at)).join('; ')}.`).join('\n') +
-          '\n\nTo keep it, remove another one first (Videos, under the player) or raise the number in Settings.';
+          '\n\nTo keep it, remove another one first (on the Tale\'s page, Reserve under its video) or raise the number in Settings.';
       } else {
-        note.textContent = `You can play and restore ${one ? 'it' : 'them'} under the player in Videos. ` +
+        note.textContent = `You can play or restore ${one ? 'it' : 'them'} on ${one ? `#${videos[0].number}'s page` : 'each Tale\'s page'}, under the video (Reserve). ` +
           (one ? `#${videos[0].number} then has ${videos[0].reserve.length + 1} of ${limit} in reserve.` : `Each Tale keeps up to ${limit}.`);
       }
       note.classList.toggle('is-warn', !box.checked || full.length > 0);
@@ -6613,7 +6613,7 @@ async function checkVideoList() {
   if (r.video_no_line.length)
     out.push(`- Videos with no line in the list: ${r.video_no_line.map(x => x.folder).join(', ')}. Fix: add their lines.`);
   const later = [];
-  r.number_taken.forEach(x => later.push(`- ${x.folder} (${x.location === 'active' ? 'Active' : 'Reviewed'}): #${x.number}'s row is now ${x.owner}. Select it in Videos to Rename or Renumber it.`));
+  r.number_taken.forEach(x => later.push(`- ${x.folder} (${x.location === 'active' ? 'Active' : 'Reviewed'}): #${x.number}'s row is now ${x.owner}. Open #${x.number}'s page to Rename or Renumber it.`));
   r.same_name_twice.forEach(x => later.push(`- ${x.folder} is in both Active and Reviewed. Delete the one you don't want.`));
   r.uploaded_no_video.forEach(x => later.push(`- #${x.number} ${x.title} is on YouTube but its video file is gone. Its line stays: it holds the YouTube link.`));
   if (!out.length && !later.length) { await noticeModal('The video list matches the videos in Active and Reviewed.'); return; }
