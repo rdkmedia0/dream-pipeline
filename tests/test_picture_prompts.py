@@ -150,5 +150,71 @@ class OneGenerateTest(unittest.TestCase):
         self.assertIn('onclick="generateTickedKeyframes(${row.number})"', PAGE)
 
 
+class StartFromTest(_Case):
+    """The user (22 December), after Tale #147's L drifted from F once and
+    every redraw from that L kept the drift: "Do you think it would be
+    beneficial to be able to choose which base to use, ie fml for
+    regens?" Start from, under each picture, picks what Generate now draws
+    the frame from. M and L start from F unless told otherwise."""
+
+    def setUp(self):
+        super().setUp()
+        for slot in ("first", "middle", "last"):
+            ds.replace_slot_image(NUMBER, slot, slot.encode(), ".png")
+
+    def base(self, slot, base=None):
+        path = ds.keyframe_base_path(NUMBER, "fml2v", slot, base)
+        return path.read_bytes() if path else None
+
+    def test_defaults(self):
+        self.assertEqual(self.base("first"), b"first")       # F: its own picture
+        self.assertEqual(self.base("middle"), b"first")      # M and L: F
+        self.assertEqual(self.base("last"), b"first")
+        ds.delete_slot_image(NUMBER, "first")
+        self.assertIsNone(self.base("first"))                # no F picture: its prompt
+
+    def test_choices(self):
+        self.assertEqual(self.base("last", "middle"), b"middle")
+        self.assertEqual(self.base("last", "own"), b"last")
+        self.assertEqual(self.base("last", "last"), b"last")
+        self.assertIsNone(self.base("first", "prompt"))
+
+    def test_refused(self):
+        for slot, base in (("middle", "prompt"), ("first", "middle"), ("middle", "x")):
+            with self.assertRaises(SystemExit):
+                self.base(slot, base)
+        ds.delete_slot_image(NUMBER, "middle")
+        with self.assertRaises(SystemExit) as e:
+            self.base("last", "middle")
+        self.assertIn("M has no picture to start from", str(e.exception))
+        ds.delete_slot_image(NUMBER, "first")
+        with self.assertRaises(SystemExit):
+            self.base("last")                                # M and L need an F
+
+    def test_generate_now_draws_from_it(self):
+        import generate_dream
+        seen = {}
+
+        def draw(spec, role, prompt_text, dest_path, reference_path=None):
+            seen["from"] = reference_path.read_bytes() if reference_path else None
+            Path(dest_path).write_bytes(b"new L")
+        with mock.patch.object(generate_dream, "generate_one_keyframe_candidate", draw):
+            web_ui.h_manage_generate_keyframe_image({}, {
+                "project": PROJECT, "number": NUMBER, "type": "fml", "slot": "last",
+                "prompt_text": "Keep everything, but dig.", "base": "middle"})
+            self.assertEqual(seen["from"], b"middle")
+            web_ui.h_manage_generate_keyframe_image({}, {
+                "project": PROJECT, "number": NUMBER, "type": "fml", "slot": "last",
+                "prompt_text": "Keep everything, but dig."})
+            self.assertEqual(seen["from"], b"first")
+        self.assertEqual(ds.resolve_slot_image_lenient(NUMBER, "fml2v", "last").read_bytes(), b"new L")
+
+    def test_the_page(self):
+        self.assertIn("const BASE_NAME = { own: 'This picture', prompt: 'Prompt only', first: 'F', middle: 'M' };", PAGE)
+        self.assertIn("return slot === 'middle' ? ['first', ...own] : ['first', 'middle', ...own];", PAGE)
+        self.assertIn("base: bases[slots[i]],", PAGE)
+        self.assertIn("prompt_text: promptText, base,", PAGE)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -4470,7 +4470,48 @@ def delete_slot_image(number, slot):
     return changed
 
 
-def generate_keyframe_image_to_slot(number, workflow, slot, prompt_text):
+KEYFRAME_BASES = ("own", "prompt", "first", "middle")
+
+
+def keyframe_base_path(number, workflow, slot, base=None):
+    """The picture Generate now draws this frame from, or None for the
+    prompt alone. Chosen per frame under its picture ("Start from"), the
+    user, 22 December: "Do you think it would be beneficial to be able to
+    choose which base to use, ie fml for regens?" -- after Tale #147's L
+    drifted from F once and every redraw from that L kept the drift.
+
+    base: "own" (this frame's picture), "prompt" (F or the 1-picture frame
+    only: start fresh), "first" (F, for M and L) or "middle" (M, for L).
+    None is the default: F and the 1-picture frame from their own picture
+    when they have one, else the prompt; M and L from F, so a redraw keeps
+    F's look. M and L always need an F picture."""
+    role = {"image": "first", "first": "first", "middle": "middle", "last": "last"}.get(slot)
+    if role is None:
+        raise SystemExit(f"[dream_step] #{number}: invalid slot {slot!r} for keyframe generation.")
+    own = resolve_slot_image_lenient(number, workflow, slot)
+    if role != "first" and resolve_slot_image_lenient(number, workflow, "first") is None:
+        raise SystemExit(
+            f"[dream_step] #{number}: the '{slot}' slot needs a first frame "
+            f"to already exist.\nTO FIX: generate or choose the first frame (F) "
+            f"before generating '{slot}'.")
+    if base is None:
+        base = ("own" if own else "prompt") if role == "first" else "first"
+    if base == slot:
+        base = "own"
+    allowed = {"image": ("own", "prompt"), "first": ("own", "prompt"),
+               "middle": ("own", "first"), "last": ("own", "first", "middle")}[slot]
+    if base not in allowed:
+        raise SystemExit(f"[dream_step] #{number}: the {slot} picture can't start from {base!r}.")
+    if base == "prompt":
+        return None
+    path = own if base == "own" else resolve_slot_image_lenient(number, workflow, base)
+    if path is None:
+        name = "this frame" if base == "own" else {"first": "F", "middle": "M"}[base]
+        raise SystemExit(f"[dream_step] #{number}: {name} has no picture to start from.")
+    return path
+
+
+def generate_keyframe_image_to_slot(number, workflow, slot, prompt_text, base=None):
     """Manage's "Generate now" for one keyframe slot: one new picture from
     the slot's prompt, which REPLACES the slot's picture (replace_slot_image
     -- what is visible is what the next render uses). Local-vs-Gemini for
@@ -4479,27 +4520,11 @@ def generate_keyframe_image_to_slot(number, workflow, slot, prompt_text):
     per-click override, so this can't drift from what Render/
     Rework would actually produce for this role.
 
-    The reference picture, as the human set it out (2026-12-18): the
-    slot's own current picture if it has one; otherwise, for middle/last,
-    the first frame; a first frame with no picture yet is drawn from its
-    prompt alone. middle/last always need a first frame to exist (the web
-    UI generates the first frame before them in the same run) -- raises
-    SystemExit with a clear message if not, rather than silently
-    generating from nothing."""
+    The picture it is drawn from: keyframe_base_path (the "Start from"
+    choice under the picture)."""
     import generate_dream
     role = {"image": "first", "first": "first", "middle": "middle", "last": "last"}.get(slot)
-    if role is None:
-        raise SystemExit(f"[dream_step] #{number}: invalid slot {slot!r} for keyframe generation.")
-
-    reference_path = resolve_slot_image_lenient(number, workflow, slot)
-    if role != "first":
-        first_frame_path = resolve_slot_image_lenient(number, workflow, "first")
-        if first_frame_path is None:
-            raise SystemExit(
-                f"[dream_step] #{number}: the '{slot}' slot needs a first frame "
-                f"to already exist.\nTO FIX: generate or choose the first frame (F) "
-                f"before generating '{slot}'.")
-        reference_path = reference_path or first_frame_path
+    reference_path = keyframe_base_path(number, workflow, slot, base)
 
     spec_path = DATA_DIR / f"spec_{number:03d}.json"
     spec = json.loads(spec_path.read_text(encoding="utf-8")) if spec_path.exists() else {"number": number}

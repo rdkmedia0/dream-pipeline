@@ -1666,7 +1666,8 @@ def h_manage_generate_keyframe_image(qs, body):
     prompt_text = (body.get("prompt_text") or "").strip()
     if not prompt_text:
         raise ValueError(f"no prompt text given for slot {slot!r} -- type one in first.")
-    return ds.generate_keyframe_image_to_slot(number, workflow, slot, prompt_text)
+    return ds.generate_keyframe_image_to_slot(number, workflow, slot, prompt_text,
+                                              base=(body.get("base") or None))
 
 
 def h_draft_keyframe_prompts(qs, body):
@@ -3205,7 +3206,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.13.7</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.13.8</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
@@ -9771,6 +9772,25 @@ function pictureBy(info) {
 
 // picture: { info: what is recorded about the slot's picture, service: who
 // draws the next one, earlier: how many are kept } -- see ds.get_manage_row.
+// "Start from" under each picture: which picture Generate now draws this
+// frame from (ds.keyframe_base_path). Kept per Tale and frame while the page
+// is open, so redrawing a frame doesn't reset it.
+const BASE_NAME = { own: 'This picture', prompt: 'Prompt only', first: 'F', middle: 'M' };
+function slotBaseChoices(slot, hasImage) {
+  const own = hasImage ? ['own'] : [];
+  if (slot === 'first' || slot === 'image') return [...own, 'prompt'];
+  return slot === 'middle' ? ['first', ...own] : ['first', 'middle', ...own];
+}
+function slotBaseOf(number, slot, hasImage) {
+  const choices = slotBaseChoices(slot, hasImage);
+  const chosen = (state.slotBase || {})[`${number}:${slot}`];
+  return choices.includes(chosen) ? chosen : choices[0];
+}
+function setSlotBase(number, slot, value) {
+  state.slotBase = state.slotBase || {};
+  state.slotBase[`${number}:${slot}`] = value;
+}
+
 function manageSlotHtml(number, workflow, slot, hasImage, promptValue, promptField, guideStrength, picture = {}) {
   // Weight (2026-08-12): fml2v_guide_strengths exposed per-slot -- how
   // strongly this keyframe anchors the video's motion at that point.
@@ -9835,13 +9855,20 @@ function manageSlotHtml(number, workflow, slot, hasImage, promptValue, promptFie
   // fml2v: two ticks under the picture, Generate and Write prompt, used by
   // the row's one "Generate now" button (manageSlotsHtml). i2v has a single
   // slot, so it keeps its own button, with its own Write prompt tick.
+  const baseChoices = slotBaseChoices(slot, hasImage);
+  const baseNow = slotBaseOf(number, slot, hasImage);
+  const baseMenu = baseChoices.length < 2 ? '' :
+    `<label class="text-xs mf-base-row" title="The picture the new one is drawn from">Start from
+       <select class="mf-base" data-slot="${slot}" aria-label="Start from" onchange="setSlotBase(${number}, '${slot}', this.value)">
+         ${baseChoices.map(b => `<option value="${b}"${b === baseNow ? ' selected' : ''}>${BASE_NAME[b]}</option>`).join('')}
+       </select></label>`;
   const writeTick = `<label class="text-xs row gap-2 items-center pointer" title="AI writes this prompt from the script first">
          <input type="checkbox" class="mf-write-tick" data-slot="${slot}"> Write prompt
        </label>`;
   const generateBtn = workflow === 'fml2v'
     ? `<div class="mf-ticks"><label class="text-xs row gap-2 items-center pointer" title="Tick, then press Generate now below the pictures">
          <input type="checkbox" class="mf-gen-tick" data-slot="${slot}"> Generate ${SLOT_LETTER[slot]}
-       </label>${writeTick}</div>`
+       </label>${writeTick}</div>${baseMenu}`
     : `<button type="button" class="text-xs w-full mt-2 mf-generate-keyframe-btn"
          onclick="generateSlotKeyframeImage(${number}, '${slot}', '${workflowToType(workflow)}')"
          title="Draws a new picture from the prompt now. It replaces this one, which is kept as a previous image.">
@@ -9857,7 +9884,7 @@ function manageSlotHtml(number, workflow, slot, hasImage, promptValue, promptFie
       ${promptSection}
       ${weightInput}
       <input type="file" accept="image/*" class="text-xxs" onchange="uploadSlotImage(${number}, '${slot}', this)" title="Choose a picture for this slot. It replaces the current one, which is kept as a previous image, and the next render uses it.">
-      ${workflow === 'fml2v' ? '' : `<div class="mf-ticks">${writeTick}</div>` + generateBtn}
+      ${workflow === 'fml2v' ? '' : `<div class="mf-ticks">${writeTick}</div>` + baseMenu + generateBtn}
     </div>`;
 }
 
@@ -10050,10 +10077,12 @@ async function generateSlotKeyframeImage(number, slot, type) {
     alert(`Type a prompt for the ${slot} slot first, or tick Write prompt.`); return;
   }
   const row = (state.manageRows || []).find(r => r.number === number);
+  const base = slotBaseOf(number, slot, slotHasPicture(row, slot));
   if (write || slotHasPicture(row, slot)) {
     const ok = await confirmModal(
       (write ? 'The AI writes the prompt from the script first. Save keeps it.\n\n' : '') +
-      `This will generate a new picture for #${number}, using ${keyframeServiceText(row, [slot])}. ` +
+      `This will generate a new picture for #${number}, using ${keyframeServiceText(row, [slot])}, ` +
+      `from ${base === 'own' ? 'this picture' : 'the prompt only'}. ` +
       (slotHasPicture(row, slot) ? 'The current one is kept as a previous image. ' : '') + 'Continue?');
     if (!ok) return;
   }
@@ -10065,7 +10094,7 @@ async function generateSlotKeyframeImage(number, slot, type) {
     if (btn) btn.textContent = 'Generating...';
     const promptText = tr.querySelector(`.mf-slot[data-slot="${slot}"] .mf-slot-prompt`).value.trim();
     await api('POST', '/api/manage/generate-keyframe-image', {
-      project: state.project, number, type, slot, prompt_text: promptText,
+      project: state.project, number, type, slot, prompt_text: promptText, base,
     });
     const data = await api('GET', `/api/manage-rows?project=${encodeURIComponent(state.project)}&numbers=${number}`);
     const idx = state.manageRows.findIndex(r => r.number === number);
@@ -10161,6 +10190,17 @@ async function generateTickedKeyframes(number) {
     }
   }
   const letters = list => list.map(s => SLOT_LETTER[s]).join(', ');
+  const bases = {};
+  for (const slot of slots) {
+    bases[slot] = slotBaseOf(number, slot, slotHasPicture(row, slot));
+    const from = bases[slot];
+    if ((from === 'first' || from === 'middle') && !slotHasPicture(row, from) && !ticked.has(from)) {
+      alert(`${SLOT_LETTER[slot]} starts from ${SLOT_LETTER[from]}, but ${SLOT_LETTER[from]} has no picture.\n\n` +
+        `Tick Generate ${SLOT_LETTER[from]} as well, or choose another Start from.`);
+      return;
+    }
+  }
+  const fromText = s => ({ own: 'its own picture', prompt: 'its prompt only', first: 'F', middle: 'M' })[bases[s]];
   if (toWrite.length) {
     const replacing = toWrite.filter(s => promptOf(s));
     lines.push(`The AI writes the ${toWrite.length > 1 ? 'prompts' : 'prompt'} for ${letters(toWrite)} from the script` +
@@ -10168,7 +10208,7 @@ async function generateTickedKeyframes(number) {
   }
   if (slots.length) {
     lines.push(`${toWrite.length ? 'Then you' : 'You'} will generate ${slots.length > 1 ? 'frames' : 'frame'} ${letters(slots)}, ` +
-      `using ${keyframeServiceText(row, slots)}.`);
+      `using ${keyframeServiceText(row, slots)}: ${slots.map(s => `${SLOT_LETTER[s]} from ${fromText(s)}`).join(', ')}.`);
   }
   const overwritten = slots.filter(s => slotHasPicture(row, s));
   if (overwritten.length) {
@@ -10201,7 +10241,7 @@ async function generateTickedKeyframes(number) {
     for (let i = 0; i < slots.length; i++) {
       showProgress(`Generating ${SLOT_LETTER[slots[i]]} (${i + 1} of ${slots.length})...`);
       await api('POST', '/api/manage/generate-keyframe-image', {
-        project: state.project, number, type: 'fml', slot: slots[i], prompt_text: prompts[slots[i]],
+        project: state.project, number, type: 'fml', slot: slots[i], prompt_text: prompts[slots[i]], base: bases[slots[i]],
       });
       done.push(slots[i]);
       await refreshManageRow(number);

@@ -144,9 +144,10 @@ class GenerateNowTest(SlotImageCase):
             return dest_path
         generate_dream.generate_one_keyframe_candidate = record
 
-    def generate(self, slot):
+    def generate(self, slot, base=None):
         return web_ui.h_manage_generate_keyframe_image({}, {
-            "project": PROJECT, "number": NUMBER, "type": "fml", "slot": slot, "prompt_text": f"{slot} prompt"})
+            "project": PROJECT, "number": NUMBER, "type": "fml", "slot": slot, "prompt_text": f"{slot} prompt",
+            "base": base})
 
     def test_first_frame_with_no_picture_comes_from_its_prompt_alone(self):
         self.generate("first")
@@ -154,11 +155,21 @@ class GenerateNowTest(SlotImageCase):
         self.assertEqual(self.shown("first"), b"generated first")
 
     def test_a_frame_with_a_picture_is_drawn_from_that_picture(self):
+        # F does this unasked; M and L when Start from says This picture
+        # (v1.13.8: they start from F unless told otherwise).
         self.rendered_folder()
         for slot in SLOTS:
-            self.generate(slot)
+            self.generate(slot, None if slot == "first" else "own")
             self.assertEqual(self.references[slot], f"rendered {slot}".encode())
             self.assertEqual(self.shown(slot), f"generated {slot}".encode())
+
+    def test_middle_and_last_with_a_picture_start_from_f_unless_told(self):
+        # Tale #147 (22 December): an L that drifted from F once kept the
+        # drift through every redraw, because each one started from it.
+        self.rendered_folder()
+        for slot in ("middle", "last"):
+            self.generate(slot)
+            self.assertEqual(self.references[slot], b"rendered first")
 
     def test_middle_and_last_with_no_picture_are_drawn_from_first(self):
         self.choose("first")
