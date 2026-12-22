@@ -3206,7 +3206,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.13.17</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.14.0</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
@@ -3214,19 +3214,12 @@ INDEX_HTML = r"""<!doctype html>
   </div>
 </div>
 <div id="health-banner" role="status"></div>
-<div id="settings-modal" class="modal-overlay" style="display:none" onclick="closeSettingsOnOverlay(event)">
-  <div class="modal-card" onclick="event.stopPropagation()">
-    <h2>Settings</h2>
-    <label>Theme
-      <select id="theme-select" onchange="setTheme(this.value)">
-        <option value="ocean">Ocean</option>
-        <option value="forest">Forest</option>
-        <option value="sunset">Sunset</option>
-        <option value="grape">Grape</option>
-        <option value="rose">Rose</option>
-        <option value="slate">Slate</option>
-      </select>
-    </label>
+<div id="settings-modal" class="modal-overlay st-overlay" style="display:none" onclick="closeSettingsOnOverlay(event)" onkeydown="if (event.key === 'Escape') closeSettings()">
+  <div class="modal-card st-card" role="dialog" aria-modal="true" aria-labelledby="st-title" onclick="event.stopPropagation()">
+    <div class="st-head">
+      <div class="st-head-text"><h2 id="st-title" tabindex="-1">Settings</h2><span>For every project on this tool</span></div>
+      <button type="button" class="st-close" aria-label="Close settings" onclick="closeSettings()"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 4l10 10M14 4L4 14"/></svg></button>
+    </div>
     <div id="settings-card-body"></div>
   </div>
 </div>
@@ -3248,7 +3241,6 @@ function setTheme(name) {
 (function initTheme() {
   const saved = localStorage.getItem('theme') || 'ocean';
   setTheme(saved);
-  document.getElementById('theme-select').value = saved;
 })();
 
 const app = document.getElementById('app');
@@ -3275,11 +3267,19 @@ async function api(method, path, body) {
 // the tool, not per-project, so it's reachable from the header regardless
 // of whether a project is selected.
 function openSettings() {
-  document.getElementById('settings-modal').style.display = 'flex';
+  const modal = document.getElementById('settings-modal');
+  stOpener = document.activeElement;
+  stUserTouched = false;
+  stAutoOpened = false;
+  modal.style.display = 'flex';
+  modal.scrollTop = 0;
   loadSettingsForm();
+  document.getElementById('st-title').focus({ preventScroll: true });
 }
 function closeSettings() {
   document.getElementById('settings-modal').style.display = 'none';
+  if (stOpener && stOpener.isConnected && stOpener.focus) stOpener.focus({ preventScroll: true });
+  stOpener = null;
 }
 function closeSettingsOnOverlay(ev) {
   if (ev.target.id === 'settings-modal') closeSettings();
@@ -3294,6 +3294,12 @@ async function loadSettingsForm() {
     // populated first -- awaited here so the very first Settings open
     // already has real LAN-IP awareness, not just literal localhost.
     const [config] = await Promise.all([api('GET', '/api/config'), loadLocalAddresses()]);
+    state.stCheckedAt = null;
+    state.stModelFiles = null;
+    state.stOllamaModels = null;
+    state.stGeminiKey = null;
+    state.stYoutubeLoaded = false;
+    stInit();
     body.innerHTML = settingsFormHtml(config);
     loadInlineDepsStatus();
     loadYoutubeClientSecretStatus();
@@ -3449,9 +3455,11 @@ function setGeminiKeyInputVisible(visible) {
   const inputSection = document.getElementById('gemini-key-input-section');
   const saveBtn = document.getElementById('gemini-key-save-btn');
   const removeBtn = document.getElementById('gemini-key-remove-btn');
+  const replaceBtn = document.getElementById('gemini-key-replace-btn');
   if (inputSection) inputSection.style.display = visible ? '' : 'none';
   if (saveBtn) saveBtn.style.display = visible ? '' : 'none';
   if (removeBtn) removeBtn.style.display = visible ? 'none' : '';
+  if (replaceBtn) replaceBtn.style.display = visible ? 'none' : '';
 }
 
 // Same GET as loadGeminiKeyStatus but with no dependency on Settings'
@@ -3473,6 +3481,11 @@ async function loadGeminiKeyStatus() {
   try {
     const data = await api('GET', '/api/gemini/key-status');
     state.geminiEnabled = data.present && data.enabled;
+    state.stGeminiKey = { present: data.present, enabled: data.enabled, decryptable: data.decryptable, usage: data.monthly_call_count };
+    const onRow = document.getElementById('st-gemini-on-row');
+    if (onRow) onRow.hidden = !data.present || data.decryptable === false;
+    const onSwitch = document.getElementById('st-gemini-on');
+    if (onSwitch) onSwitch.checked = !!data.enabled;
     updateGeminiOptionsVisibility();
     // A present-but-undecryptable key (see secret_store.decrypt_status --
     // this is exactly what happens post a Windows->Linux port: the .enc
@@ -3489,15 +3502,14 @@ async function loadGeminiKeyStatus() {
     // badge reads as a real problem exactly when Ollama ALSO isn't
     // working, not on its own.
     if (data.present && data.decryptable === false) {
-      el.innerHTML = `a key is saved but can't be decrypted on this machine ` +
-        `(${esc(data.reason || 'unknown reason')}) -- enter the key again below`;
-      state.geminiBadgeDetail = `Key can't be decrypted on this machine (${data.reason || 'unknown reason'}) -- re-enter it below.`;
+      el.innerHTML = `A key is saved but can't be read on this machine (${esc(data.reason || 'no reason given')}). Enter it again below.`;
+      state.geminiBadgeDetail = `The saved key can't be read on this machine (${data.reason || 'no reason given'}). Enter it again.`;
       if (h4Badge) h4Badge.innerHTML = settingsPill(false, state.geminiBadgeDetail, !state.ollamaReachable);
       setInputFieldStatus('gemini-key-input', false, !state.ollamaReachable);
       state.geminiVerified = false;
     } else if (!data.present) {
       el.innerHTML = '';
-      state.geminiBadgeDetail = 'No key saved -- optional as long as Ollama above is reachable (either one covers Creative writing, Vision QC, and Concept research).';
+      state.geminiBadgeDetail = 'No key saved. Optional while Ollama works: either one can write and check pictures.';
       if (h4Badge) h4Badge.innerHTML = settingsPill(false, state.geminiBadgeDetail, !state.ollamaReachable);
       // Field always matches its own pill, even the default/nothing-
       // saved state -- per explicit direction 2026-08-16: "the cell
@@ -3507,9 +3519,8 @@ async function loadGeminiKeyStatus() {
     } else if (!data.enabled) {
       // Disabled by choice (paused, not broken) -- same amber as the
       // pill it's paired with, not neutral.
-      el.innerHTML = `a key is saved (encrypted) but disabled` +
-        ` <button type="button" class="text-sm ml-4" onclick="toggleGeminiEnabled(true)">Enable</button>`;
-      state.geminiBadgeDetail = 'Key saved but disabled -- click Enable below to resume Gemini access.';
+      el.innerHTML = 'Key saved. Gemini is off.';
+      state.geminiBadgeDetail = 'Gemini is off. Turn on Use Gemini to use it again.';
       if (h4Badge) h4Badge.innerHTML = settingsPill(false, state.geminiBadgeDetail, !state.ollamaReachable);
       setInputFieldStatus('gemini-key-input', false, !state.ollamaReachable);
       state.geminiVerified = false;
@@ -3520,8 +3531,7 @@ async function loadGeminiKeyStatus() {
       // glows green until refreshAllGeminiModels() below actually proves
       // it with a real API call -- this is a genuine "checking" state,
       // not yet a verdict.
-      el.innerHTML = `a key is saved (encrypted) -- verifying...` +
-        ` <button type="button" class="text-sm ml-4" onclick="toggleGeminiEnabled(false)">Disable</button>`;
+      el.innerHTML = 'Key saved. Checking it...';
       if (h4Badge) h4Badge.innerHTML = checkingPillHtml();
       setInputFieldStatus('gemini-key-input', null);
     }
@@ -3533,17 +3543,13 @@ async function loadGeminiKeyStatus() {
     // color above waits on (see applyGeminiVerifiedStatus).
     if (data.present && data.enabled) refreshAllGeminiModels();
     else updateOllamaGeminiCriticality();
-    // Same "hide until connected" treatment as Ollama's own Refresh
-    // models button -- refreshing needs a working, enabled key.
-    const refreshBtn = document.getElementById('gemini-refresh-models-btn');
-    if (refreshBtn) refreshBtn.style.display = (data.present && data.enabled) ? '' : 'none';
     // Shown next to the Pay guard's own monthly limit field -- the
     // count this app's own local counter has recorded so far this
     // calendar month (see gemini_image.monthly_call_count's docstring:
     // a call count, not a real API/billing check -- only counts what
     // THIS tool made, resets if usage.json is ever deleted).
     const usageEl = document.getElementById('gemini-usage-count');
-    if (usageEl) usageEl.textContent = `${data.monthly_call_count} generation(s) recorded this month.`;
+    if (usageEl) usageEl.textContent = `${data.monthly_call_count} made so far this month.`;
     updateOllamaGeminiCriticality();
   } catch (e) {
     el.textContent = 'ERROR: ' + e.message;
@@ -3580,7 +3586,7 @@ async function toggleGeminiEnabled(enabled) {
 async function saveGeminiKey() {
   const input = document.getElementById('gemini-key-input');
   const content = input.value.trim();
-  if (!content) { setGeminiFieldStatus(false, 'Enter a key first.', true); return; }
+  if (!content) { setGeminiFieldStatus(false, 'Type or paste a key first.', true); return; }
   // Save now includes a real (free, unbilled) validation call server-
   // side -- see h_gemini_key_save's own docstring -- so this takes a
   // moment longer than a plain write.
@@ -3621,9 +3627,9 @@ async function testGeminiKey() {
   if (h4Badge) h4Badge.innerHTML = checkingPillHtml();
   try {
     const data = await api('POST', '/api/gemini/key/test', content ? { content } : {});
-    setGeminiFieldStatus(true,
-      `Key works -- ${data.models.length} image model(s) visible. Confirms connectivity/auth only, not ` +
-      `that billing is linked -- actual image generation needs a billing account on the project regardless.`);
+    setGeminiFieldStatus(true, `Key works. ${data.models.length} picture models can be used.`);
+    const statusEl = document.getElementById('gemini-key-status');
+    if (statusEl) statusEl.textContent = `Key works. Drawing pictures also needs billing turned on for the key's Google project.`;
   } catch (e) {
     // An explicit Test click that fails is a real, immediate error --
     // always red, same reasoning as saveGeminiKey's own catch.
@@ -3711,7 +3717,7 @@ async function refreshAllGeminiModels() {
     applyGeminiVerifiedStatus(imageData.ok || textData.ok);
     if (!status) return;
     if (!imageData.ok && !textData.ok) {
-      status.textContent = `Could not list models: ${imageData.error || textData.error}`;
+      status.textContent = `Couldn't list the models: ${imageData.error || textData.error}`;
       return;
     }
     // The two calls can fail independently (e.g. the image endpoint
@@ -3720,11 +3726,11 @@ async function refreshAllGeminiModels() {
     // would leave the Keyframe section's Image model dropdown stuck on
     // "(none set)" with no visible explanation why.
     const parts = [];
-    if (imageData.ok) parts.push(`${imageData.models.length} image model(s)`);
-    else parts.push(`image models failed: ${imageData.error}`);
-    if (textData.ok) parts.push(`${textData.models.length} text/vision/search model(s)`);
-    else parts.push(`text models failed: ${textData.error}`);
-    status.textContent = parts.join(' -- ') + (imageData.ok && textData.ok ? ' found.' : '');
+    if (imageData.ok) parts.push(`${imageData.models.length} picture models`);
+    else parts.push(`no picture models (${imageData.error})`);
+    if (textData.ok) parts.push(`${textData.models.length} others`);
+    else parts.push(`no other models (${textData.error})`);
+    status.textContent = `${parts.join(' and ')} to choose from.`;
   } catch (e) {
     applyGeminiVerifiedStatus(false);
     if (status) status.textContent = 'ERROR: ' + e.message;
@@ -3744,7 +3750,7 @@ function applyGeminiVerifiedStatus(verified) {
   if (h4Badge) {
     state.geminiBadgeDetail = verified
       ? undefined
-      : 'Key saved and enabled, but the last real connectivity check failed -- click Test for the specific error.';
+      : 'The last check failed. Tap Test to see why.';
     h4Badge.innerHTML = settingsPill(verified, state.geminiBadgeDetail, !state.ollamaReachable);
   }
   // loadGeminiKeyStatus sets this line to "...verifying..." while
@@ -3753,10 +3759,8 @@ function applyGeminiVerifiedStatus(verified) {
   // update correctly above but the text line stays stuck on
   // "verifying..." forever, looking hung even on a fully successful check.
   const statusEl = document.getElementById('gemini-key-status');
-  if (statusEl && statusEl.innerHTML.includes('verifying...')) {
-    statusEl.innerHTML = (verified ? 'a key is saved (encrypted) -- connected' :
-      'a key is saved (encrypted) -- last check failed, see the pill above for why') +
-      ` <button type="button" class="text-sm ml-4" onclick="toggleGeminiEnabled(false)">Disable</button>`;
+  if (statusEl && statusEl.textContent.includes('Checking it...')) {
+    statusEl.textContent = verified ? 'Key saved and working.' : 'Key saved, but the last check failed.';
   }
   updateOllamaGeminiCriticality();
 }
@@ -3767,12 +3771,13 @@ async function loadYoutubeClientSecretStatus() {
   try {
     const data = await api('GET', '/api/youtube/client-secret-status');
     youtubeClientSecretPresent = data.present;
+    state.stYoutubeLoaded = true;
     const h4Badge = document.getElementById('youtube-h4-badge');
     if (!data.present) {
       youtubeAutoTestResult = null;
       el.innerHTML = '';
       if (h4Badge) h4Badge.innerHTML = settingsPill(false,
-        'No client_secret.json saved -- optional, required only for YouTube uploads. See help.html for where to get one.', false);
+        'No file saved. It is needed only to upload.', false);
       updateYoutubeSaveButtonState();
       // Field always matches its own pill, even the default/nothing-
       // saved state -- per explicit direction 2026-08-16.
@@ -3786,15 +3791,14 @@ async function loadYoutubeClientSecretStatus() {
     // slower and less clearly).
     if (data.decryptable === false) {
       youtubeAutoTestResult = null;
-      el.innerHTML = `client_secret.json is saved but can't be decrypted on ` +
-        `this machine (${esc(data.reason || 'unknown reason')}) -- upload the file again below`;
+      el.innerHTML = `client_secret.json is saved but can't be read on this machine (${esc(data.reason || 'no reason given')}).`;
       if (h4Badge) h4Badge.innerHTML = settingsPill(false,
-        `client_secret.json can't be decrypted on this machine (${data.reason || 'unknown reason'}) -- upload it again below.`, false);
+        `The saved file can't be read on this machine (${data.reason || 'no reason given'}). Choose it again.`, false);
       updateYoutubeSaveButtonState();
       setInputFieldStatus('yt-client-secret-file', false, false);
       return;
     }
-    el.innerHTML = `client_secret.json is saved (encrypted) -- checking connection...`;
+    el.innerHTML = 'client_secret.json is saved. Checking it...';
     // Not marked OK yet -- present+decryptable only means "saved", not
     // "actually connects" (same reasoning as Gemini's own
     // applyGeminiVerifiedStatus). autoTestYoutubeConnection below is
@@ -3829,9 +3833,9 @@ async function autoTestYoutubeConnection(statusEl) {
       // connected".
       statusEl.innerHTML = data.immediate
         ? (data.ok
-            ? `client_secret.json is saved (encrypted) -- connected as channel: ${esc(data.channel_title)}`
-            : `client_secret.json is saved (encrypted) -- connection failed: ${esc(data.error)}`)
-        : `client_secret.json is saved (encrypted) -- no working session yet, click Reauthorize`;
+            ? `client_secret.json is saved and works (channel ${esc(data.channel_title)}).`
+            : `client_secret.json is saved, but the check failed: ${esc(data.error)}`)
+        : 'client_secret.json is saved. Tap Sign in to finish.';
     }
     // The h4 badge follows this SAME real result, rather than a
     // premature green "saved" verdict set before this test even ran,
@@ -3841,10 +3845,10 @@ async function autoTestYoutubeConnection(statusEl) {
     // state, visible at all times.
     if (data.immediate) {
       if (h4Badge) h4Badge.innerHTML = settingsPill(data.ok,
-        data.ok ? undefined : `Connection test failed: ${data.error}`, false);
+        data.ok ? undefined : `The check failed: ${data.error}`, false);
       setInputFieldStatus('yt-client-secret-file', data.ok, false);
     } else {
-      if (h4Badge) h4Badge.innerHTML = settingsPill(false, 'No working session yet -- click Reauthorize.', false);
+      if (h4Badge) h4Badge.innerHTML = settingsPill(false, 'Not signed in yet. Tap Sign in.', false);
       setInputFieldStatus('yt-client-secret-file', false, false);
     }
   } catch (e) {
@@ -3866,14 +3870,16 @@ async function autoTestYoutubeConnection(statusEl) {
 function updateYoutubeSaveButtonState() {
   const btn = document.getElementById('yt-client-secret-save-btn');
   if (!btn) return;
+  // Save is shown only with a file chosen and not saved yet.
+  btn.hidden = !pendingClientSecretContent && !youtubeClientSecretPresent;
   if (pendingClientSecretContent || !youtubeClientSecretPresent) {
-    btn.textContent = 'Save (encrypted)';
+    btn.textContent = 'Save';
     btn.onclick = saveYoutubeClientSecret;
   } else if (youtubeAutoTestResult === true) {
-    btn.textContent = 'Test connection';
+    btn.textContent = 'Test';
     btn.onclick = testYoutubeConnection;
   } else {
-    btn.textContent = 'Reauthorize';
+    btn.textContent = 'Sign in';
     btn.onclick = () => startYoutubeReauthorize(false);
   }
 }
@@ -3885,7 +3891,7 @@ function loadYoutubeClientSecretFile(input) {
   reader.onload = () => {
     pendingClientSecretContent = reader.result;
     document.getElementById('yt-client-secret-loaded').textContent =
-      `Loaded ${file.name} (${file.size} bytes) -- click Save to store it, encrypted.`;
+      `${file.name} chosen. Tap Save to keep it.`;
     input.value = ''; // don't keep the file selection lingering in the picker
     updateYoutubeSaveButtonState();
   };
@@ -3906,13 +3912,13 @@ function setYoutubeStatus(html) {
 
 async function saveYoutubeClientSecret() {
   const content = (pendingClientSecretContent || '').trim();
-  if (!content) { alert('Load the client_secret.json file first.'); return; }
-  setYoutubeStatus('saving...');
+  if (!content) { alert('Choose the client_secret.json file first.'); return; }
+  setYoutubeStatus('Saving...');
   try {
     await api('POST', '/api/youtube/client-secret', { content });
     pendingClientSecretContent = null;
     document.getElementById('yt-client-secret-loaded').textContent = '';
-    setYoutubeStatus('saved -- authorizing and verifying now...');
+    setYoutubeStatus('Saved. Signing in and checking it...');
     loadYoutubeClientSecretStatus();
     startYoutubeReauthorize(true);
   } catch (e) {
@@ -3928,7 +3934,7 @@ async function saveYoutubeClientSecret() {
 }
 
 async function clearYoutubeClientSecret() {
-  if (!await confirmModal('Remove the saved client_secret.json? Every project will need the one-time browser re-authorization again on its next upload.')) return;
+  if (!await confirmModal('Remove the saved client_secret.json? Every project then has to sign in to YouTube again before its next upload.', 'Remove')) return;
   try {
     await api('POST', '/api/youtube/client-secret/clear', {});
     // A stale "Loaded x.json -- click Save..." message would survive a
@@ -4053,8 +4059,7 @@ async function testYoutubeConnection() {
   }
 }
 
-// Same /api/dependencies data testAllConnections() shows in the generic
-// list at the bottom, but surfaced right at the section it's actually
+// The /api/dependencies data, surfaced right at the section it's actually
 // about: one at-a-glance pill in the section's own title (badgeElId),
 // and the field itself "glows" its status color (fieldElId) -- instead
 // of a separate always-visible status line that either gets cut off or
@@ -4098,10 +4103,10 @@ function setInputFieldStatus(elId, ok, critical) {
 // entirely.
 function downloadWrapHtml(r) {
   if (!r || !r.install_url) return '';
-  return `<div class="my-3 row">
-    <a href="${esc(r.install_url)}" target="_blank" rel="noopener"><button type="button">Download</button></a>
-    <span class="muted">${esc(r.name)} isn't reachable at the URL above.</span>
-  </div>`;
+  // A link that looks like a button: a <button> inside an <a> is not valid
+  // and some phones open neither.
+  const name = r.service_key === 'comfyui' ? 'ComfyUI' : r.service_key === 'ollama' ? 'Ollama' : r.name;
+  return `<div class="st-buttons"><a class="st-file-btn" href="${esc(r.install_url)}" target="_blank" rel="noopener">Not installed? Download ${esc(name)}</a></div>`;
 }
 
 // Ollama and Gemini are substitutes for each other (Creative writing,
@@ -4121,7 +4126,7 @@ function updateOllamaGeminiCriticality() {
   const geminiOk = !!state.geminiVerified;
   const ollamaBadge = document.getElementById('ollama-h4-badge');
   if (ollamaBadge && !ollamaOk && state.ollamaNote !== undefined) {
-    ollamaBadge.innerHTML = settingsPill(false, `Not reachable -- ${state.ollamaNote}`, !geminiOk);
+    ollamaBadge.innerHTML = settingsPill(false, state.ollamaNote, !geminiOk);
     // The field's own color must be re-synced too -- this function can
     // change the badge's red-vs-amber criticality (e.g. Gemini just
     // became verified, so Ollama's own NOK just turned from critical
@@ -4152,18 +4157,10 @@ async function checkOllamaStatus() {
       state.ollamaReachable = ollama.found;
       state.ollamaNote = ollama.note;
       setFieldStatus('ollama-h4-badge', 'cfg-ollama-url', ollama.found,
-        ollama.found
-          ? 'Reachable -- powers Creative writing, Vision QC, and Concept research by default (each can switch to Gemini instead in its own section below).'
-          : `Not reachable -- ${ollama.note}`,
+        ollama.found ? 'Answering.' : ollama.note,
         !state.geminiVerified);
       const wrap = document.getElementById('ollama-download-wrap');
       if (wrap) wrap.innerHTML = ollama.found ? '' : downloadWrapHtml(ollama);
-      // Refresh models only makes sense once Ollama actually answers --
-      // otherwise it's a button that's guaranteed to fail, per explicit
-      // direction 2026-08-16: "refresh models can only be done when
-      // connected so we can hide those buttons unless connected."
-      const refreshBtn = document.getElementById('ollama-refresh-models-btn');
-      if (refreshBtn) refreshBtn.style.display = ollama.found ? '' : 'none';
       // Auto-populate the model dropdowns the moment Ollama is confirmed
       // reachable -- per explicit direction 2026-08-16: "when ai
       // endpoints are loaded the model refresh should be done
@@ -4174,8 +4171,9 @@ async function checkOllamaStatus() {
     updateOllamaGeminiCriticality();
   } catch (e) {
     if (countdownId) clearInterval(countdownId);
-    const el = document.getElementById('cfg-ollama-status');
-    if (el) el.textContent = 'ERROR: ' + e.message;
+    // Into the pill, so the row says the check failed instead of
+    // "Checking..." for ever.
+    if (badge) badge.innerHTML = settingsPill(false, `The check failed: ${e.message}`);
   }
 }
 
@@ -4188,9 +4186,7 @@ async function checkComfyuiStatus() {
     const comfyuiSvc = data.results.find(r => r.name === 'ComfyUI service');
     if (comfyuiSvc) {
       setFieldStatus('comfyui-h4-badge', 'cfg-comfyui-url', comfyuiSvc.found,
-        comfyuiSvc.found
-          ? 'Reachable -- renders every video/keyframe image.'
-          : `Not reachable -- ${comfyuiSvc.note}`);
+        comfyuiSvc.found ? 'Answering.' : comfyuiSvc.note);
       const wrap = document.getElementById('comfyui-download-wrap');
       if (wrap) wrap.innerHTML = comfyuiSvc.found ? '' : downloadWrapHtml(comfyuiSvc);
     }
@@ -4203,12 +4199,11 @@ async function checkComfyuiStatus() {
       // reachable, so this skips the call rather than firing one that
       // can only fail.
       const el = document.getElementById('cfg-models-status');
-      if (el) el.innerHTML = '<span class="muted">Connect ComfyUI above to check model files.</span>';
+      if (el) el.innerHTML = '<span class="muted">Model files are checked once ComfyUI answers.</span>';
     }
   } catch (e) {
     if (countdownId) clearInterval(countdownId);
-    const el = document.getElementById('cfg-comfyui-status');
-    if (el) el.textContent = 'ERROR: ' + e.message;
+    if (badge) badge.innerHTML = settingsPill(false, `The check failed: ${e.message}`);
   }
 }
 
@@ -4230,10 +4225,11 @@ async function loadModelsStatus(force) {
   // Button THEN status text, same order and wording verb as Ollama's own
   // "Refresh models" row -- one consistent convention for every such
   // row in the form.
-  const recheckBtn = '<button type="button" onclick="loadModelsStatus(true)">Refresh model files</button>';
+  const recheckBtn = '<button type="button" onclick="loadModelsStatus(true)">Check files again</button>';
   if (force) el.innerHTML = `<div class="row">${recheckBtn}${checkingPillHtml()}</div>`;
   try {
     const data = await api('GET', `/api/models-missing${force ? '?force=1' : ''}`);
+    state.stModelFiles = data.reason ? null : { total: data.total, missing: data.missing.length };
     // Model-file completeness now always comes from ComfyUI's own live
     // API (comfyui_url), local or remote -- no more "set a local path
     // first" gate, since the check itself never needed one (per
@@ -4255,14 +4251,14 @@ async function loadModelsStatus(force) {
     // Retry action rather than silently presented as current -- a human
     // decides whether to trust it, not the code.
     const staleNote = data.stale ? `<div class="my-3 muted">
-      Could not verify with ComfyUI just now (unreachable) -- showing the last confirmed result
-      ${data.checked_at ? `from ${new Date(data.checked_at * 1000).toLocaleString()}` : '(no prior result exists)'}.
-      <button type="button" onclick="loadModelsStatus(true)">Retry now</button></div>` : '';
+      ComfyUI didn't answer, so this is the last result
+      ${data.checked_at ? `from ${new Date(data.checked_at * 1000).toLocaleString()}` : '(there is none yet)'}.
+      <button type="button" onclick="loadModelsStatus(true)">Try again</button></div>` : '';
     if (!data.missing.length) {
       // stale here means "cached 0-missing, but couldn't reconfirm right
       // now" -- an unverifiable claim, must not render as a confident
       // green badge.
-      el.innerHTML = `<div class="row">${recheckBtn}<span class="muted">all ${data.total} required model file(s) present</span></div>${staleNote}`;
+      el.innerHTML = `<div class="row">${recheckBtn}<span class="muted">All ${data.total} model files are there.</span></div>${staleNote}`;
       return;
     }
     const totalGb = data.missing.reduce((sum, m) => sum + (m.size_gb || 0), 0);
@@ -4278,205 +4274,402 @@ async function loadModelsStatus(force) {
         : (m.search_url ? `<a href="${esc(m.search_url)}" target="_blank" rel="noopener"><button type="button">Search HuggingFace</button></a>` : '')}
       </li>`).join('');
     el.innerHTML = `<div class="row">${recheckBtn}` +
-      `<span class="muted">${data.missing.length} of ${data.total} file(s) missing` +
-      (totalGb ? ` (~${totalGb.toFixed(1)} GB known)` : '') +
-      `</span></div>${staleNote}
+      `<span class="muted">${data.missing.length} of ${data.total} model files are missing` +
+      (totalGb ? ` (about ${totalGb.toFixed(1)} GB)` : '') +
+      `.</span></div>${staleNote}
       <ul style="margin:0.4rem 0 0; padding-left:1.2rem">${list}</ul>
-      <div class="mt-3 muted">You're responsible for confirming a downloaded file is
-        actually correct (right quantization/precision, not a tampered mirror) before placing it in the
-        folder shown, on whichever machine actually runs ComfyUI.</div>`;
+      <div class="mt-3 muted">Check that each download is the right file before you put it in the
+        folder shown, on the machine that runs ComfyUI.</div>`;
   } catch (e) {
     el.innerHTML = `<pre>ERROR: ${e.message}</pre>`;
   }
 }
 
+// Settings (v1.14.0): one row per setting, in four groups, each row saying
+// what it is set to and whether it works. Tapping a row opens it and
+// closes the one open before, so the whole page fits about one phone
+// screen when closed. The ids and handlers inside are the ones the checks
+// above always filled in; their OK/NOK pills (the *-h4-badge spans) are
+// kept, hidden, and stSync reads them to write each row's line.
+const ST_TIPS = {
+  comfyui: 'Where ComfyUI runs. It draws the pictures and renders the videos.',
+  ollama: 'Where Ollama runs. It runs AI models on your own machine, for free.',
+  gemini: "Google's online AI, billed per call. Off: nothing goes to Gemini and the key stays saved.",
+  limit: 'Stops Gemini pictures for the rest of the month at this number. Pictures are then drawn locally.',
+  youtube: 'The file from Google that lets this tool upload. Each project then signs in to its own channel on Publish.',
+  writing: 'Writes ideas, titles, scripts and prompts, and researches new ideas.',
+  lock: 'Chat always uses this model, and its model picker is hidden.',
+  trend: "Ideas and scripts borrow style from the channel's best titles and tags. The idea itself stays as it is.",
+  excerpts: "Also reads those videos' scripts, when they're still on disk.",
+  vision: "Looks at each Tale's pictures before its video is rendered.",
+  pictures: "Where each Tale's pictures are drawn. Gemini is billed per picture. A Tale set to Online photo uses Gemini anyway.",
+  workflows: 'Add your own ComfyUI graph to render with. A new file needs one test render before you can pick it.',
+};
+const ST_THEMES = [['ocean', 'Ocean', '#2f6db5'], ['forest', 'Forest', '#2f9e59'], ['sunset', 'Sunset', '#e2703a'],
+                   ['grape', 'Grape', '#8a4fe2'], ['rose', 'Rose', '#e2437a'], ['slate', 'Slate', '#546e7a']];
+const ST_KF_SHORT = { all_local: 'All local', all_gemini: 'All by Gemini',
+                      first_local_rest_gemini: 'First local, the rest by Gemini', first_gemini_rest_local: 'First by Gemini, the rest local' };
+const ST_NAMES = { comfyui: 'ComfyUI', ollama: 'Ollama', gemini: 'Gemini', youtube: 'YouTube app file' };
+
+function stQ(key, label) {
+  return `<button type="button" class="cp-q" data-st="tip" aria-expanded="false" aria-controls="st-tip-${key}" aria-label="What ${esc(label)} is for"><span aria-hidden="true">?</span></button>`;
+}
+function stTip(key) { return `<p class="cp-tip" id="st-tip-${key}" hidden>${esc(ST_TIPS[key])}</p>`; }
+function stLabel(forId, text, tip) {
+  return `<div class="cp-label-row"><label class="cp-label" for="${forId}">${text}</label>${tip ? stQ(tip, text) : ''}</div>${tip ? stTip(tip) : ''}`;
+}
+function stSwitch(id, label, checked, onchange, tip, extra = '') {
+  return `<div class="st-switch-row"${extra}><label class="cp-label" for="${id}">${label}</label>${tip ? stQ(tip, label) : ''}
+    <input type="checkbox" role="switch" class="pb-switch" id="${id}" ${checked ? 'checked' : ''} onchange="${onchange}"></div>${tip ? stTip(tip) : ''}`;
+}
+// Two choices as two buttons, for a phone: the <select> stays (hidden) as
+// the value the checks and autosave already read, and stSyncSegments keeps
+// the buttons in step with it, including a Gemini choice hidden until a
+// key works.
+function stSeg(selectId, labelId) {
+  return `<div class="st-seg" role="group" aria-labelledby="${labelId}" data-st-seg="${selectId}">
+    <button type="button" data-st-val="ollama" aria-pressed="false">Ollama · free</button>
+    <button type="button" data-st-val="gemini" aria-pressed="false">Gemini · billed</button></div>`;
+}
+function stRow(key, name, body, dot) {
+  return `<details class="st-row${dot ? ' st-has-dot' : ''}" id="st-row-${key}" data-st-row="${key}">
+    <summary><span class="st-row-main"><span class="st-row-name">${name}</span>
+      <span class="st-row-sum">${dot ? '<span class="st-dot" aria-hidden="true"></span>' : ''}<span id="st-sum-${key}">&nbsp;</span></span></span>
+      <svg class="st-chev" aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6l4 4 4-4"/></svg></summary>
+    <div class="st-row-body">${body}</div></details>`;
+}
+function stHelpLink(anchor, text) {
+  return `<a href="/help#${anchor}" class="st-help-link" data-st-help="${anchor}">Help: ${text}</a>`;
+}
+
 function settingsFormHtml(config) {
-  const modelOption = (id, current, style, cfgKey) =>
-    `<select id="${id}"${style ? ` style="${style}"` : ''}${cfgKey ? ` onchange="autoSaveField(this,'${cfgKey}')"` : ''}>${current ? `<option value="${esc(current)}" selected>${esc(current)}</option>` : '<option value="">(none set)</option>'}</select>`;
+  const modelOption = (id, current, cfgKey) =>
+    `<select id="${id}"${cfgKey ? ` onchange="autoSaveField(this,'${cfgKey}')"` : ''}>${current ? `<option value="${esc(current)}" selected>${esc(current)}</option>` : '<option value="">(none set)</option>'}</select>`;
+  const backendSelect = (id, value, onchange) => `<select id="${id}" hidden onchange="${onchange}">
+      <option value="ollama" ${value !== 'gemini' ? 'selected' : ''}>Ollama</option>
+      <option value="gemini" ${value === 'gemini' ? 'selected' : ''}>Gemini</option></select>`;
+  const kf = ['all_gemini', 'first_local_rest_gemini', 'first_gemini_rest_local'].includes(config.kf_backend) ? config.kf_backend : 'all_local';
+  const kfOption = (v, label) => `<option value="${v}" ${kf === v ? 'selected' : ''}>${label}</option>`;
+  const theme = localStorage.getItem('theme') || 'ocean';
+  const button = (label, onclick, extra = '') => `<button type="button" onclick="${onclick}"${extra}>${label}</button>`;
   return `
-    <div class="mb-6 muted">
-      Tap or hover any OK/NOK pill for the full status message -- the color alone tells you pass/fail,
-      the reason (and what to do about it) is in the tooltip.
-    </div>
-    <div class="mb-6 muted">
-      FYI -- pointing any URL below (Ollama, ComfyUI) at an externally hosted service sends your
-      prompts, images, and generated content to that server. Only do so if you trust the host,
-      and understand and acknowledge the risk.
-    </div>
+    <section class="st-status" id="st-status" data-state="checking" aria-live="polite">
+      <span class="st-dot" aria-hidden="true"></span>
+      <span class="st-status-text"><b id="st-status-title">Checking connections...</b><span id="st-status-line"></span></span>
+      ${button('Check again', 'stCheckAll()')}
+    </section>
 
-    <div class="settings-section">
-      <h4><span>Projects folder <span class="mf-help" title="Where project folders live. Blank = alongside the pipeline install. Doesn't move existing project folders -- only affects new ones and where this tool looks.">?</span></span></h4>
-      <label>Projects folder <input id="cfg-projects-root" value="${esc(config.projects_root)}" placeholder="blank = alongside the pipeline install (${esc(config.pipeline_dir_parent || '')})" onchange="autoSaveField(this,'projects_root')"></label>
-    </div>
-
-    <div class="settings-section">
-      <h4><span>Ollama <span class="mf-help" title="Local, free backend for Creative writing, Vision QC, and Concept research. Each can switch to Gemini instead once authenticated below.">?</span></span><span id="ollama-h4-badge"></span></h4>
-      <label for="cfg-ollama-url">Ollama URL</label>
-      <div class="row" style="gap:0.4rem; margin:0.25rem 0">
-        <input id="cfg-ollama-url" class="flex-1" value="${esc(config.ollama_url)}" onchange="autoSaveField(this,'ollama_url')">
-        <button type="button" onclick="checkOllamaStatus()" title="Re-check this URL without changing it" style="flex:0 0 auto; padding:0.45rem 0.6rem">&#8635;</button>
-      </div>
-      <div id="ollama-download-wrap"></div>
-      <div class="my-3 row">
-        <button type="button" id="ollama-refresh-models-btn" style="display:none" onclick="refreshOllamaModels()">Refresh models</button>
-        <span id="settings-models-status" class="muted"></span>
-      </div>
-    </div>
-
-    <div class="settings-section">
-      <h4><span>ComfyUI <span class="mf-help" title="Renders the video/keyframe images, after Ollama produces a spec.">?</span></span><span id="comfyui-h4-badge"></span></h4>
-      <label for="cfg-comfyui-url">ComfyUI URL</label>
-      <div class="row" style="gap:0.4rem; margin:0.25rem 0">
-        <input id="cfg-comfyui-url" class="flex-1" value="${esc(config.comfyui_url)}" onchange="autoSaveField(this,'comfyui_url')">
-        <button type="button" onclick="checkComfyuiStatus()" title="Re-check this URL without changing it" style="flex:0 0 auto; padding:0.45rem 0.6rem">&#8635;</button>
-      </div>
-      <div id="comfyui-download-wrap"></div>
-      <!-- Deliberately NOT class="muted" here -- this div's own JS-
-           rendered content (loadModelsStatus) already wraps just its
-           status TEXT in its own <span class="muted">, matching
-           Ollama's row above exactly (button outside any muted
-           ancestor, text inside one). Putting class="muted" on this
-           outer container too would also fade/shrink the button nested
-           inside it -- opacity and em-based font-size both cascade to
-           descendants, making the button visibly smaller and lighter
-           than Ollama's otherwise-identical one. -->
-      <div id="cfg-models-status" class="my-3 row"></div>
-    </div>
-
-    <div class="settings-section">
-      <h4><span>Gemini <span class="mf-help" title="One key, shared by every Gemini option below -- each stays hidden until this is saved and working. Get a key at aistudio.google.com/apikey (image generation needs billing linked to the key's project; text generation does not). Stored encrypted.">?</span></span><span id="gemini-h4-badge"></span></h4>
-      <div id="gemini-key-status" class="field-status">checking...</div>
-      <div id="gemini-key-input-section">
-        <label>API key <input type="password" id="gemini-key-input" placeholder="AIza..." autocomplete="off"></label>
-      </div>
-      <div class="row">
-        <button type="button" id="gemini-key-save-btn" onclick="saveGeminiKey()">Save (encrypted)</button>
-        <button type="button" onclick="testGeminiKey()">Test</button>
-        <button type="button" id="gemini-key-remove-btn" onclick="clearGeminiKey()">Remove</button>
-        <button type="button" id="gemini-refresh-models-btn" style="display:none" onclick="refreshAllGeminiModels()">Refresh models</button>
-        <span id="gemini-models-status" class="muted"></span>
-      </div>
-      <div class="gap-9 mt-6 items-center row">
-        <label class="gap-4 w-auto row">
-          <input type="checkbox" id="cfg-gemini-pay-guard-enabled" ${config.gemini_pay_guard_enabled ? 'checked' : ''} class="w-auto" onchange="autoSaveField(this,'gemini_pay_guard_enabled','checkbox')">
-          Pay guard <span class="mf-help" title="Optional spend limit -- blocks further Gemini calls once this month's count reaches the limit below (falls back to local generation).">?</span>
-        </label>
-        <label class="w-auto">Monthly call limit
-          <input type="number" id="cfg-gemini-pay-guard-limit" value="${esc(config.gemini_pay_guard_monthly_limit)}" min="1" class="w-6r" onchange="autoSaveField(this,'gemini_pay_guard_monthly_limit','int')">
-          <span class="mf-help" title="Image generations allowed per month before the guard blocks further calls.">?</span>
-        </label>
-      </div>
-      <div id="gemini-usage-count" class="mt-2 muted"></div>
-    </div>
-
-    <div class="settings-section">
-      <h4><span>YouTube credentials <span class="mf-help" title="OAuth client from Google Cloud Console, shared across projects. Stored encrypted. See help.html for setup.">?</span></span><span id="youtube-h4-badge"></span></h4>
-      <div id="yt-client-secret-status" class="field-status">checking...</div>
-      <label>Load the client_secret.json file Google gave you
-        <input type="file" id="yt-client-secret-file" accept=".json,application/json" onchange="loadYoutubeClientSecretFile(this)"></label>
-      <div id="yt-client-secret-loaded" class="muted" style="margin:-0.2rem 0 0.4rem"></div>
-      <div class="row">
-        <button type="button" id="yt-client-secret-save-btn" onclick="saveYoutubeClientSecret()">Save (encrypted)</button>
-        <button type="button" onclick="clearYoutubeClientSecret()">Remove</button>
-      </div>
-    </div>
-
-    <div class="settings-section">
-      <h4><span>Creative model <span class="mf-help" title="Writes each video's title, premise, and prompts, and also powers Concept research (Manage tab's 'Research & add ideas'). Gemini option available once authenticated above.">?</span></span></h4>
-      <div class="items-end row">
-        <label class="flex-12r">Backend
-          <select id="cfg-creative-backend" onchange="updateCreativeBackendUI(); autoSaveField(this,'creative_backend')" class="w-full">
-            <option value="ollama" ${config.creative_backend !== 'gemini' ? 'selected' : ''}>Ollama (local)</option>
-            <option value="gemini" ${config.creative_backend === 'gemini' ? 'selected' : ''}>Gemini</option>
-          </select>
-        </label>
-        <div id="creative-backend-ollama" class="flex-10r">
-          <label>Model ${modelOption('cfg-creative-model', config.creative_model, 'width:100%', 'creative_model')}</label>
+    <section class="cp-card st-group" aria-labelledby="st-g-conn">
+      <h3 class="cp-h" id="st-g-conn">Connections</h3>
+      ${stRow('comfyui', 'ComfyUI', `<span id="comfyui-h4-badge" hidden></span>
+        ${stLabel('cfg-comfyui-url', 'Address', 'comfyui')}
+        <div class="st-inline"><input id="cfg-comfyui-url" inputmode="url" autocomplete="off" value="${esc(config.comfyui_url)}" onchange="autoSaveField(this,'comfyui_url')">${button('Check', 'checkComfyuiStatus()')}</div>
+        <p class="st-detail" id="st-detail-comfyui" hidden></p>
+        <div id="comfyui-download-wrap"></div>
+        <div id="cfg-models-status" class="st-files"></div>
+        <p class="cp-help">An address outside your network gets your prompts and pictures.</p>
+        ${stHelpLink('setup-comfyui', 'connect ComfyUI')}`, true)}
+      ${stRow('ollama', 'Ollama', `<span id="ollama-h4-badge" hidden></span>
+        ${stLabel('cfg-ollama-url', 'Address', 'ollama')}
+        <div class="st-inline"><input id="cfg-ollama-url" inputmode="url" autocomplete="off" value="${esc(config.ollama_url)}" onchange="autoSaveField(this,'ollama_url')">${button('Check', 'checkOllamaStatus()')}</div>
+        <p class="st-detail" id="st-detail-ollama" hidden></p>
+        <div id="ollama-download-wrap"></div>
+        <p id="settings-models-status" class="cp-help"></p>
+        <p class="cp-help">An address outside your network gets your prompts and pictures.</p>`, true)}
+      ${stRow('gemini', 'Gemini', `<span id="gemini-h4-badge" hidden></span>
+        ${stSwitch('st-gemini-on', 'Use Gemini', true, 'toggleGeminiEnabled(this.checked)', 'gemini', ' id="st-gemini-on-row" hidden')}
+        <p id="gemini-key-status" class="st-line">Checking...</p>
+        <p class="st-detail" id="st-detail-gemini" hidden></p>
+        <div id="gemini-key-input-section" class="cp-field">
+          <label class="cp-label" for="gemini-key-input">API key</label>
+          <input type="password" id="gemini-key-input" placeholder="AIza..." autocomplete="off"></div>
+        <div class="st-buttons">
+          ${button('Save key', 'saveGeminiKey()', ' id="gemini-key-save-btn" class="btn-primary"')}
+          ${button('Test', 'testGeminiKey()')}
+          ${button('Replace key', 'stReplaceGeminiKey()', ' id="gemini-key-replace-btn"')}
+          ${button('Remove', 'clearGeminiKey()', ' id="gemini-key-remove-btn" class="st-danger"')}
         </div>
-        <div id="creative-backend-gemini" style="display:none; flex:1 1 10rem">
-          <label>Gemini text model ${modelOption('cfg-gemini-text-model', config.gemini_text_model, 'width:100%', 'gemini_text_model')}</label>
+        <p id="gemini-models-status" class="cp-help"></p>
+        ${stSwitch('cfg-gemini-pay-guard-enabled', 'Spend limit', config.gemini_pay_guard_enabled, "autoSaveField(this,'gemini_pay_guard_enabled','checkbox')", 'limit')}
+        <div class="st-inline-num"><input type="number" id="cfg-gemini-pay-guard-limit" min="1" aria-label="Gemini pictures a month" value="${esc(config.gemini_pay_guard_monthly_limit)}" onchange="autoSaveField(this,'gemini_pay_guard_monthly_limit','int')"><span>pictures a month</span></div>
+        <p id="gemini-usage-count" class="cp-help"></p>
+        ${stHelpLink('setup-gemini', 'get a Gemini key')}`, true)}
+      ${stRow('youtube', 'YouTube app file', `<span id="youtube-h4-badge" hidden></span>
+        <div class="cp-label-row"><p id="yt-client-secret-status" class="st-line">Checking...</p>${stQ('youtube', 'the YouTube app file')}</div>${stTip('youtube')}
+        <p class="st-detail" id="st-detail-youtube" hidden></p>
+        <div class="st-buttons">
+          <label class="st-file-btn"><span id="st-yt-file-label">Choose the file</span><input type="file" id="yt-client-secret-file" accept=".json,application/json" onchange="loadYoutubeClientSecretFile(this)"></label>
+          ${button('Save', 'saveYoutubeClientSecret()', ' id="yt-client-secret-save-btn"')}
+          ${button('Remove', 'clearYoutubeClientSecret()', ' id="yt-client-secret-remove-btn" class="st-danger"')}
         </div>
-      </div>
-      <div class="gap-9 mt-4 items-center row">
-        <label class="gap-4 w-auto row">
-          <input type="checkbox" id="cfg-lock-creative-model" ${config.lock_creative_model ? 'checked' : ''} class="w-auto" onchange="autoSaveField(this,'lock_creative_model','checkbox')">
-          Lock chat to this model <span class="mf-help" title="Locks chat to this model, hiding the per-message picker.">?</span>
-        </label>
-      </div>
-      <div class="flex flex-col gap-5 mt-4">
-        <label class="gap-4 w-auto row">
-          <input type="checkbox" id="cfg-spec-trend-mode" ${config.spec_trend_mode_enabled ? 'checked' : ''} class="w-auto" onchange="autoSaveField(this,'spec_trend_mode_enabled','checkbox'); updateSpecTrendUI();">
-          Use performance trends when writing content <span class="mf-help" title="When on, every AI-composed manage-table row (blank fields via Auto-generate missing content, and the CLI's own generation) quietly checks this project's own YouTube Analytics for top-performing titles/tags and uses that as style/word-choice signal -- it never changes or overrides the row's own concept (title/premise), only informs tone in whatever's already being written. Safe to leave on permanently: if this project has no analytics data yet, generation proceeds completely normally with no error and no trend context.">?</span>
-        </label>
-        <label class="row" id="cfg-spec-trend-excerpts-row" style="gap:0.4rem; width:auto; ${config.spec_trend_mode_enabled ? '' : 'display:none'}">
-          <input type="checkbox" id="cfg-spec-trend-excerpts" ${config.spec_trend_include_script_excerpts ? 'checked' : ''} class="w-auto" onchange="autoSaveField(this,'spec_trend_include_script_excerpts','checkbox')">
-          Include local script excerpts <span class="mf-help" title="Off (default): top performers are described by title/tags only. On: also pulls each top performer's real premise and an excerpt of its actual rendered script, when that video's render folder is still on disk -- richer signal, but reads more local files per generation.">?</span>
-        </label>
-      </div>
-    </div>
+        <p id="yt-client-secret-loaded" class="cp-help"></p>
+        ${stHelpLink('setup-youtube', 'get the file from Google')}`, true)}
+    </section>
 
-    <div class="settings-section">
-      <h4><span>Vision QC <span class="mf-help" title="Reviews generated images before the full render. Gemini option available once authenticated above.">?</span></span></h4>
-      <div class="items-end row">
-        <label class="flex-12r">Backend
-          <select id="cfg-vision-backend" onchange="updateVisionBackendUI(); autoSaveField(this,'vision_backend')" class="w-full">
-            <option value="ollama" ${config.vision_backend !== 'gemini' ? 'selected' : ''}>Ollama (local)</option>
-            <option value="gemini" ${config.vision_backend === 'gemini' ? 'selected' : ''}>Gemini</option>
-          </select>
-        </label>
-        <div id="vision-backend-ollama" class="flex-10r">
-          <label>Model ${modelOption('cfg-vision-model', config.vision_model, 'width:100%', 'vision_model')}</label>
+    <section class="cp-card st-group" aria-labelledby="st-g-ai">
+      <h3 class="cp-h" id="st-g-ai">AI</h3>
+      ${stRow('writing', 'Writing', `
+        <div class="cp-label-row"><span class="cp-label" id="st-l-writing">Written by</span>${stQ('writing', 'Writing')}</div>${stTip('writing')}
+        ${backendSelect('cfg-creative-backend', config.creative_backend, "updateCreativeBackendUI(); autoSaveField(this,'creative_backend')")}
+        ${stSeg('cfg-creative-backend', 'st-l-writing')}
+        <div id="creative-backend-ollama" class="cp-field"><label class="cp-label" for="cfg-creative-model">Model</label>${modelOption('cfg-creative-model', config.creative_model, 'creative_model')}</div>
+        <div id="creative-backend-gemini" class="cp-field" style="display:none"><label class="cp-label" for="cfg-gemini-text-model">Model</label>${modelOption('cfg-gemini-text-model', config.gemini_text_model, 'gemini_text_model')}</div>
+        ${stSwitch('cfg-lock-creative-model', 'Chat uses this model', config.lock_creative_model, "autoSaveField(this,'lock_creative_model','checkbox')", 'lock')}
+        ${stSwitch('cfg-spec-trend-mode', 'Learn from top videos', config.spec_trend_mode_enabled, "autoSaveField(this,'spec_trend_mode_enabled','checkbox'); updateSpecTrendUI();", 'trend')}
+        <div id="cfg-spec-trend-excerpts-row" class="st-sub"${config.spec_trend_mode_enabled ? '' : ' style="display:none"'}>
+          ${stSwitch('cfg-spec-trend-excerpts', 'Include their scripts', config.spec_trend_include_script_excerpts, "autoSaveField(this,'spec_trend_include_script_excerpts','checkbox')", 'excerpts')}</div>`)}
+      ${stRow('vision', 'Picture check', `
+        <div class="cp-label-row"><span class="cp-label" id="st-l-vision">Checked by</span>${stQ('vision', 'Picture check')}</div>${stTip('vision')}
+        ${backendSelect('cfg-vision-backend', config.vision_backend, "updateVisionBackendUI(); autoSaveField(this,'vision_backend')")}
+        ${stSeg('cfg-vision-backend', 'st-l-vision')}
+        <div id="vision-backend-ollama" class="cp-field"><label class="cp-label" for="cfg-vision-model">Model</label>${modelOption('cfg-vision-model', config.vision_model, 'vision_model')}</div>
+        <div id="vision-backend-gemini" class="cp-field" style="display:none"><label class="cp-label" for="cfg-gemini-vision-model">Model</label>${modelOption('cfg-gemini-vision-model', config.gemini_vision_model, 'gemini_vision_model')}</div>
+        <p id="vision-backend-gemini-note" class="cp-help" style="display:none">Pick a model that can see pictures.</p>`)}
+      ${stRow('pictures', 'Pictures', `
+        ${stLabel('cfg-kf-backend', 'Drawn by', 'pictures')}
+        <select id="cfg-kf-backend" onchange="autoSaveField(this,'kf_backend'); updateGeminiOptionsVisibility();">
+          ${kfOption('all_local', 'All local · free')}${kfOption('all_gemini', 'All by Gemini · billed per picture')}
+          ${kfOption('first_local_rest_gemini', 'First local, the rest by Gemini')}${kfOption('first_gemini_rest_local', 'First by Gemini, the rest local')}
+        </select>
+        <div id="kf-gemini-model-wrap" class="cp-field" style="display:none"><label class="cp-label" for="cfg-gemini-model">Gemini model</label>${modelOption('cfg-gemini-model', config.gemini_model, 'gemini_model')}</div>
+        <p class="cp-help" id="st-kf-needs-key" hidden>Gemini choices show once a Gemini key works.</p>`)}
+    </section>
+
+    <section class="cp-card st-group" aria-labelledby="st-g-vid">
+      <h3 class="cp-h" id="st-g-vid">Videos</h3>
+      ${stRow('workflows', 'Workflows', `
+        <div class="cp-label-row"><p class="st-line">The ComfyUI graph each kind of video is rendered with.</p>${stQ('workflows', 'Workflows')}</div>${stTip('workflows')}
+        <div id="workflow-files-section" class="muted">loading...</div>`)}
+      ${stRow('reserve', 'Earlier videos kept', `
+        <div class="st-inline-num"><input id="cfg-reserve-limit" type="number" min="0" max="20" aria-label="Earlier videos kept per Tale" value="${esc(config.reserve_limit)}" onchange="autoSaveField(this,'reserve_limit','int')"><span>per Tale</span></div>
+        <p class="cp-help">A re-render keeps the old video, so you can go back to it. 0 keeps none.</p>`)}
+      ${stRow('gpu', 'Wait for the GPU', `
+        <div class="st-inline-num"><input id="cfg-stop-timeout" type="number" min="1" aria-label="Seconds to wait for the GPU" value="${esc(config.graceful_stop_timeout_s)}" onchange="autoSaveField(this,'graceful_stop_timeout_s','int')"><span>seconds</span></div>
+        <p class="cp-help">Before each render, Ollama and ComfyUI are asked to free the GPU. The render waits up to this long.</p>`)}
+    </section>
+
+    <section class="cp-card st-group" aria-labelledby="st-g-tool">
+      <h3 class="cp-h" id="st-g-tool">This tool</h3>
+      ${stRow('theme', 'Colour', `
+        <div class="st-themes" role="group" aria-label="Colour">
+          ${ST_THEMES.map(([v, name, color]) => `<button type="button" data-st-theme="${v}" aria-pressed="${v === theme}"><span class="st-swatch" style="background:${color}" aria-hidden="true"></span>${name}</button>`).join('')}
         </div>
-        <div id="vision-backend-gemini" style="display:none; flex:1 1 10rem">
-          <label>Gemini vision model ${modelOption('cfg-gemini-vision-model', config.gemini_vision_model, 'width:100%', 'gemini_vision_model')}</label>
-        </div>
+        <p class="cp-help">Light or dark follows this device's setting.</p>`)}
+      ${stRow('folder', 'Projects folder', `
+        <input id="cfg-projects-root" aria-label="Projects folder" value="${esc(config.projects_root)}" placeholder="Next to the tool (${esc(config.pipeline_dir_parent || '')})" onchange="autoSaveField(this,'projects_root')">
+        <p class="cp-help">Where new projects are made. Changing it doesn't move the ones you have.</p>`)}
+      <div class="st-reset">
+        ${button('Reset settings', 'resetSettingsToDefaults()', ' class="st-danger"')}
+        <p class="cp-help">Back to the defaults. The Gemini key and the YouTube file stay.</p>
       </div>
-      <div id="vision-backend-gemini-note" class="muted" style="margin-top:0.3rem; display:none">Model is independent of Creative writing's own Gemini model -- pick a genuinely vision-capable one.</div>
-    </div>
+    </section>`;
+}
 
-    <div class="settings-section">
-      <h4><span>Keyframe image generation <span class="mf-help" title="Where a number's keyframe images come from. All local (default): local only, unless that number's own 'Online photo' toggle (Manage table) uses Gemini. All Gemini: every frame via Gemini. The two 'First X, rest Y' options split first frame vs. middle/last between local and Gemini. Gemini options need authentication above.">?</span></span></h4>
-      <div class="items-end row">
-        <label class="flex-12r">Backend
-          <select id="cfg-kf-backend" class="w-full" onchange="autoSaveField(this,'kf_backend'); updateGeminiOptionsVisibility();">
-            <option value="all_local" ${!['all_gemini','first_local_rest_gemini','first_gemini_rest_local'].includes(config.kf_backend) ? 'selected' : ''}>All local (cheapest)</option>
-            <option value="all_gemini" ${config.kf_backend === 'all_gemini' ? 'selected' : ''}>All Gemini (pay-per-image)</option>
-            <option value="first_local_rest_gemini" ${config.kf_backend === 'first_local_rest_gemini' ? 'selected' : ''}>First local, Gemini middle/last</option>
-            <option value="first_gemini_rest_local" ${config.kf_backend === 'first_gemini_rest_local' ? 'selected' : ''}>First Gemini, rest local</option>
-          </select>
-        </label>
-        <div id="kf-gemini-model-wrap" style="flex:1 1 10rem; display:none">
-          <label>Gemini image model <span class="mf-help" title="Select a Gemini model to use for image generation.">?</span>
-            ${modelOption('cfg-gemini-model', config.gemini_model, 'width:100%', 'gemini_model')}</label>
-        </div>
-      </div>
-    </div>
+// What each connection row says, from its pill (ok, warn, bad, or still
+// checking) and the counts the checks leave in state. warn is a part that
+// is optional and not set up, or not needed while another part covers it;
+// only bad counts as a problem in the status card.
+function stPill(id) {
+  const pill = document.getElementById(id)?.firstElementChild;
+  if (!pill) return { s: 'checking' };
+  const detail = pill.getAttribute('title') || '';
+  if (pill.classList.contains('badge-ok')) return { s: 'ok', detail };
+  if (pill.classList.contains('badge-warn')) return { s: 'warn', detail };
+  if (pill.classList.contains('badge-danger')) return { s: 'bad', detail };
+  return { s: 'checking' };
+}
+function stConnection(key) {
+  const checking = { state: 'checking', summary: 'Checking...' };
+  if (key === 'comfyui') {
+    const p = stPill('comfyui-h4-badge'), files = state.stModelFiles;
+    if (p.s === 'checking') return checking;
+    if (p.s !== 'ok') return { state: 'bad', summary: 'Not answering', title: 'ComfyUI not answering', detail: p.detail };
+    if (files && files.missing) return { state: 'bad', summary: `${files.missing} of ${files.total} model files missing`, title: 'ComfyUI is missing model files' };
+    return { state: 'ok', summary: files ? `Answering · all ${files.total} model files` : 'Answering' };
+  }
+  if (key === 'ollama') {
+    const p = stPill('ollama-h4-badge'), n = state.stOllamaModels;
+    if (p.s === 'checking') return checking;
+    if (p.s === 'ok') return { state: 'ok', summary: n ? `Answering · ${n} models` : 'Answering' };
+    if (p.s === 'warn') return { state: 'warn', summary: 'Not answering · Gemini can stand in', detail: p.detail };
+    return { state: 'bad', summary: 'Not answering', title: 'Ollama not answering', detail: p.detail };
+  }
+  if (key === 'gemini') {
+    const p = stPill('gemini-h4-badge'), k = state.stGeminiKey;
+    if (!k) return checking;
+    const off = p.s === 'bad' ? 'bad' : 'warn';
+    if (!k.present) return { state: off, summary: 'No key saved', title: 'No AI to write with', detail: p.detail };
+    if (k.decryptable === false) return { state: off, summary: "Key can't be read here", title: "The Gemini key can't be read", detail: p.detail };
+    if (!k.enabled) return { state: off, summary: 'Off · key kept', title: 'No AI to write with', detail: p.detail };
+    if (p.s === 'checking') return checking;
+    if (p.s === 'ok') return { state: 'ok', summary: `Key works · ${k.usage || 0} pictures this month` };
+    return { state: 'bad', summary: 'Key not working', title: 'The Gemini key is not working', detail: p.detail };
+  }
+  const p = stPill('youtube-h4-badge');
+  if (!state.stYoutubeLoaded) return checking;
+  if (!youtubeClientSecretPresent) return { state: 'warn', summary: 'No file saved', detail: p.detail };
+  if (p.s === 'checking') return checking;
+  if (p.s === 'ok') return { state: 'ok', summary: 'Saved · used by every project' };
+  return { state: 'bad', summary: 'Not working', title: 'The YouTube app file is not working', detail: p.detail };
+}
 
-    <div class="settings-section">
-      <h4><span>VRAM guard <span class="mf-help" title="Frees GPU VRAM before each render, via Ollama/ComfyUI's own APIs -- works whether they're local or remote.">?</span></span></h4>
-      <label>Graceful stop timeout (s) <input id="cfg-stop-timeout" type="number" value="${esc(config.graceful_stop_timeout_s)}" class="w-6r" onchange="autoSaveField(this,'graceful_stop_timeout_s','int')"></label>
-    </div>
+// The card at the top: what needs fixing first, else that all is well.
+function stStatusCard(rows, checkedAt) {
+  const bad = Object.entries(rows).filter(([, c]) => c.state === 'bad');
+  if (bad.length === 1) return { state: 'bad', title: bad[0][1].title, line: bad[0][1].detail || 'Open its row below to fix it.', first: bad[0][0] };
+  if (bad.length) return { state: 'bad', title: `${bad.length} connections need you`, line: `${bad.map(([k]) => ST_NAMES[k]).join(', ')}. Open each row below.`, first: bad[0][0] };
+  if (Object.values(rows).some(c => c.state === 'checking')) return { state: 'checking', title: 'Checking connections...', line: '' };
+  return { state: 'ok', title: 'All connected',
+           line: checkedAt ? `Checked at ${checkedAt.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })}` : '' };
+}
 
-    <div class="settings-section">
-      <h4><span>Reserve <span class="mf-help" title="When a re-render replaces a video, the old one can be kept and restored later (on the Tale's page, Reserve under its video). This is how many each Tale keeps before the oldest is removed. 0 turns it off.">?</span></span></h4>
-      <label>Earlier videos kept per Tale <input id="cfg-reserve-limit" type="number" min="0" max="20" value="${esc(config.reserve_limit)}" class="w-6r" onchange="autoSaveField(this,'reserve_limit','int')"></label>
-    </div>
+function stSetText(id, text) {
+  const el = typeof id === 'string' ? document.getElementById(id) : id;
+  if (el && el.textContent !== text) el.textContent = text;
+}
 
-    <div class="settings-section">
-      <h4><span>Workflow files <span class="mf-help" title="Custom ComfyUI graphs per type (t2v/i2v/fml). Upload one below -- filename must start with 'workflow_api_' and contain the type. New files need a test render before they can be selected.">?</span></span></h4>
-      <div id="workflow-files-section" class="muted">loading...</div>
-    </div>
+function stSyncSegments() {
+  document.querySelectorAll('#settings-card-body [data-st-seg]').forEach(seg => {
+    const sel = document.getElementById(seg.dataset.stSeg);
+    if (!sel) return;
+    seg.querySelectorAll('[data-st-val]').forEach(b => {
+      const opt = sel.querySelector(`option[value="${b.dataset.stVal}"]`);
+      const off = !opt || opt.style.display === 'none';
+      if (b.disabled !== off) b.disabled = off;
+      const label = b.dataset.stVal === 'gemini' ? (off ? 'Gemini · add a key' : 'Gemini · billed') : 'Ollama · free';
+      stSetText(b, label);
+      const pressed = String(sel.value === b.dataset.stVal);
+      if (b.getAttribute('aria-pressed') !== pressed) b.setAttribute('aria-pressed', pressed);
+    });
+  });
+}
 
-    <div class="settings-section">
-      <h4><span>Dependencies &amp; connections <span class="mf-help" title="Checks Ollama/ComfyUI/Gemini/YouTube connectivity in one click.">?</span></span></h4>
-      <button type="button" onclick="testAllConnections()">Test all connections</button>
-      <div id="settings-deps-status"></div>
-    </div>
+function stSelectedText(id) {
+  const sel = document.getElementById(id);
+  return sel && sel.value ? sel.value : 'no model set';
+}
 
-    <div class="mt-4 row">
-      <button class="btn-primary" onclick="closeSettings()">Close</button>
-      <button onclick="resetSettingsToDefaults()">Load defaults</button>
-    </div>`;
+let stSyncQueued = false;
+function stSyncSoon() {
+  if (stSyncQueued) return;
+  stSyncQueued = true;
+  setTimeout(() => { stSyncQueued = false; stSync(); }, 30);
+}
+
+let stUserTouched = false, stAutoOpened = false, stOpener = null;
+
+function stSync() {
+  const body = document.getElementById('settings-card-body');
+  if (!body || !body.querySelector('.st-row')) return;
+  const rows = {};
+  for (const key of ['comfyui', 'ollama', 'gemini', 'youtube']) {
+    const c = rows[key] = stConnection(key);
+    const row = document.getElementById(`st-row-${key}`);
+    if (row && row.dataset.state !== c.state) row.dataset.state = c.state;
+    stSetText(`st-sum-${key}`, c.summary);
+    const detail = document.getElementById(`st-detail-${key}`);
+    const show = c.state !== 'ok' && c.state !== 'checking' && !!c.detail;
+    if (detail) { if (detail.hidden === show) detail.hidden = !show; stSetText(detail, show ? c.detail : ''); }
+  }
+  if (!Object.values(rows).some(c => c.state === 'checking') && !state.stCheckedAt) state.stCheckedAt = new Date();
+  const card = stStatusCard(rows, state.stCheckedAt);
+  const cardEl = document.getElementById('st-status');
+  if (cardEl && cardEl.dataset.state !== card.state) cardEl.dataset.state = card.state;
+  stSetText('st-status-title', card.title);
+  stSetText('st-status-line', card.line);
+  // Opened at what is broken, once per opening and once every check is
+  // back (Gemini counts as broken only while Ollama is unknown or down),
+  // unless a row was tapped first: the app opens Settings by itself when
+  // something it needs is down.
+  const settled = !Object.values(rows).some(c => c.state === 'checking');
+  if (card.first && settled && !stUserTouched && !stAutoOpened) {
+    stAutoOpened = true;
+    const row = document.getElementById(`st-row-${card.first}`);
+    if (row && !row.open) row.open = true;
+  }
+
+  const backendLine = (backendId, ollamaModel, geminiModel) => {
+    const sel = document.getElementById(backendId);
+    return sel && sel.value === 'gemini' ? `Gemini · ${stSelectedText(geminiModel)}` : `Ollama · ${stSelectedText(ollamaModel)}`;
+  };
+  stSetText('st-sum-writing', backendLine('cfg-creative-backend', 'cfg-creative-model', 'cfg-gemini-text-model'));
+  stSetText('st-sum-vision', backendLine('cfg-vision-backend', 'cfg-vision-model', 'cfg-gemini-vision-model'));
+  const kf = document.getElementById('cfg-kf-backend');
+  stSetText('st-sum-pictures', ST_KF_SHORT[kf && kf.value] || 'All local');
+  const needsKey = document.getElementById('st-kf-needs-key');
+  if (needsKey && needsKey.hidden !== !!state.geminiEnabled) needsKey.hidden = !!state.geminiEnabled;
+  const custom = workflowFilesData ? ['t2v', 'i2v', 'fml'].filter(t => (workflowFilesData.active || {})[t]).length : 0;
+  stSetText('st-sum-workflows', !workflowFilesData ? 'Checking...' : custom ? `${custom} of your own, ${3 - custom} built-in` : 'The 3 built-in ones');
+  const reserve = parseInt((document.getElementById('cfg-reserve-limit') || {}).value, 10) || 0;
+  stSetText('st-sum-reserve', reserve ? `${reserve} per Tale` : 'None, turned off');
+  stSetText('st-sum-gpu', `Up to ${(document.getElementById('cfg-stop-timeout') || {}).value || 0} seconds`);
+  const theme = localStorage.getItem('theme') || 'ocean';
+  stSetText('st-sum-theme', `${(ST_THEMES.find(t => t[0] === theme) || ST_THEMES[0])[1]} · this device only`);
+  body.querySelectorAll('[data-st-theme]').forEach(b => {
+    const on = String(b.dataset.stTheme === theme);
+    if (b.getAttribute('aria-pressed') !== on) b.setAttribute('aria-pressed', on);
+  });
+  stSetText('st-sum-folder', (document.getElementById('cfg-projects-root') || {}).value || 'Next to the tool');
+  stSetText('st-yt-file-label', youtubeClientSecretPresent ? 'Replace the file' : 'Choose the file');
+  const ytRemove = document.getElementById('yt-client-secret-remove-btn');
+  if (ytRemove && ytRemove.hidden !== !youtubeClientSecretPresent) ytRemove.hidden = !youtubeClientSecretPresent;
+  stSyncSegments();
+}
+
+// Wired once: the body is kept and only its contents change, on each opening.
+function stInit() {
+  const body = document.getElementById('settings-card-body');
+  if (!body || body.dataset.stInit) return;
+  body.dataset.stInit = '1';
+  new MutationObserver(stSyncSoon).observe(body, { subtree: true, childList: true, attributes: true, characterData: true });
+  body.addEventListener('change', stSyncSoon);
+  body.addEventListener('input', stSyncSoon);
+  // One row open at a time. toggle does not bubble, so it is caught on the way down.
+  body.addEventListener('toggle', (ev) => {
+    const row = ev.target;
+    if (!row.matches || !row.matches('details.st-row') || !row.open) return;
+    body.querySelectorAll('details.st-row[open]').forEach(other => { if (other !== row) other.open = false; });
+    if (stUserTouched) row.scrollIntoView({ block: 'nearest' });
+  }, true);
+  body.addEventListener('click', (ev) => {
+    if (ev.target.closest('summary')) stUserTouched = true;
+    const tip = ev.target.closest('[data-st="tip"]');
+    if (tip) { stToggleTip(tip); return; }
+    const seg = ev.target.closest('[data-st-val]');
+    if (seg && !seg.disabled) {
+      const sel = document.getElementById(seg.closest('[data-st-seg]').dataset.stSeg);
+      if (sel && sel.value !== seg.dataset.stVal) { sel.value = seg.dataset.stVal; sel.dispatchEvent(new Event('change', { bubbles: true })); }
+      stSyncSegments();
+      return;
+    }
+    const swatch = ev.target.closest('[data-st-theme]');
+    if (swatch) { setTheme(swatch.dataset.stTheme); stSync(); return; }
+    const help = ev.target.closest('[data-st-help]');
+    if (help) { ev.preventDefault(); closeSettings(); openHelp(help.dataset.stHelp); }
+  });
+}
+
+function stToggleTip(btn) {
+  const tip = document.getElementById(btn.getAttribute('aria-controls'));
+  const show = !!tip && tip.hidden;
+  document.querySelectorAll('#settings-card-body .cp-tip').forEach(t => { t.hidden = true; });
+  document.querySelectorAll('#settings-card-body .cp-q').forEach(q => q.setAttribute('aria-expanded', 'false'));
+  if (show) { tip.hidden = false; btn.setAttribute('aria-expanded', 'true'); }
+}
+
+function stCheckAll() {
+  state.stCheckedAt = null;
+  state.stModelFiles = null;
+  loadInlineDepsStatus();
+  loadGeminiKeyStatus();
+  loadYoutubeClientSecretStatus();
+  stSyncSoon();
+}
+
+function stReplaceGeminiKey() {
+  setGeminiKeyInputVisible(true);
+  const input = document.getElementById('gemini-key-input');
+  if (input) input.focus();
 }
 
 // Workflow files -- lets Settings point a type (t2v/i2v/fml) at any
@@ -4505,10 +4698,9 @@ async function loadWorkflowFilesSection() {
 function renderWorkflowFilesSection() {
   const el = document.getElementById('workflow-files-section');
   if (!el || !workflowFilesData) return;
-  const typeLabels = {t2v: 'Text to video (t2v)', i2v: 'Image to video (i2v)', fml: 'First/middle/last (fml)'};
-  el.innerHTML = workflowFileUploadHtml() +
-    ['t2v', 'i2v', 'fml'].map(type => workflowFilesTypeRowHtml(type, typeLabels[type])).join('') +
-    uploadedWorkflowFilesListHtml();
+  const typeLabels = {t2v: 'Text to video', i2v: 'Picture to video', fml: '3 pictures to video'};
+  el.innerHTML = ['t2v', 'i2v', 'fml'].map(type => workflowFilesTypeRowHtml(type, typeLabels[type])).join('') +
+    workflowFileUploadHtml() + uploadedWorkflowFilesListHtml();
 }
 
 // Uploading through the browser is the only way to add a custom
@@ -4517,10 +4709,8 @@ function renderWorkflowFilesSection() {
 // _pipeline folder" simply isn't possible there.
 function workflowFileUploadHtml() {
   return `
-    <div class="mb-5 row">
-      <input type="file" id="workflow-file-upload-input" accept=".json,application/json" onchange="uploadWorkflowFile(this)">
-    </div>
-    <div id="workflow-file-upload-result" class="mb-5 muted"></div>`;
+    <div class="st-buttons"><label class="st-file-btn">Add a workflow file<input type="file" id="workflow-file-upload-input" accept=".json,application/json" onchange="uploadWorkflowFile(this)"></label></div>
+    <div id="workflow-file-upload-result" class="cp-help"></div>`;
 }
 
 async function uploadWorkflowFile(input) {
@@ -4591,7 +4781,7 @@ function workflowFilesTypeRowHtml(type, label) {
   const files = (data.buckets[type] || []).filter(f => f !== builtin);
   const active = data.active[type] || '';
   const pending = workflowFilesPending[type];
-  const options = [`<option value="" ${active === '' ? 'selected' : ''}>${esc(builtin)} (built-in default)</option>`]
+  const options = [`<option value="" ${active === '' ? 'selected' : ''}>Built-in (${esc(builtin)})</option>`]
     .concat(files.map(f => {
       const isConfirmed = f in data.confirmed;
       const tag = isConfirmed ? '' : ' (needs test)';
@@ -4603,11 +4793,11 @@ function workflowFilesTypeRowHtml(type, label) {
   // to need its own always-visible line.
   let extra = '';
   return `
-    <div class="my-5">
-      <label>${esc(label)}</label>
-      <div class="row">
-        <select id="workflow-file-select-${type}" class="flex-1 w-auto" onchange="onWorkflowFileSelect('${type}', this.value)">${options.join('')}</select>
-        <button type="button" onclick="manualTestWorkflowFile('${type}')" title="Re-run detection and a real test render for whichever file is currently selected above, even if it's already confirmed/active.">Test</button>
+    <div class="cp-field">
+      <label class="cp-label" for="workflow-file-select-${type}">${esc(label)}</label>
+      <div class="st-inline">
+        <select id="workflow-file-select-${type}" onchange="onWorkflowFileSelect('${type}', this.value)">${options.join('')}</select>
+        <button type="button" onclick="manualTestWorkflowFile('${type}')" aria-label="Test ${esc(label)}: a real test render with the file chosen">Test</button>
       </div>
       <div id="workflow-file-flow-${type}">${pending ? workflowFilesFlowHtml(type) : ''}</div>
       ${extra}
@@ -4819,26 +5009,6 @@ async function confirmWorkflowFile(type, accept) {
 // /api/test-all-connections already returns every dependency row PLUS
 // Gemini/YouTube, so one button/section covers both instead of two
 // separate checks a user had to run and cross-reference.
-async function testAllConnections() {
-  const el = document.getElementById('settings-deps-status');
-  // No single fixed bound here (Gemini/YouTube's own live API calls run
-  // on top of the ~6s-bounded Ollama/ComfyUI check), so no countdown
-  // number -- just the spinner, which is still enough to show this
-  // isn't frozen.
-  el.innerHTML = `<div class="muted">${checkingPillHtml()}</div>`;
-  try {
-    const data = await api('GET', '/api/test-all-connections');
-    el.innerHTML = data.results.map(r => {
-      const badge = r.skipped
-        ? '<span class="badge badge-warn">SKIPPED</span>'
-        : (r.ok ? '<span class="badge badge-ok">OK</span>' : '<span class="badge badge-danger">FAILED</span>');
-      return `<div class="my-2">${badge} <strong>${esc(r.name)}</strong> -- ${esc(r.detail)}</div>`;
-    }).join('');
-  } catch (e) {
-    el.innerHTML = `<pre>ERROR: ${e.message}</pre>`;
-  }
-}
-
 async function refreshOllamaModels() {
   const url = document.getElementById('cfg-ollama-url').value.trim();
   const status = document.getElementById('settings-models-status');
@@ -4846,8 +5016,10 @@ async function refreshOllamaModels() {
   status.innerHTML = checkingPillHtml(6);
   try {
     const data = await api('GET', `/api/config/ollama-models?url=${encodeURIComponent(url)}`);
-    if (!data.ok) { status.textContent = `Could not reach Ollama at that URL: ${data.error}`; return; }
-    status.textContent = `${data.models.length} model(s) found.`;
+    // The row's own red box already says Ollama isn't answering, and why.
+    if (!data.ok) { state.stOllamaModels = null; status.textContent = ''; return; }
+    state.stOllamaModels = data.models.length;
+    status.textContent = `${data.models.length} models to choose from under AI.`;
     // NOT calling checkOllamaStatus()/loadInlineDepsStatus() here --
     // this function is now itself called FROM checkOllamaStatus() the
     // moment Ollama is confirmed reachable (auto-refresh, 2026-08-16),
@@ -4913,7 +5085,7 @@ async function autoSaveField(el, cfgKey, kind) {
 }
 
 async function resetSettingsToDefaults() {
-  const ok = await confirmModal('Reset all Settings to their defaults? This discards every saved URL, model choice, and backend pick -- it does not touch your saved Gemini key or YouTube credentials.');
+  const ok = await confirmModal('Reset all settings to their defaults? Addresses, models and choices go back to how they started. The Gemini key and the YouTube file stay.', 'Reset');
   if (!ok) return;
   try {
     await api('POST', '/api/config/reset', {});
@@ -6899,15 +7071,23 @@ const VIEWS = [
 // app-header's Settings/Theme buttons stay untouched, since only the
 // .card body is replaced) -- falls back to a new tab if no project is
 // loaded yet (no #app card exists to fill in that state).
-function openHelp() {
+function openHelp(part) {
+  state.helpPart = typeof part === 'string' ? part : '';
   if (state.project && !isClassicLayout()) { goToPlace('help'); return; }
+  const src = helpSrc();
   const card = document.querySelector('#app .card');
   if (!card) {
-    window.open('/help', '_blank');
+    window.open(src, '_blank');
     return;
   }
   card.innerHTML = `<h3>Help</h3>
-    <iframe src="/help" style="width:100%; height:78vh; border:none; border-radius:var(--radius-sm); background:var(--bg)"></iframe>`;
+    <iframe src="${src}" style="width:100%; height:78vh; border:none; border-radius:var(--radius-sm); background:var(--bg)"></iframe>`;
+}
+// /help, at the part asked for once (a Settings row's Help link), then plain.
+function helpSrc() {
+  const part = state.helpPart;
+  state.helpPart = '';
+  return part ? `/help#${encodeURIComponent(part)}` : '/help';
 }
 
 function renderMenu(activeKey) {
@@ -6920,7 +7100,7 @@ function renderMenu(activeKey) {
     if (activeKey === 'tales') { renderTalesView(); return; }
     if (activeKey === 'help') {
       app.innerHTML = `<div class="card place-card"><h2 class="place-title">Help</h2>
-        <iframe src="/help" title="Help" style="width:100%; height:78vh; border:none; border-radius:var(--radius-sm); background:var(--bg)"></iframe></div>`;
+        <iframe src="${helpSrc()}" title="Help" style="width:100%; height:78vh; border:none; border-radius:var(--radius-sm); background:var(--bg)"></iframe></div>`;
       return;
     }
     const view = VIEWS.find(v => v.key === activeKey);
@@ -7146,7 +7326,7 @@ function toggleMoreMenu(btn) {
   const item = (action, label, hint) => `<button type="button" role="menuitem" data-more="${action}"><span>${label}</span>${hint ? `<span class="more-hint">${hint}</span>` : ''}</button>`;
   menu.innerHTML = `
     ${item('creative', 'Creative', 'The channel, its videos and rules')}
-    ${item('settings', 'Settings', 'Connections, models, theme')}
+    ${item('settings', 'Settings', 'Connections, AI, videos, colour')}
     ${item('help', 'Help')}
     <hr>
     ${item('projects', 'Switch project', esc(state.project))}

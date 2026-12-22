@@ -499,6 +499,29 @@ def local_machine_addresses():
     return addrs
 
 
+def plain_connection_error(url, error):
+    """Why a service didn't answer, in words a person can act on: the
+    address and the likely cause. Settings, the light at the top and the
+    start-up check all show this. An error that is none of the usual ones
+    keeps its own text at the end, so nothing is lost."""
+    text = str(error) if error is not None else ""
+    low = text.lower()
+    reason = getattr(error, "reason", None)  # URLError wraps the socket error
+    if isinstance(error, urllib.error.HTTPError):
+        return f"{url} answered with error {error.code}. Check the address."
+    if isinstance(error, (TimeoutError, socket.timeout)) or isinstance(reason, (TimeoutError, socket.timeout)) \
+            or "timed out" in low:
+        return f"{url} took too long to answer. Check that the machine is on and the address is right."
+    if isinstance(reason, ConnectionRefusedError) or isinstance(error, ConnectionRefusedError) \
+            or "refused" in low or "10061" in low:
+        return f"Nothing answers at {url}. Check that it is running."
+    if isinstance(reason, socket.gaierror) or "getaddrinfo" in low or "name or service not known" in low \
+            or "nodename nor servname" in low:
+        host = urllib.parse.urlparse(url).hostname or url
+        return f"{host} can't be found. Check the address."
+    return f"{url} didn't answer: {text or type(error).__name__}"
+
+
 def check_dependencies(services=None):
     """Reports whether everything this pipeline needs is actually
     reachable right now, purely over HTTP -- Ollama's and ComfyUI's own
@@ -552,10 +575,9 @@ def check_dependencies(services=None):
                 reachable = resp.status == 200
         except Exception as e:
             reachable = False
-            error = str(e)
-        note = f"HTTP reachability check (config.json: {url_key})"
-        if not reachable:
-            note += f" -- {error}"
+            error = e
+        note = (f"HTTP reachability check (config.json: {url_key})" if reachable
+                else plain_connection_error(url, error))
         return service_key, label, url_key, url, reachable, note
 
     service_specs = tuple(spec for spec in (
@@ -580,7 +602,7 @@ def check_dependencies(services=None):
             except concurrent.futures.TimeoutError:
                 service_key, label, url_key, *_ = spec
                 probe_results.append((service_key, label, url_key, config[url_key], False,
-                                       f"HTTP reachability check (config.json: {url_key}) -- timed out"))
+                                       plain_connection_error(config[url_key], TimeoutError())))
 
     service_reachable = {}
     service_rows = {}
