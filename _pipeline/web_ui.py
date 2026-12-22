@@ -3211,7 +3211,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.11.0</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.11.1</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
@@ -7048,14 +7048,21 @@ document.getElementById('main-nav').addEventListener('click', (ev) => {
   const key = btn.dataset.nav;
   if (key === 'more') { toggleMoreMenu(btn); return; }
   if (key === 'switch') { toggleProjectSwitcher(btn); return; }
+  // A phone has no rail square: Tales is the project's tab, so Tales
+  // again on its own list opens the projects (from a Tale's page it still
+  // goes back to the list, see goToPlace).
+  if (key === 'tales' && phoneLayout.matches && state.view === 'tales' && document.body.dataset.pane !== 'panel'
+      && !(state.tales && state.tales.open)) { toggleProjectSwitcher(btn); return; }
   closeMoreMenu();
   if (key === 'chat') { toggleChat(); return; }
   goToPlace(key);
 });
 
-// The rail's top square: a list of the projects, to switch between them.
-// Starting or managing projects stays in More > Projects. Uses the More
-// menu's look and its closing (outside click, Escape).
+// The projects, to switch between them with one tap: from the rail's top
+// square, and from More > Switch project. A phone has no rail, so there
+// Tales tapped on its own list opens it too. Its last row leads to the Projects page, to start, rename or
+// delete one. Uses the More menu's look and its closing (outside click,
+// Escape); on a phone it is the same sheet over the bar (app.css).
 async function toggleProjectSwitcher(btn) {
   if (document.getElementById('more-menu')) { closeMoreMenu(); return; }
   let projects;
@@ -7069,13 +7076,21 @@ async function toggleProjectSwitcher(btn) {
     const here = p === state.project;
     return `<button type="button" role="menuitem" data-more="switch" data-switch-to="${esc(p)}"${here ? ' aria-current="true"' : ''}>
       <span>${esc(p)}</span>${here ? '<span class="more-hint">Open now</span>' : ''}</button>`;
-  }).join('');
+  }).join('') + `<hr><button type="button" role="menuitem" data-more="manage-projects"><span>Manage projects</span><span class="more-hint">New, rename, delete</span></button>`;
   document.body.appendChild(menu);
   btn.setAttribute('aria-expanded', 'true');
-  const at = btn.getBoundingClientRect();
-  menu.style.left = `${at.right + 8}px`;
-  menu.style.top = `${at.top}px`;
-  menu.style.bottom = 'auto';
+  if (!phoneLayout.matches) {
+    const at = btn.getBoundingClientRect();
+    menu.style.left = `${at.right + 8}px`;
+    if (btn.dataset.nav === 'more') {
+      // Where the More menu was, so it reads as the next step of it.
+      menu.style.bottom = `${Math.max(8, window.innerHeight - at.bottom)}px`;
+      menu.style.transformOrigin = 'bottom left';
+    } else {
+      menu.style.top = `${at.top}px`;
+      menu.style.bottom = 'auto';
+    }
+  }
   (menu.querySelector('[aria-current]') || menu.querySelector('button')).focus({ preventScroll: true });
 }
 
@@ -7136,7 +7151,7 @@ function toggleMoreMenu(btn) {
     ${item('settings', 'Settings', 'Connections, models, theme')}
     ${item('help', 'Help')}
     <hr>
-    ${item('projects', 'Projects', esc(state.project))}
+    ${item('projects', 'Switch project', esc(state.project))}
     ${item('classic', 'Classic layout', 'Manage and the side panel, as before')}`;
   document.body.appendChild(menu);
   btn.setAttribute('aria-expanded', 'true');
@@ -7151,7 +7166,7 @@ function closeMoreMenu() {
   const menu = document.getElementById('more-menu');
   if (!menu) return;
   menu.remove();
-  document.querySelectorAll('[data-nav="more"], [data-nav="switch"]').forEach(b => b.setAttribute('aria-expanded', 'false'));
+  document.querySelectorAll('[data-nav="more"], [data-nav="switch"], [data-nav="tales"][aria-expanded]').forEach(b => b.setAttribute('aria-expanded', 'false'));
 }
 document.addEventListener('click', async (ev) => {
   const menu = document.getElementById('more-menu');
@@ -7160,6 +7175,7 @@ document.addEventListener('click', async (ev) => {
   if (!item) { if (!ev.target.closest('#more-menu, [data-nav="more"], [data-nav="switch"]')) closeMoreMenu(); return; }
   const action = item.dataset.more;
   closeMoreMenu();
+  if (action === 'projects') { toggleProjectSwitcher(document.querySelector('[data-nav="more"]')); return; }
   if (action === 'switch') {
     const to = item.dataset.switchTo;
     if (to === state.project || !await leaveTaleOk()) return;
@@ -7171,7 +7187,7 @@ document.addEventListener('click', async (ev) => {
   if (action === 'settings') { openSettings(); return; }
   if (action === 'classic') { setLayout('classic'); return; }
   if (!await leaveTaleOk()) return;
-  if (action === 'projects') { document.body.classList.remove('chat-open'); goToProjectList(); return; }
+  if (action === 'manage-projects') { document.body.classList.remove('chat-open'); goToProjectList(); return; }
   goToPlace(action);
 });
 document.addEventListener('keydown', (ev) => {

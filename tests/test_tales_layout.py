@@ -218,6 +218,19 @@ class ProjectMarkTest(unittest.TestCase):
         self.assertIn("await selectProject(to);", page)
         self.assertIn("projectInitials(state.project)", page)
 
+    def test_a_phone_switches_from_tales_and_more(self):
+        # A phone has no rail square: Tales tapped on its own list, and More >
+        # Switch project, open the same one-tap list, not the Projects page.
+        self.assertIn('.nav-mark, .nav-gap { display: none; }', CSS)
+        self.assertIn("if (key === 'tales' && phoneLayout.matches && state.view === 'tales' && document.body.dataset.pane !== 'panel'\n"
+                      "      && !(state.tales && state.tales.open)) { toggleProjectSwitcher(btn); return; }", PAGE.replace('\r\n', '\n'))
+        self.assertIn("${item('projects', 'Switch project', esc(state.project))}", PAGE)
+        self.assertIn("if (action === 'projects') { toggleProjectSwitcher(document.querySelector('[data-nav=\"more\"]')); return; }", PAGE)
+        body = function_body("toggleProjectSwitcher")
+        self.assertIn('data-more="manage-projects"', body)
+        self.assertIn("if (!phoneLayout.matches) {", body)   # the phone sheet's place comes from app.css
+        self.assertIn("if (action === 'manage-projects') { document.body.classList.remove('chat-open'); goToProjectList(); return; }", PAGE)
+
 
 if __name__ == "__main__":
     unittest.main()
