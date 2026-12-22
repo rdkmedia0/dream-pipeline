@@ -1130,17 +1130,13 @@ body.new-shell:not(.chat-open) .sidebar { display: none; }
 .nav-item[aria-current="page"], .nav-item[aria-pressed="true"] { color: var(--accent); font-weight: 650; }
 @media (hover: hover) and (pointer: fine) { .nav-item:hover { background: var(--border-soft); color: var(--fg); } }
 .nav-gap { flex: 1 1 auto; }
-/* Top of the rail: the project's initials; opens Projects. */
-.nav-mark {
-  width: 36px; height: 36px; min-height: 0; padding: 0; border: 0; border-radius: 10px;
-  margin-bottom: 12px; flex: none; cursor: pointer;
-  display: grid; place-items: center;
-  background: var(--accent); color: var(--accent-fg); font-size: 13px; font-weight: 700; letter-spacing: 0.02em;
-  transition: transform 160ms cubic-bezier(0.23, 1, 0.32, 1), filter 160ms ease;
+/* Tales' icon: the project's initials (renderMainNav), the same on the
+   rail and the phone bar, so the tab reads as the project's. Drawn like
+   the other icons: 22px, a 2px line in the tab's own colour. */
+.nav-project {
+  width: 22px; height: 22px; box-sizing: border-box; border: 2px solid currentColor; border-radius: 6px;
+  display: grid; place-items: center; font-size: 9px; font-weight: 750; line-height: 1; letter-spacing: 0;
 }
-@media (hover: hover) and (pointer: fine) { .nav-mark:hover { filter: brightness(1.1); } }
-.nav-mark:active { transform: scale(0.95); }
-.nav-mark:focus-visible { outline: 2px solid var(--fg); outline-offset: 2px; }
 @media (min-width: 901px) {
   body.new-shell { padding-left: calc(84px + 1.5rem); }
   body.new-shell .app-header h1::before { display: none; }
@@ -1333,7 +1329,7 @@ body.new-shell:not(.chat-open) .sidebar { display: none; }
     background: var(--card-bg); border-top: 1px solid var(--border);
     padding: 0 env(safe-area-inset-right, 0px) env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px);
   }
-  .nav-mark, .nav-gap { display: none; }
+  .nav-gap { display: none; }
   .nav-item { min-height: 3.25rem; min-width: 0; border-radius: 0; font-size: 11px; }
   .more-menu { left: 8px; right: 8px; bottom: calc(var(--bar) + 8px); transform-origin: bottom center; }
 

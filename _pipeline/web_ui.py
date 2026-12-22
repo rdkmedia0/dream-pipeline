@@ -7029,13 +7029,18 @@ function renderMainNav() {
   const chatOpen = document.body.classList.contains('chat-open');
   const onPhone = phoneLayout.matches;
   const chatShown = chatOpen && (!onPhone || document.body.dataset.pane === 'panel');
+  // Tales is the project's own tab, on a phone and on a wide window
+  // alike: its icon is the project's initials, and Tales again on its
+  // own list opens the projects (see the click handler below).
   const place = (key, label) => {
     const current = state.view === key && !chatShown;
-    return `<button type="button" class="nav-item" data-nav="${key}"${current ? ' aria-current="page"' : ''}>${navSvg(key)}<span>${label}</span></button>`;
+    const icon = key === 'tales'
+      ? `<span class="nav-project" aria-hidden="true">${esc(projectInitials(state.project))}</span>` : navSvg(key);
+    const name = key === 'tales' ? ` aria-label="${label}, ${esc(state.project)}"` : '';
+    return `<button type="button" class="nav-item" data-nav="${key}"${name}${current ? ' aria-current="page"' : ''}>${icon}<span>${label}</span></button>`;
   };
   const moreCurrent = !chatShown && (state.view === 'creative' || state.view === 'help');
   nav.innerHTML = `
-    <button type="button" class="nav-mark" data-nav="switch" title="Switch project" aria-haspopup="menu" aria-expanded="false" aria-label="Project: ${esc(state.project || '')}. Switch project">${esc(projectInitials(state.project))}</button>
     ${place('tales', esc(videoLabel(true)))}${place('analytics', 'Numbers')}${place('upload', 'Publish')}
     <button type="button" class="nav-item" data-nav="chat" aria-pressed="${chatShown}">${navSvg('chat')}<span>Chat</span></button>
     <span class="nav-gap"></span>
@@ -7047,20 +7052,17 @@ document.getElementById('main-nav').addEventListener('click', (ev) => {
   if (!btn) return;
   const key = btn.dataset.nav;
   if (key === 'more') { toggleMoreMenu(btn); return; }
-  if (key === 'switch') { toggleProjectSwitcher(btn); return; }
-  // A phone has no rail square: Tales is the project's tab, so Tales
-  // again on its own list opens the projects (from a Tale's page it still
-  // goes back to the list, see goToPlace).
-  if (key === 'tales' && phoneLayout.matches && state.view === 'tales' && document.body.dataset.pane !== 'panel'
-      && !(state.tales && state.tales.open)) { toggleProjectSwitcher(btn); return; }
+  // Tales again on its own list: the projects. On a phone a Tale's page
+  // covers the list, so there it first goes back to the list (goToPlace).
+  if (key === 'tales' && state.view === 'tales' && document.body.dataset.pane !== 'panel'
+      && !(phoneLayout.matches && state.tales && state.tales.open)) { toggleProjectSwitcher(btn); return; }
   closeMoreMenu();
   if (key === 'chat') { toggleChat(); return; }
   goToPlace(key);
 });
 
-// The projects, to switch between them with one tap: from the rail's top
-// square, and from More > Switch project. A phone has no rail, so there
-// Tales tapped on its own list opens it too. Its last row leads to the Projects page, to start, rename or
+// The projects, to switch between them with one tap: from Tales tapped on
+// its own list, and from More > Switch project. Its last row leads to the Projects page, to start, rename or
 // delete one. Uses the More menu's look and its closing (outside click,
 // Escape); on a phone it is the same sheet over the bar (app.css).
 async function toggleProjectSwitcher(btn) {
@@ -7166,13 +7168,13 @@ function closeMoreMenu() {
   const menu = document.getElementById('more-menu');
   if (!menu) return;
   menu.remove();
-  document.querySelectorAll('[data-nav="more"], [data-nav="switch"], [data-nav="tales"][aria-expanded]').forEach(b => b.setAttribute('aria-expanded', 'false'));
+  document.querySelectorAll('[data-nav="more"], [data-nav="tales"][aria-expanded]').forEach(b => b.setAttribute('aria-expanded', 'false'));
 }
 document.addEventListener('click', async (ev) => {
   const menu = document.getElementById('more-menu');
   if (!menu) return;
   const item = ev.target.closest('[data-more]');
-  if (!item) { if (!ev.target.closest('#more-menu, [data-nav="more"], [data-nav="switch"]')) closeMoreMenu(); return; }
+  if (!item) { if (!ev.target.closest('#more-menu, [data-nav="more"], [data-nav="tales"]')) closeMoreMenu(); return; }
   const action = item.dataset.more;
   closeMoreMenu();
   if (action === 'projects') { toggleProjectSwitcher(document.querySelector('[data-nav="more"]')); return; }

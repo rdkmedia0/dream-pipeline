@@ -207,23 +207,25 @@ class RenderingFromTalesTest(unittest.TestCase):
 
 
 
-class ProjectMarkTest(unittest.TestCase):
-    """The rail's top square shows the project and switches to another one."""
+class ProjectTabTest(unittest.TestCase):
+    """Tales is the project's tab in every view: its icon is the project's
+    initials, and Tales again on its own list opens the project list."""
 
-    def test_it_is_a_button_to_projects(self):
-        page = PAGE
-        self.assertIn('class="nav-mark" data-nav="switch"', page)
-        self.assertIn("if (key === 'switch') { toggleProjectSwitcher(btn); return; }", page)
-        self.assertIn('data-more="switch" data-switch-to=', page)
-        self.assertIn("await selectProject(to);", page)
-        self.assertIn("projectInitials(state.project)", page)
+    def test_the_tales_tab_carries_the_project(self):
+        body = function_body("renderMainNav")
+        self.assertIn('<span class="nav-project" aria-hidden="true">${esc(projectInitials(state.project))}</span>', body)
+        self.assertNotIn('nav-mark', PAGE)          # no second project square on the rail
+        self.assertNotIn('.nav-mark', CSS)
+        self.assertIn('.nav-project {', CSS)
 
-    def test_a_phone_switches_from_tales_and_more(self):
-        # A phone has no rail square: Tales tapped on its own list, and More >
-        # Switch project, open the same one-tap list, not the Projects page.
-        self.assertIn('.nav-mark, .nav-gap { display: none; }', CSS)
-        self.assertIn("if (key === 'tales' && phoneLayout.matches && state.view === 'tales' && document.body.dataset.pane !== 'panel'\n"
-                      "      && !(state.tales && state.tales.open)) { toggleProjectSwitcher(btn); return; }", PAGE.replace('\r\n', '\n'))
+    def test_tales_again_opens_the_projects(self):
+        self.assertIn("if (key === 'tales' && state.view === 'tales' && document.body.dataset.pane !== 'panel'\n"
+                      "      && !(phoneLayout.matches && state.tales && state.tales.open)) { toggleProjectSwitcher(btn); return; }", PAGE)
+        self.assertIn('data-more="switch" data-switch-to=', PAGE)
+        self.assertIn("await selectProject(to);", PAGE)
+
+    def test_more_switches_too(self):
+        # More > Switch project opens the same one-tap list, not the Projects page.
         self.assertIn("${item('projects', 'Switch project', esc(state.project))}", PAGE)
         self.assertIn("if (action === 'projects') { toggleProjectSwitcher(document.querySelector('[data-nav=\"more\"]')); return; }", PAGE)
         body = function_body("toggleProjectSwitcher")
