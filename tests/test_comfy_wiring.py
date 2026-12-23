@@ -164,6 +164,18 @@ class FitTest(unittest.TestCase):
         cw.apply(prompt, found, 512, 896, 24, {"first": 1, "middle": 0.5})
         self.assertEqual(prompt["5"]["inputs"]["value"], 1)     # and M, which it lacks, is no fault
 
+    def test_a_step_that_is_switched_off_has_no_weight(self):
+        # The all-in-one's F also went to a bypassed step, and lost its weight.
+        for off, found in ((True, {"first": "7", "last": "7"}), (False, {"last": "7"})):
+            prompt = {"1": node("LoadImage", "FIRST FRAME", image="a.png"), "2": node("LoadImage", "LAST FRAME", image="a.png"),
+                      "6": node("Guides", prompt="x", image=["1", 0], strength=0.8, bypass=off),
+                      "7": node("Guides", prompt=["6", 0], **{"g.image_1": ["1", 0], "g.strength_1": 1.0,
+                                                               "g.image_2": ["2", 0], "g.strength_2": 1.0}),
+                      "8": node("Save", video=["7", 0])}
+            view = cw._View(prompt, TYPES)
+            got = cw._strengths(view, {"first": ("1", "image"), "last": ("2", "image")})
+            self.assertEqual({r: k["node"] for r, k in got.items()}, found)
+
     def test_what_a_rewriter_is_told_is_not_the_script(self):
         prompt = json.loads(json.dumps(LONG))
         prompt["20"] = node("Text", "PROMPT INSTRUCT", value="You write prompts.")

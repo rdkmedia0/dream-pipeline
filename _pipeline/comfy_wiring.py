@@ -445,6 +445,8 @@ def _places(view, load):
             if (user, field) in seen or slot >= len(made) or made[slot] in NUMBERS:
                 continue
             seen.add((user, field))
+            if cc.constant(view.prompt, view.prompt[user]["inputs"].get("bypass")):
+                continue        # a step that is switched off: its strength does nothing
             beside = _beside(field, "strength")
             if beside != field and beside in view.prompt[user]["inputs"]:
                 out.append((user, field))
