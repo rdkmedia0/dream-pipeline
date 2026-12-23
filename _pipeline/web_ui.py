@@ -2562,6 +2562,8 @@ def _comfy_workflow_info(base, listed):
     import comfy_wiring as cw
     info = {"name": listed["name"], "title": listed["title"], "model": listed["model"], "file": None, "takes": None, "ready": False, "missing": [], "addons": [],
             "notes": [], "texts": [], "longest": None, "problem": None}
+    if listed["problem"]:
+        return {**info, "problem": listed["problem"]}
     try:
         out, _, found = _comfy_workflow_state(base, listed["name"])
     except cc.ComfyError as e:
@@ -2569,9 +2571,15 @@ def _comfy_workflow_info(base, listed):
     except Exception as e:              # one odd file doesn't stop the rest
         print(f"[web_ui] workflow {listed['name']}: {type(e).__name__}: {e}")
         return {**info, "problem": "This tool couldn't read it."}
+    if out["clips"]:
+        return {**info, "problem": "It starts from a video or a sound, and this tool has none to send."}
     if out["paid"]:
         return {**info, "problem": "It uses a paid service. That needs a Comfy key, and this tool can't send one yet."}
-    info["addons"] = out["missing_nodes"]
+    packs = {}
+    for node in out["missing_nodes"]:
+        pack = (out.get("addons") or {}).get(node)
+        packs.setdefault(pack or node, []).append(node)
+    info["addons"] = [{"name": name, "nodes": nodes} for name, nodes in packs.items()]
     info["missing"] = [{k: m[k] for k in ("name", "folder", "url")} for m in out["models"] if not m["there"]]
     if not found:
         return {**info, "problem": None if info["addons"] else out["problem"]}
@@ -3176,7 +3184,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.20.0</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.20.1</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
@@ -4748,7 +4756,7 @@ function vmStatusHtml(t) {
   const facts = [t.problem, t.takes ? VM_TAKES[t.takes.join(',')] : '', t.longest ? `Makes up to ${Math.floor(t.longest)} seconds.` : '', ...t.notes].filter(Boolean);
   const now = workflowFilesData.workflows.find(w => w.id === workflowFilesData.default);
   return `<div class="cl-install" id="vm-status"><p class="cp-label">${state}</p>
-    ${needs ? `<ul class="cl-files">${t.addons.map(a => `<li><span class="cl-file">${esc(a)}</span> <span class="cl-where">node, from ComfyUI's Manager</span></li>`).join('')}${
+    ${needs ? `<ul class="cl-files">${t.addons.map(a => `<li><span class="cl-file">${esc(a.name)}</span> <span class="cl-where">add-on, in ComfyUI's Manager · for ${esc(a.nodes.join(', '))}</span></li>`).join('')}${
       t.missing.map(f => `<li>${f.url ? `<a class="cl-file" href="${esc(f.url)}" target="_blank" rel="noopener">${esc(f.name)}</a>` : `<span class="cl-file">${esc(f.name)}</span>`}
       <span class="cl-where">${[f.folder ? `models/${esc(f.folder)}` : '', f.url ? '' : 'the workflow gives no link'].filter(Boolean).join(' · ')}</span></li>`).join('')}</ul>` : ''}
     ${facts.length ? `<p class="cp-help">${facts.map(esc).join(' ')}</p>` : ''}

@@ -137,17 +137,59 @@ class LibraryTest(unittest.TestCase):
         self.assertEqual(cc.about(self.base), {"version": "0.49.3", "card": "NVIDIA GeForce RTX 5070 Ti", "vram_gb": 16})
 
     def test_only_saved_workflows_that_make_a_video_are_listed(self):
-        sound = {"nodes": [{"id": 1, "type": "LoadAudio"}, *FREE["nodes"]], "links": FREE["links"]}
         self.server.pages.update({
             # What ComfyUI and its add-ons bring is not asked for.
             "/templates/index.json": [{"type": "video", "templates": [{"name": "theirs", "title": "Theirs", "models": ["New"]}]}],
             "/workflow_templates": {"My-Pack": ["theirs too"]},
-            SAVED: ["video_free.json", "mine\\old one.json", "sound.json", "picture.json", "broken.json", "notes.txt"],
-            "/userdata/workflows%2Fmine%2Fold%20one.json": PAID, "/userdata/workflows%2Fsound.json": sound,
+            SAVED: ["video_free.json", "mine\\old one.json", "picture.json", "notes.txt"],
+            "/userdata/workflows%2Fmine%2Fold%20one.json": PAID, 
             "/userdata/workflows%2Fpicture.json": {"nodes": [{"id": 1, "type": "LoadImage"}], "links": []},
-            "/object_info": {**TYPES, "LoadAudio": {"input": {"required": {"audio": [["a.mp3"], {"audio_upload": True}]}}}}})
-        self.assertEqual(self.library()["workflows"], [{"name": "saved/mine/old one", "title": "old one", "model": "Other"},
-                                                       {"name": "saved/video_free", "title": "video_free", "model": "New"}])
+        })
+        self.assertEqual(self.library()["workflows"], [{"name": "saved/mine/old one", "title": "old one", "model": "Other", "problem": None},
+                                                       {"name": "saved/video_free", "title": "video_free", "model": "New", "problem": None}])
+
+    def test_one_that_can_not_be_read_is_listed_with_the_reason(self):
+        self.server.pages.update({SAVED: ["broken.json", "export.json"],
+                                  "/userdata/workflows%2Fexport.json": {"1": {"class_type": "SaveVideo", "inputs": {}}}})
+        found = self.library()["workflows"]
+        self.assertEqual([w["title"] for w in found], ["broken", "export"])
+        self.assertIn("404", found[0]["problem"])
+        self.assertIn("format", found[1]["problem"])
+
+    def all_in_one(self, sound_on=False):
+        """Two ways to a video in one file, with a loader for a sound that
+        only the second uses, as people build them."""
+        flow = json.loads(json.dumps(PAID))
+        flow["nodes"] += [{"id": 20, "type": "LoadAudio", "widgets_values": ["a.mp3"]},
+                          {"id": 21, "type": "LipSync", "mode": 0 if sound_on else 4, "inputs": [{"name": "audio", "link": 60}]},
+                          {"id": 22, "type": "SaveVideo", "mode": 0 if sound_on else 4, "inputs": [{"name": "video", "link": 61}],
+                           "widgets_values": ["video/q"]}]
+        flow["links"] += [[60, 20, 0, 21, 0, "AUDIO"], [61, 21, 0, 22, 0, "VIDEO"]]
+        self.server.pages.update({SAVED: ["all.json"], "/userdata/workflows%2Fall.json": flow, "/object_info": {
+            **TYPES, "LoadAudio": {"input": {"required": {"audio": [["a.mp3"], {"audio_upload": True}]}}, "output": ["AUDIO"]}}})
+        cc.forget()
+        return cc.needs(self.base, "saved/all")
+
+    def test_only_what_the_video_uses_counts(self):
+        out = self.all_in_one()
+        self.assertEqual([w["title"] for w in self.library()["workflows"]], ["all"])
+        self.assertEqual((out["clips"], out["missing_nodes"], out["pictures"]), (False, [], 1))
+        out = self.all_in_one(sound_on=True)
+        self.assertEqual((out["clips"], out["missing_nodes"]), (True, ["LipSync"]))
+        self.assertIn("sound", web_ui._comfy_workflow_info(self.base, cc.workflows(self.base)[0])["problem"])
+
+    def test_missing_files_are_named_beside_a_missing_add_on(self):
+        types = {k: v for k, v in TYPES.items() if k != "CLIPTextEncode"}
+        flow = json.loads(json.dumps(FREE))
+        for n in flow["definitions"]["subgraphs"][0]["nodes"]:
+            n["properties"] = {"models": [{"name": "once.safetensors", "directory": "loras"}]} if n["type"] == "UNETLoader" else {
+                "cnr_id": "Text-Pack"} if n["type"] == "CLIPTextEncode" else {}
+        self.server.pages.update({"/object_info": types, "/userdata/workflows%2Fvideo_free.json": flow})
+        out = cc.needs(self.base, "saved/video_free")
+        self.assertEqual((out["missing_nodes"], [(m["name"], m["there"]) for m in out["models"]]),
+                         (["CLIPTextEncode"], [("new.safetensors", False)]))
+        info = web_ui._comfy_workflow_info(self.base, next(w for w in cc.workflows(self.base) if w["title"] == "video_free"))
+        self.assertEqual(info["addons"], [{"name": "Text-Pack", "nodes": ["CLIPTextEncode"]}])
 
     def test_nodes_only_the_page_knows_are_followed_not_missing(self):
         flow = json.loads(json.dumps(PAID))

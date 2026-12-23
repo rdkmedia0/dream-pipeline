@@ -34,6 +34,7 @@ TYPES = {
     "Rewrite": kind({"prompt": TEXT, "max_length": INT, "model": [["writer.safetensors"], {}]}, ["STRING"]),
     "Encode": kind({"text": TEXT}, ["CONDITIONING"]),
     "Math": kind({"expression": ["STRING", {}], "values": ["COMFY_AUTOGROW_V3", {}]}, ["FLOAT", "INT"]),
+    "Slider": kind({"Xi": INT, "Xf": ["FLOAT", {}], "isfloatX": INT}, ["INT"]),
     "Shape": kind({"aspect_ratio": [["16:9 (Wide)", "9:16 (Tall)"], {}], "megapixels": ["FLOAT", {}]}, ["INT", "INT"]),
     "Empty": kind({"width": ["INT", {"min": 64, "max": 4096, "step": 32}], "height": ["INT", {"min": 64, "max": 4096, "step": 32}],
                    "length": ["INT", {"min": 1, "max": 5000, "step": 8}]}, ["LATENT"]),
@@ -100,6 +101,13 @@ class FitTest(unittest.TestCase):
         plain["13"]["inputs"].update(width=768, height=512, length=97)
         prompt, _ = self.filled(plain)
         self.assertEqual(prompt["13"]["inputs"], {"width": 512, "height": 896, "length": 577})
+
+    def test_a_slider_that_keeps_its_number_twice(self):
+        prompt = json.loads(json.dumps(LONG))
+        prompt["10"] = node("Slider", "Clip Length ( in seconds )", Xi=5, Xf=5, isfloatX=0)
+        prompt, found = cw.fit(prompt, TYPES)
+        cw.apply(prompt, found["wiring"], 512, 896, 12)
+        self.assertEqual(prompt["10"]["inputs"], {"Xi": 12, "Xf": 12.0, "isfloatX": 0})
 
     def test_a_list_of_lengths_and_shapes(self):
         paid = {"1": node("Paid", prompt="x", duration="5", ratio="1:1", seed=1), "2": node("Save", video=["1", 0])}
@@ -203,7 +211,7 @@ class PickTest(unittest.TestCase):
         self.dir = Path(tempfile.mkdtemp())
         self.types = json.loads(json.dumps(TYPES))
         self.config = {"comfyui_url": "http://x"}
-        self.needs = {"paid": False, "pictures": 0, "missing_nodes": [], "models": [], "ready": True}
+        self.needs = {"paid": False, "clips": False, "pictures": 0, "missing_nodes": [], "models": [], "ready": True}
         self.missing = {}       # workflow name -> model files it lacks
         self.listed = [self.saved("x_i2v")]
         self.prompt = json.loads(json.dumps(LONG))
@@ -222,7 +230,7 @@ class PickTest(unittest.TestCase):
             self.addCleanup(patch.stop)
 
     def saved(self, title):
-        return {"name": f"saved/{title}", "title": title, "model": "LTX-2.3"}
+        return {"name": f"saved/{title}", "title": title, "model": "LTX-2.3", "problem": None}
 
     def lacks(self, name, *files):
         self.missing[name] = [{"name": f, "folder": "vae", "url": f"https://x/{f}", "there": False} for f in files]

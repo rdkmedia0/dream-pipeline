@@ -272,22 +272,28 @@ def _length(view, notes):
         # Calculated from several numbers: the one called a length, else unknown.
         if len(knobs) > 1:
             knobs = [k for k in knobs if any(w in f"{view.title(k[0])} {k[1]}".lower() for w in ("duration", "second", "length", "frames"))]
-        if len(knobs) != 1:
+        # A slider can keep the same number twice, whole and with a fraction,
+        # beside the switch between the two: both are set.
+        if len(knobs) > 1 and len({n for n, _ in knobs}) == 1:
+            values = [view.prompt[n]["inputs"][f] for n, f in knobs]
+            same = {v for v in values if v and values.count(v) > 1}
+            knobs = [k for k, v in zip(knobs, values) if v in same] if len(same) == 1 else []
+        elif len(knobs) != 1:
             continue
-        knob = knobs[0]
-        label = f"{view.title(knob[0])} {_last(knob[1])}".lower()
-        own = view.prompt[knob[0]]["inputs"][knob[1]]
-        seconds = "duration" in label or "second" in label or _last(field) in ("duration", "seconds", "duration_seconds") \
-            or (knob != (node_id, field) and isinstance(own, (int, float)) and own <= 60)
-        if "frame" in _last(knob[1]):
-            seconds = False
-        entry = {**_limits(view, *knob), "unit": "seconds" if seconds else "frames"}
-        if not seconds:
-            # The model's own steps (8n+1) are declared where the number is used.
-            entry.update({k: v for k, v in _limits(view, node_id, field).items() if k in ("min", "max", "step")})
-            entry["fps"] = fps or 24
-        if entry not in out:
-            out.append(entry)
+        for knob in knobs:
+            label = f"{view.title(knob[0])} {_last(knob[1])}".lower()
+            own = view.prompt[knob[0]]["inputs"][knob[1]]
+            seconds = "duration" in label or "second" in label or _last(field) in ("duration", "seconds", "duration_seconds") \
+                or (knob != (node_id, field) and isinstance(own, (int, float)) and own <= 60)
+            if "frame" in _last(knob[1]):
+                seconds = False
+            entry = {**_limits(view, *knob), "unit": "seconds" if seconds else "frames"}
+            if not seconds:
+                # The model's own steps (8n+1) are declared where the number is used.
+                entry.update({k: v for k, v in _limits(view, node_id, field).items() if k in ("min", "max", "step")})
+                entry["fps"] = fps or 24
+            if entry not in out:
+                out.append(entry)
     return out
 
 
