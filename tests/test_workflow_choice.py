@@ -160,6 +160,51 @@ class RenderTest(_Case):
         self.assertEqual(ds.chosen_workflow(spec)["id"], BUILTIN["i2v"])
 
 
+class SettingsTest(_Case):
+    """A workflow's Advanced settings: its own, the project's, the video's."""
+    def setUp(self):
+        super().setUp()
+        registry = ds.load_custom_workflows()
+        control = {"group": "look", "step_of": "1", "node": "1", "whole": True, "min": 1, "max": 50}
+        registry[TEXT].update(template="saved/words", controls=[
+            {**control, "key": "1|steps", "label": "Steps", "name": "steps", "field": "steps", "value": 20},
+            {**control, "key": "1|cfg", "label": "Guidance", "name": "cfg", "field": "cfg", "value": 3}])
+        ds.save_custom_workflows(registry)
+
+    def save(self, **values):
+        return web_ui.h_creative_page_save({}, {"project": PROJECT, "sections": {}, "guide_strengths": {}, "workflow_settings": {
+            "saved/words": values}, "fields": {"genre": "Comedy", "styles": ["Look one"], "resolution": "512x896", "duration_s": 12}})
+
+    def video(self, **values):
+        return web_ui.h_manage_workflow_settings_save({}, {"project": PROJECT, "number": N, "workflow_id": TEXT, "values": values})
+
+    def test_the_video_s_own_over_the_project_s(self):
+        self.spec(workflow="fp8_t2v", workflow_id=TEXT)
+        self.assertEqual(self.save(**{"1|steps": 30, "1|cfg": 3})["workflow_settings"], {"saved/words": {"1|steps": 30}})
+        self.assertEqual(ds.render_workflow_settings(self.spec(), TEXT), {"1|steps": 30})
+        self.video(**{"1|steps": 20})       # the workflow's own, on purpose
+        self.assertEqual(ds.render_workflow_settings(self.spec(), TEXT), {"1|steps": 20})
+        self.assertEqual(self.row()["workflow_settings"], {"saved/words": {"1|steps": 20}})
+        self.video(**{"1|steps": None})
+        self.assertEqual(ds.render_workflow_settings(self.spec(), TEXT), {"1|steps": 30})
+        self.assertEqual(ds.render_workflow_settings(self.spec(), TWO), {})
+
+    def test_a_wrong_value_saves_nothing(self):
+        self.save(**{"1|steps": 30})
+        with self.assertRaisesRegex(ValueError, "Steps must be between 1 and 50"):
+            self.save(**{"1|steps": 90})
+        self.assertEqual(ds.project_workflow_settings(), {"saved/words": {"1|steps": 30}})
+
+    def test_what_a_render_found_is_kept_where_the_value_came_from(self):
+        spec = self.spec(workflow="fp8_t2v", workflow_id=TEXT) and {**self.spec(), "number": N}
+        ds.remember_workflow_settings(spec, TEXT, {"1|steps": 5})
+        self.assertEqual((ds.project_workflow_settings(), self.spec().get("workflow_settings")), ({"saved/words": {"1|steps": 5}}, None))
+        self.video(**{"1|steps": 40})
+        ds.remember_workflow_settings(spec, TEXT, {"1|steps": 4})
+        self.assertEqual(self.spec()["workflow_settings"], {"saved/words": {"1|steps": 4}})
+        self.assertEqual(ds.project_workflow_settings(), {"saved/words": {"1|steps": 5}})
+
+
 class FirstAndLastTest(_Case):
     def test_saving_keeps_the_workflow_and_the_middle_prompt(self):
         self.spec(workflow="fml2v", fml2v_keyframe_prompts=KF)

@@ -199,10 +199,21 @@ class DropoutTest(_Case):
     def test_a_failed_job_gives_comfyuis_own_reason_and_is_not_waited_for(self):
         self.comfyui.outcome = {"completed": False, "status_str": "error", "messages": [
             ["execution_start", {}],
-            ["execution_error", {"node_type": "SamplerCustom", "exception_message": "Allocation on device failed"}]]}
-        with self.assertRaises(RuntimeError) as failed:
+            ["execution_error", {"node_type": "SamplerCustom", "exception_message": "Sizes of tensors must match"}]]}
+        with self.assertRaises(gd.WorkflowFailed) as failed:
             self.run_job()
-        self.assertEqual(str(failed.exception), "ComfyUI failed in its SamplerCustom step: Allocation on device failed")
+        self.assertEqual(str(failed.exception), "ComfyUI failed in its SamplerCustom step: Sizes of tensors must match")
+        self.assertFalse(failed.exception.out_of_memory)
+
+    def test_out_of_memory_is_said_in_plain_words(self):
+        said = "Allocation on device 0 would exceed allowed memory. (out of memory)\nCurrently allocated     : 24.96 GiB"
+        self.comfyui.outcome = {"completed": False, "status_str": "error", "messages": [
+            ["execution_error", {"node_type": "VAEDecodeTiled", "exception_message": said}]]}
+        with self.assertRaises(gd.WorkflowFailed) as failed:
+            self.run_job()
+        self.assertIn("ran out of memory in the workflow's VAEDecodeTiled step", str(failed.exception))
+        self.assertNotIn("GiB", str(failed.exception))
+        self.assertTrue(failed.exception.out_of_memory)
 
     def test_an_interrupted_job_is_a_stop_not_a_failure_to_retry(self):
         self.comfyui.outcome = {"completed": False, "status_str": "error",
@@ -235,8 +246,11 @@ class TriesTest(_Case):
     def main(self, *outcomes):
         tries = []
 
-        def run_once(spec, template, cfg, base, out, seeds, randomize, **_kwargs):
+        self.settings = []
+
+        def run_once(spec, template, cfg, base, out, seeds, randomize, settings=None, **_kwargs):
             tries.append((seeds, randomize))
+            self.settings.append(settings)
             outcome = outcomes[len(tries) - 1]
             if isinstance(outcome, Exception):
                 raise outcome
@@ -268,6 +282,29 @@ class TriesTest(_Case):
         _, _, result, code = self.main(RuntimeError("out of memory"), RuntimeError("node missing"))
         self.assertEqual(result["error"], "try 1 failed: out of memory; try 2 failed: node missing")
         self.assertEqual(code, 1)
+
+    def test_a_workflow_that_failed_is_not_tried_again(self):
+        def failed(message):
+            return gd.WorkflowFailed({"messages": [["execution_error", {"node_type": "Decode", "exception_message": message}]]})
+        for message, memory in (("out of memory", True), ("node missing", False)):
+            tries, _, result, code = self.main(failed(message))
+            self.assertEqual((len(tries), code, result["ok"], result["out_of_memory"]), (1, 1, False, memory))
+            self.assertIn("Decode step", result["error"])
+
+    def test_out_of_memory_while_decoding_goes_on_in_smaller_pieces(self):
+        controls = [{"key": f"9|{name}", "group": "memory", "label": name, "step_of": "9", "name": name, "value": value,
+                     "node": "9", "field": name, "whole": True} for name, value in (("temporal_size", 2048), ("temporal_overlap", 8))]
+        graph = {"9": {"class_type": "Decode", "inputs": {"temporal_size": 2048, "temporal_overlap": 8}}}
+        self.patch(gd, "load_workflow_template", lambda *a, **k: ({"controls": controls, "seeds": []}, graph))
+        failed = gd.WorkflowFailed({"messages": [["execution_error", {
+            "node_id": "9", "node_type": "Decode", "exception_message": "out of memory"}]]})
+        failed.seeds = [7, 8]
+        tries, log, result, _ = self.main(failed, None)
+        smaller = {"9|temporal_size": 64, "9|temporal_overlap": 16}
+        self.assertTrue(result["ok"], result)
+        self.assertEqual((tries[1], self.settings), (([7, 8], False), [{}, smaller]))    # the drawing it still has
+        self.assertIn("smaller pieces", log)
+        self.assertEqual(list(ds.project_workflow_settings().values()), [smaller])       # the next video starts with it
 
     def test_no_second_try_after_waiting_for_comfyui_in_vain(self):
         tries, _, result, _ = self.main(gd.ComfyUINotAnswering("no answer for 10 min"))

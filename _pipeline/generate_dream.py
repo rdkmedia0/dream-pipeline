@@ -424,6 +424,18 @@ class JobStopped(RuntimeError):
     """The human cancelled, so nothing may be tried again."""
 
 
+class WorkflowFailed(RuntimeError):
+    """ComfyUI ran the job and a step of it failed. The same job fails the
+    same way again, so it isn't sent a second time: #147 kept showing as
+    rendering while its second try ran out of memory too (23 Dec 2026)."""
+
+    def __init__(self, status):
+        super().__init__(_comfyui_error_text(status))
+        self.out_of_memory = _ran_out_of_memory(status)
+        self.step = str((_execution_error(status) or {}).get("node_id") or "")
+        self.seeds = None       # those it was sent with (run_once)
+
+
 class _JobLost(RuntimeError):
     """ComfyUI answers, but no longer knows the job: it was restarted."""
 
@@ -666,7 +678,7 @@ def apply_render_settings(prompt, workflow_cfg, guide_strengths=None):
 
 def build_prompt(template, workflow_cfg, positive_prompt, negative_prompt,
                  seeds=None, randomize_seeds=False,
-                 image_filename=None, image_filenames=None, guide_strengths=None):
+                 image_filename=None, image_filenames=None, guide_strengths=None, settings=None):
     """Submit the workflow graph EXACTLY as authored, changing only the two
     prompt text fields (and, only for i2v, the single isolated LoadImage
     node -- see run_once). Nothing else is touched -- no appended negative
@@ -687,6 +699,8 @@ def build_prompt(template, workflow_cfg, positive_prompt, negative_prompt,
                       per-keyframe guide strength nodes. Only valid when
                       workflow_cfg has "strength_nodes". Any role left out
                       keeps the graph's own saved value.
+    settings:         {key: value} of the workflow's Advanced settings chosen
+                      in this tool (comfy_wiring.controls).
     Default (both seeds args unset): use the seed values saved in the graph.
     """
     prompt = copy.deepcopy(template)
@@ -730,6 +744,9 @@ def build_prompt(template, workflow_cfg, positive_prompt, negative_prompt,
                 raise RuntimeError(f"guide_strengths has unknown role '{role}', expected one of {list(strength_nodes)}")
             prompt[strength_nodes[role]]["inputs"][strength_field] = float(value)
     apply_render_settings(prompt, workflow_cfg, guide_strengths)
+    if settings:
+        import comfy_wiring
+        comfy_wiring.apply_controls(prompt, workflow_cfg, settings)
     used = []
     for i, nid in enumerate(workflow_cfg["seeds"]):
         knob = (workflow_cfg.get("seed_fields") or {}).get(nid) or {}
@@ -805,14 +822,27 @@ def _find_job_by_mark(comfyui_base, mark):
     return None
 
 
+def _execution_error(status):
+    """ComfyUI puts the actual error deep inside a list of events."""
+    return next((m[1] for m in status.get("messages") or []
+                 if isinstance(m, (list, tuple)) and len(m) > 1 and m[0] == "execution_error"), None)
+
+
+def _ran_out_of_memory(status):
+    info = _execution_error(status) or {}
+    said = f"{info.get('exception_type', '')} {info.get('exception_message', '')}".lower()
+    return any(words in said for words in ("outofmemory", "out of memory", "allocation on device"))
+
+
 def _comfyui_error_text(status):
-    """What went wrong, from a failed job's status: ComfyUI puts the actual
-    error deep inside a list of events."""
-    for message in status.get("messages") or []:
-        if isinstance(message, (list, tuple)) and len(message) > 1 and message[0] == "execution_error":
-            info = message[1]
-            return (f"ComfyUI failed in its {info.get('node_type', '?')} step: "
-                    f"{str(info.get('exception_message', '')).strip() or info.get('exception_type', 'no reason given')}")
+    """What went wrong, from a failed job's status."""
+    info = _execution_error(status)
+    if info:
+        if _ran_out_of_memory(status):
+            return (f"The GPU ran out of memory in the workflow's {info.get('node_type', '?')} step. Make the video "
+                    f"shorter or smaller, or use a workflow with a smaller model.")
+        return (f"ComfyUI failed in its {info.get('node_type', '?')} step: "
+                f"{str(info.get('exception_message', '')).strip() or info.get('exception_type', 'no reason given')}")
     return f"ComfyUI reported an error: {json.dumps(status)[:500]}"
 
 
@@ -835,7 +865,7 @@ def wait_for_history(comfyui_base, prompt_id, timeout_s=3600, poll_s=5):
                 if any(isinstance(m, (list, tuple)) and m and m[0] == "execution_interrupted"
                        for m in status.get("messages") or []):
                     raise JobStopped("cancelled (ComfyUI was told to stop this job)")
-                raise RuntimeError(_comfyui_error_text(status))
+                raise WorkflowFailed(status)
         else:
             # Asked after the history, so a job that finishes in between
             # can be missing from both once, but not three times running.
@@ -1304,7 +1334,7 @@ def write_txt(dest_path, spec, final_negative_prompt, keyframe_prompts=None):
     dest_path.write_text("".join(sections), encoding="utf-8")
 
 
-def update_index(spec, folder_name, workflow_name, used_seeds=None, workflow_id=None):
+def update_index(spec, folder_name, workflow_name, used_seeds=None, workflow_id=None, settings=None):
     index = json.loads(INDEX_PATH.read_text(encoding="utf-8")) if INDEX_PATH.exists() else []
     entry = {
         "number": spec["number"],
@@ -1319,6 +1349,8 @@ def update_index(spec, folder_name, workflow_name, used_seeds=None, workflow_id=
     chosen = dream_step.chosen_workflow({"workflow": workflow_name, "workflow_id": workflow_id})
     if chosen:      # which one, so its results can be told apart later
         entry.update(workflow_id=chosen["id"], workflow_title=chosen["title"])
+    if settings:    # what differed from the workflow's own values
+        entry["workflow_settings"] = settings
     # Replace any existing entry for this number (e.g. a re-render) instead of
     # appending a duplicate.
     index = [e for e in index if e.get("number") != spec["number"]]
@@ -1329,15 +1361,19 @@ def update_index(spec, folder_name, workflow_name, used_seeds=None, workflow_id=
 
 def run_once(spec, template, workflow_cfg, comfyui_base, comfyui_output_dir, seeds=None,
              randomize_seeds=False, positive_prompt=None, negative_prompt=None,
-             image_filename=None, image_filenames=None, guide_strengths=None):
+             image_filename=None, image_filenames=None, guide_strengths=None, settings=None):
     prompt, used_seeds = build_prompt(
         template, workflow_cfg,
         positive_prompt if positive_prompt is not None else spec["positive_prompt"],
         negative_prompt if negative_prompt is not None else spec["negative_prompt"],
         seeds, randomize_seeds, image_filename=image_filename, image_filenames=image_filenames,
-        guide_strengths=guide_strengths)
+        guide_strengths=guide_strengths, settings=settings)
     print(f"[generate_dream] seeds: {', '.join(map(str, used_seeds))}", flush=True)
-    history_entry = run_job(comfyui_base, prompt)
+    try:
+        history_entry = run_job(comfyui_base, prompt)
+    except WorkflowFailed as e:
+        e.seeds = used_seeds
+        raise
     video_item = find_output_video(history_entry)
     tmp_video_path = download_or_locate(comfyui_base, video_item, comfyui_output_dir)
     try:
@@ -1358,8 +1394,9 @@ def main():
     result = {"ok": False, "path": None, "duration": None, "error": None}
     try:
         _render(_parse_args(), result)
-    except (ComfyUINotAnswering, JobStopped, PictureFailed) as e:
-        result.update(error=str(e), comfyui_down=isinstance(e, ComfyUINotAnswering))
+    except (ComfyUINotAnswering, JobStopped, PictureFailed, WorkflowFailed) as e:
+        result.update(error=str(e), comfyui_down=isinstance(e, ComfyUINotAnswering),
+                      out_of_memory=getattr(e, "out_of_memory", False))
     except SystemExit as e:  # the spec itself needs fixing; the text says how
         result["error"] = str(e)
     except Exception as e:
@@ -1569,9 +1606,17 @@ def _render(args, result):
         # The Tale's own weights over the project's (Creative tab).
         fml2v_guide_strengths = dream_step.render_guide_strengths(spec)
 
+    import comfy_wiring
+    settings = dream_step.render_workflow_settings(spec, workflow_id)
+
+    def changed():
+        return comfy_wiring.apply_controls(copy.deepcopy(template), workflow_cfg, settings)
+    if changed():
+        print(f"[generate_dream] workflow settings: {', '.join(f'{k} {v}' for k, v in changed().items())}", flush=True)
     reroll = False
     failures = []
-    for attempt in range(1, MAX_ATTEMPTS + 1):
+    attempt = 1
+    while attempt <= MAX_ATTEMPTS:
         started = time.monotonic()
         try:
             set_stage(f"{workflow_name} (video)")
@@ -1579,7 +1624,7 @@ def _render(args, result):
                 spec, template, workflow_cfg, comfyui_base, args.comfyui_output_dir,
                 None if reroll else seeds, args.randomize_seeds or reroll,
                 image_filename=i2v_image_filename, image_filenames=fml2v_image_filenames,
-                guide_strengths=fml2v_guide_strengths)
+                guide_strengths=fml2v_guide_strengths, settings=settings)
             try:
                 shutil.copy2(tmp_video_path, dest_mp4)
             finally:
@@ -1590,12 +1635,24 @@ def _render(args, result):
                     tmp_video_path.unlink(missing_ok=True)
             write_txt(dest_txt, spec, spec["negative_prompt"],
                       keyframe_prompts=spec.get("fml2v_keyframe_prompts") if is_fml2v else None)
-            update_index(spec, folder_name_safe, workflow_name, used_seeds, workflow_id)
+            update_index(spec, folder_name_safe, workflow_name, used_seeds, workflow_id, changed())
             result.update({"ok": True, "path": str(dest_mp4), "duration": duration,
                            "attempt": attempt, "workflow": workflow_name, "seeds": used_seeds})
             return
         except (ComfyUINotAnswering, JobStopped):
             raise  # waited long enough already / the human's own choice
+        except WorkflowFailed as e:
+            # It would fail the same way again, unless the finished drawing
+            # only has to be decoded in smaller pieces. ComfyUI still has the
+            # drawing: with the same seeds it goes on from there.
+            smaller = comfy_wiring.smaller_pieces(workflow_cfg, settings, e.step) if e.out_of_memory else None
+            if not smaller:
+                raise
+            settings = {**settings, **smaller}
+            dream_step.remember_workflow_settings(spec, workflow_id, smaller)
+            print(f"[generate_dream] >>> the GPU ran out of memory while decoding the video. Decoding it in smaller "
+                  f"pieces ({', '.join(f'{k} {v}' for k, v in changed().items())}), and keeping that for the next videos.", flush=True)
+            seeds, args.randomize_seeds, reroll = e.seeds or seeds, False, False
         except Exception as e:
             # Every try's reason goes in the log the moment it fails: the
             # next try may work, and then nobody would ever learn why the
@@ -1603,12 +1660,12 @@ def _render(args, result):
             failures.append(str(e) or type(e).__name__)
             print(f"[generate_dream] >>> try {attempt} of {MAX_ATTEMPTS} failed after "
                   f"{_took(time.monotonic() - started)}: {failures[-1]}", flush=True)
-            # New seeds only help when a video came out wrong. An error in
-            # ComfyUI (out of memory, say) is not the seeds' doing, and the
-            # human asked for these seeds.
+            # New seeds only help when a video came out wrong. Another error
+            # is not the seeds' doing, and the human asked for these seeds.
             reroll = isinstance(e, UnusableVideo)
             if attempt < MAX_ATTEMPTS:
                 print(f"[generate_dream] trying again with {'new' if reroll else 'the same'} seeds...", flush=True)
+            attempt += 1
     result["error"] = (f"both tries failed: {failures[0]}" if len(set(failures)) == 1 else
                        "; ".join(f"try {i} failed: {why}" for i, why in enumerate(failures, 1)))
 

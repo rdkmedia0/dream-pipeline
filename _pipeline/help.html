@@ -130,6 +130,11 @@
       <p>Below the menus it says whether the workflow you picked is installed. If model files are missing, they are listed with their folder and, where the workflow
          gives one, a link. Install them on the machine that runs ComfyUI, then press Check again.</p>
       <p>After you change a workflow in ComfyUI, press Check again. Videos that already use it keep the earlier version.</p>
+      <p><strong>Advanced</strong>, under the default workflow in Creative, lists the settings this tool found in the workflow: memory,
+         LoRAs, model file and look. They count for every video of the project made with that workflow. A video's page has the same list
+         for that video only. ComfyUI's own file isn't changed.</p>
+      <p>If the GPU runs out of memory while the finished video is decoded, the tool decodes it again in smaller pieces and keeps
+         that setting for the next videos.</p>
       <p><strong>Use for all unapproved</strong> gives the default workflow to every video in this project that isn't approved or uploaded.
          It then opens the ones that already have a video, so you can render them again together. Scripts and pictures stay.</p>
       <h3>Columns</h3>

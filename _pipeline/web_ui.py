@@ -869,6 +869,7 @@ def h_creative_page_get(qs, body):
     its rules with what each is sent with, the video defaults, and which
     AI a draft would call (Gemini is paid per call)."""
     _project_from_qs(qs)
+    threading.Thread(target=_find_workflow_settings, daemon=True).start()    # ComfyUI may have been off
     uses = ds.golden_rules_section_uses()
     if_empty = ds.golden_rules_section_if_empty()
     return {
@@ -888,7 +889,8 @@ def h_creative_page_get(qs, body):
 def h_creative_page_save(qs, body):
     """The Creative tab's one Save: see ds.save_creative_page."""
     project = _project_from_body(body)
-    ds.save_creative_page(project, body.get("fields"), body.get("sections"), body.get("guide_strengths"))
+    ds.save_creative_page(project, body.get("fields"), body.get("sections"), body.get("guide_strengths"),
+                          body.get("workflow_settings"))
     return h_creative_page_get({"project": [project]}, {})
 
 
@@ -1445,7 +1447,7 @@ def h_delete_video(qs, body):
 def _workflows_for_page():
     """The workflows to choose from, and the one a new video starts with."""
     return {"workflows": ds.workflow_choices(), "default_workflow_id": ds.project_default_choice()["id"],
-            "duration_s": ds.project_render_settings()[2]}
+            "duration_s": ds.project_render_settings()[2], "workflow_settings": ds.project_workflow_settings()}
 
 
 def h_manage_rows(qs, body):
@@ -1740,6 +1742,13 @@ def h_manage_guide_strengths_save(qs, body):
     strengths = body["strengths"]
     ds.save_guide_strengths(number, strengths)
     return {"ok": True}
+
+
+def h_manage_workflow_settings_save(qs, body):
+    """A video's own Advanced settings. Body: {number, workflow_id, values:
+    {key: value, or null for the project's again}}."""
+    _project_from_body(body)
+    return {"values": ds.save_video_workflow_settings(int(body["number"]), body["workflow_id"], body.get("values"))}
 
 
 def h_upload_template_get(qs, body):
@@ -2556,6 +2565,38 @@ def _add_workflow(listed, script=None):
     return filename
 
 
+def _find_workflow_settings():
+    """The Advanced settings of workflows taken in before this tool looked
+    for them. Done from the file kept here, so nobody has to add them again;
+    a ComfyUI that is off is asked again at the next look."""
+    import comfy_catalog as cc
+    import comfy_wiring as cw
+    waiting = [f for f, e in ds.load_custom_workflows().items() if e.get("fit") and "controls" not in e]
+    if not waiting or not _FINDING.acquire(blocking=False):
+        return
+    try:
+        types = cc.node_types(ds.load_config()["comfyui_url"])
+        found = {}
+        for filename in waiting:
+            try:
+                prompt = json.loads(ds.workflow_file(filename).read_text(encoding="utf-8"))
+                found[filename] = cw.controls(prompt, types, ds.load_custom_workflows()[filename])
+            except (KeyError, OSError, ValueError):
+                pass        # an add-on or the file is gone: it can't render either
+        registry = ds.load_custom_workflows()
+        for filename, controls in found.items():
+            if filename in registry:
+                registry[filename].setdefault("controls", controls)
+        ds.save_custom_workflows(registry)
+    except cc.ComfyError:
+        pass
+    finally:
+        _FINDING.release()
+
+
+_FINDING = threading.Lock()
+
+
 def _comfy_workflow_info(base, listed):
     """One saved workflow for the list in Settings. One this tool can't use
     is listed too, with the reason: it is the user's own, so they'd look for it."""
@@ -2893,6 +2934,7 @@ ROUTES = {
     ("POST", "/api/manage/delete-image"): h_manage_delete_image,
     ("POST", "/api/manage/rename-image"): h_manage_rename_image,
     ("POST", "/api/manage/guide-strengths"): h_manage_guide_strengths_save,
+    ("POST", "/api/manage/workflow-settings"): h_manage_workflow_settings_save,
     ("GET", "/api/creative-fields"): h_creative_fields_get,
     ("GET", "/api/creative-page"): h_creative_page_get,
     ("POST", "/api/creative-page"): h_creative_page_save,
@@ -3199,6 +3241,7 @@ def serve(port=8420, host="127.0.0.1", initial_project=None):
         url += f"?project={urllib.parse.quote(initial_project)}"
     print(f"[web_ui] serving on {url} (bound to {host})")
     threading.Thread(target=_comfyui_progress_listener, daemon=True).start()
+    threading.Thread(target=_find_workflow_settings, daemon=True).start()
     if host == "127.0.0.1":
         threading.Timer(0.5, lambda: webbrowser.open(url)).start()
     try:
@@ -3213,7 +3256,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.21.1</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.22.0</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
@@ -7770,10 +7813,21 @@ function setRowWorkflow(tr, id) {
 app.addEventListener('change', ev => {
   const pick = ev.target.closest('#tale-page .mf-wf-pick');
   if (pick) setRowWorkflow(pick.closest('tr'), pick.value);
+  const el = ev.target.closest('.wfs-video [data-wfs]');
+  if (el) {
+    const wf = rowWorkflow(el.closest('tr'));
+    saveVideoSetting(el, el.dataset.wfs, wfsTyped(wf, el, wfsOwn(wf, state.projectWorkflowSettings)));
+  }
 });
+app.addEventListener('toggle', ev => {
+  if (!ev.target.matches || !ev.target.matches('.wfs-video') || !ev.target.isConnected) return;
+  state.wfsOpen = { ...state.wfsOpen, [ev.target.closest('tr').dataset.number]: ev.target.open };
+}, true);
 app.addEventListener('click', ev => {
   const b = ev.target.closest('#tale-page [data-wf-reset]');
   if (b) setRowWorkflow(b.closest('tr'), state.defaultWorkflow);
+  const back = ev.target.closest('.wfs-video [data-wfs-back]');
+  if (back) saveVideoSetting(back, back.dataset.wfsBack, undefined);
 });
 
 // [1,2,3,7] -> "#1-#3, #7"
@@ -9756,6 +9810,7 @@ function takeWorkflows(data) {
   state.workflows = data.workflows;
   state.defaultWorkflow = data.default_workflow_id;
   state.videoSeconds = data.duration_s;
+  state.projectWorkflowSettings = data.workflow_settings;
   return data;
 }
 // One the tool no longer has still shows its pictures, by its family.
@@ -9786,6 +9841,76 @@ const WORKFLOW_HOW = {
   two: 'Two key frames guide the video: it starts on First (F) and ends on Last (L). ' +
        'Draw F first: L is drawn from it. Empty pictures are drawn when you render.',
 };
+// A workflow's Advanced settings (F63), on the Creative tab for the project
+// and on a video's page for that video: the ones the server found in the
+// workflow (comfy_wiring.controls), each with the value in use. base is what
+// holds without a value of its own here.
+const WFS_GROUPS = [
+  ['memory', 'Memory', 'The finished video is decoded in pieces. Smaller pieces need less GPU memory.'],
+  ['lora', 'LoRAs', 'How strongly each one counts. 0 turns it off.'],
+  ['model', 'Model', ''],
+  ['look', 'Look', ''],
+];
+const wfsShort = v => typeof v === 'number' ? String(Math.round(v * 10000) / 10000) : String(v);
+const wfsOwn = (wf, kept) => (kept || {})[wf.settings_key] || {};
+const wfsBase = (c, project) => (c.key in project ? project[c.key] : c.value);
+function wfsCount(wf, own, project = {}) {
+  return (wf.controls || []).filter(c => c.key in own && own[c.key] !== wfsBase(c, project)).length;
+}
+function wfSettingsHtml(wf, own, project, id) {
+  const back = project ? "Use the project's" : "Use the workflow's";
+  const row = (c, i) => {
+    const base = wfsBase(c, project || {}), value = c.key in own ? own[c.key] : base, changed = value !== base;
+    const attrs = `id="${id}-${i}" data-wfs="${esc(c.key)}"`;
+    const field = c.choices
+      ? `<select ${attrs}>${c.choices.map(v => `<option value="${esc(v)}"${v === value ? ' selected' : ''}>${esc(v)}</option>`).join('')}</select>`
+      : `<input type="number" inputmode="decimal" ${attrs} value="${esc(wfsShort(value))}" step="${c.step && !(c.whole && c.step > 1) ? c.step : c.whole ? 1 : 0.05}"${c.min !== undefined ? ` min="${c.min}"` : ''}${c.max !== undefined ? ` max="${c.max}"` : ''}>`;
+    return `<div class="wfs-row${c.choices ? ' is-wide' : ''}${changed ? ' is-changed' : ''}"><label for="${id}-${i}">${esc(c.label)}</label>${field}
+      ${changed ? `<button type="button" class="wfs-back" data-wfs-back="${esc(c.key)}">${back}: ${esc(wfsShort(base))}</button>` : ''}</div>`;
+  };
+  return WFS_GROUPS.map(([key, name, help]) => {
+    const rows = (wf.controls || []).map((c, i) => c.group === key ? row(c, i) : '').join('');
+    return rows ? `<div class="wfs-group" role="group" aria-label="${name}"><h4>${name}</h4>${help ? `<p class="wfs-help">${help}</p>` : ''}${rows}</div>` : '';
+  }).join('');
+}
+// What was typed, or undefined when it says no more than what holds anyway.
+function wfsTyped(wf, el, project = {}) {
+  const c = wf.controls.find(x => x.key === el.dataset.wfs);
+  const value = c.choices ? el.value : el.value.trim() === '' ? wfsBase(c, project) : Number(el.value);
+  return value === wfsBase(c, project) ? undefined : value;
+}
+function wfsDetailsHtml(inner, count, cls, open) {
+  return `<details class="wfs ${cls}"${open ? ' open' : ''}><summary><span>Advanced</span><span class="wfs-count">${count ? `${count} changed` : ''}</span>${CP_CHEVRON}</summary>
+    <div class="wfs-body">${inner}</div></details>`;
+}
+function videoSettingsHtml(row, wf) {
+  if (row.uploaded || !(row.positive_prompt || '').trim() || !(wf.controls || []).length) return '';
+  const own = wfsOwn(wf, row.workflow_settings), project = wfsOwn(wf, state.projectWorkflowSettings);
+  return wfsDetailsHtml(`<p class="wfs-help">For this video only. Saved as you change it, used by the next render.</p>
+    <p class="wfs-error" role="alert" hidden></p>${wfSettingsHtml(wf, own, project, `wfs-${row.number}`)}`,
+    wfsCount(wf, own, project), 'wfs-video', (state.wfsOpen || {})[row.number]);
+}
+async function saveVideoSetting(el, key, value) {
+  const box = el.closest('.wfs-video'), tr = el.closest('tr'), number = parseInt(tr.dataset.number, 10);
+  const row = (state.manageRows || []).find(r => r.number === number), wf = rowWorkflow(tr);
+  const said = box.querySelector('.wfs-error');
+  try {
+    const { values } = await api('POST', '/api/manage/workflow-settings', { project: state.project, number, workflow_id: wf.id,
+      values: { [key]: value === undefined ? null : value } });
+    row.workflow_settings = { ...row.workflow_settings, [wf.settings_key]: values };
+  } catch (e) {
+    said.textContent = e.message;
+    said.hidden = false;
+    return;
+  }
+  // Only the list is drawn again: a prompt being typed beside it stays.
+  if (!box.isConnected) return;
+  const focus = document.activeElement && document.activeElement.id;
+  box.outerHTML = videoSettingsHtml(row, wf);
+  const again = focus && document.getElementById(focus);
+  if (again) again.focus();
+}
+
 function manageSlotsHtml(row, wf) {
   const type = wf.type, how = type === 'fml' && wf.slots.length === 2 ? 'two' : type;
   if (!(state.view === 'tales' && inNewShell())) return manageSlotsInnerHtml(row, wf);
@@ -9796,7 +9921,7 @@ function manageSlotsHtml(row, wf) {
   const body = type === 't2v'
     ? '<p class="mf-wf-none muted">No pictures: the video is made from the script alone.</p>'
     : `<p class="mf-wf-none mf-wf-how muted">${WORKFLOW_HOW[how]}</p><div class="mf-wf-body mf-wf-${type}${how === 'two' ? ' mf-wf-two' : ''}">${manageSlotsInnerHtml(row, wf)}</div>`;
-  return taleFieldHelpHtml('workflow') + tabs + (locked ? '<p class="mf-wf-none muted">Uploaded: the workflow is fixed.</p>' : '') + body;
+  return taleFieldHelpHtml('workflow') + tabs + (locked ? '<p class="mf-wf-none muted">Uploaded: the workflow is fixed.</p>' : '') + body + videoSettingsHtml(row, wf);
 }
 
 function manageSlotsInnerHtml(row, wf) {
@@ -12826,6 +12951,7 @@ function creativePageHtml(d) {
         <select id="cp-workflow"><option value="">Same as Settings: ${esc(wfName(cpWorkflow('')))}</option>${wfOptionsHtml(d.workflows || [], d.default_workflow_id, d.duration_s)}</select>
         <p class="cp-help" id="cp-workflow-note" hidden></p>
       </div>
+      <div id="cp-advanced"></div>
       <div class="cp-field" role="group" aria-labelledby="cp-w-label" id="cp-weights"${cpWorkflow(d.default_workflow_id).weights.length ? '' : ' hidden'}>
         <div class="cp-label-row"><span class="cp-label" id="cp-w-label">Picture weights</span>${cpQ('weights', 'Picture weights')}</div>${cpTip('weights', CP_TIPS.weights)}
         ${CP_WEIGHTS.map(([k, label]) => `<label class="cp-weight" data-cp-weight="${k}"><span>${label}</span>
@@ -12877,8 +13003,11 @@ function renderCreativePage(d, keep) {
   const container = document.getElementById('creative-editor-content');
   if (!container) return;
   const open = keep ? [...container.querySelectorAll('details.cp-rule[open]')].map(el => el.dataset.key) : [];
+  const advanced = keep && !!container.querySelector('.wfs-project[open]');
   creativePage.data = d;
   creativePage.emptyReasons = {};
+  creativePage.settings = JSON.parse(JSON.stringify(d.workflow_settings || {}));
+  creativePage.advancedFor = null;
   creativePage.lastLength = Number(d.duration_s) || 24;
   window.__grWordLimit = d.word_limit || 1000;
   window.__grSectionDefs = d.section_defs || [];
@@ -12889,6 +13018,7 @@ function renderCreativePage(d, keep) {
   creativePage.saved = cpCollect();
   wireCreativePage(container);
   updateCreativeState();
+  if (advanced && container.querySelector('.wfs-project')) container.querySelector('.wfs-project').open = true;
 }
 
 function wireCreativePage(container) {
@@ -12924,6 +13054,7 @@ function wireCreativePage(container) {
         document.getElementById('cp-len-m').focus();
       }
     }
+    if (t.dataset.wfs) cpSetSetting(t.dataset.wfs, wfsTyped(cpWorkflow(document.getElementById('cp-workflow').value), t));
     if (t.id === 'cp-size') {
       const wrap = document.getElementById('cp-size-custom-wrap');
       wrap.hidden = t.value !== 'custom';
@@ -12936,6 +13067,8 @@ function wireCreativePage(container) {
     if (ev.target.matches && ev.target.matches('details.cp-rule') && ev.target.open) ev.target.querySelectorAll('textarea').forEach(cpGrow);
   }, true);
   container.addEventListener('click', ev => {
+    const back = ev.target.closest('[data-wfs-back]');
+    if (back) { cpSetSetting(back.dataset.wfsBack, undefined); updateCreativeState(); return; }
     const b = ev.target.closest('[data-cp]');
     if (!b) return;
     const act = b.dataset.cp;
@@ -12993,7 +13126,37 @@ function cpCollect() {
     },
     sections: collectGoldenRulesSections(),
     guide_strengths: Object.fromEntries(CP_WEIGHTS.map(([k]) => [k, Number(q(`#cp-w-${k}`).value)])),
+    workflow_settings: JSON.parse(JSON.stringify(creativePage.settings)),
   };
+}
+
+function cpSettingPairs(now, was) {
+  return [...new Set([...Object.keys(now), ...Object.keys(was)])].flatMap(name => {
+    const a = now[name] || {}, b = was[name] || {};
+    return [...new Set([...Object.keys(a), ...Object.keys(b)])].map(k => [a[k], b[k]]);
+  });
+}
+
+// The Advanced settings of the workflow picked above. Drawn again when that
+// changes or a value does, not while one is being typed.
+function cpDrawAdvanced(force) {
+  const box = document.getElementById('cp-advanced'), wf = cpWorkflow(document.getElementById('cp-workflow').value);
+  if (!force && creativePage.advancedFor === wf.id) return;
+  creativePage.advancedFor = wf.id;
+  const open = !!box.querySelector('details[open]'), focus = document.activeElement && document.activeElement.id;
+  const own = wfsOwn(wf, creativePage.settings);
+  box.innerHTML = !(wf.controls || []).length ? '' : wfsDetailsHtml(
+    `<p class="wfs-help">For every video of this project made with ${esc(wfName(wf))}. A video can have its own on its page.</p>${wfSettingsHtml(wf, own, null, 'cp-wfs')}`,
+    wfsCount(wf, own), 'wfs-project', open);
+  const again = focus && box.querySelector(`#${CSS.escape(focus)}`);
+  if (again) again.focus();
+}
+function cpSetSetting(key, value) {
+  const wf = cpWorkflow(document.getElementById('cp-workflow').value);
+  const own = { ...wfsOwn(wf, creativePage.settings) };
+  if (value === undefined) delete own[key]; else own[key] = value;
+  creativePage.settings[wf.settings_key] = own;
+  cpDrawAdvanced(true);
 }
 
 // How many things differ from the last save: each field, each weight and
@@ -13005,6 +13168,7 @@ function cpChanges(now, was) {
     [f.concept_directive.trim(), g.concept_directive.trim()],
     [f.duration_s, g.duration_s], [f.resolution, g.resolution], [f.default_workflow_id, g.default_workflow_id],
     ...CP_WEIGHTS.map(([k]) => [now.guide_strengths[k], was.guide_strengths[k]]),
+    ...cpSettingPairs(now.workflow_settings, was.workflow_settings),
     ...Object.keys(was.sections).map(k => [(now.sections[k] || '').trim(), (was.sections[k] || '').trim()]),
   ];
   return pairs.filter(([a, b]) => String(a) !== String(b)).length;
@@ -13033,6 +13197,7 @@ function updateCreativeState() {
   const now = cpCollect();
   CP_WEIGHTS.forEach(([k]) => { document.getElementById(`cp-w-${k}-out`).textContent = now.guide_strengths[k].toFixed(2); });
   const wf = cpWorkflow(now.fields.default_workflow_id), wfNote = document.getElementById('cp-workflow-note');
+  cpDrawAdvanced();
   document.getElementById('cp-weights').hidden = !wf.weights.length;
   root.querySelectorAll('[data-cp-weight]').forEach(el => { el.hidden = !wf.weights.includes(el.dataset.cpWeight); });
   wfNote.hidden = !wfTooLong(wf, now.fields.duration_s);

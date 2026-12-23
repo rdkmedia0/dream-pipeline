@@ -206,6 +206,79 @@ class FitTest(unittest.TestCase):
         self.assertEqual(cw.fit(two, TYPES, "2|prompt")[1]["wiring"]["positive"], "2")
 
 
+class SettingsTest(unittest.TestCase):
+    """The settings worth offering are found by what ComfyUI calls them."""
+    TYPES = {**TYPES,
+             "Unet": kind({"unet_name": [["ltx-2.5-a.gguf", "ltx-2.5-b.gguf", "wan2.2-a.gguf"], {}]}, ["MODEL"]),
+             "Lora": kind({"model": ["MODEL"], "lora_name": [["x.safetensors"], {}], "strength_model": ["FLOAT", {"min": -100, "max": 100}],
+                           "strength_clip": ["FLOAT", {}]}, ["MODEL"]),
+             "Rows": kind({"model": ["MODEL"]}, ["MODEL"]),
+             "Squeeze": kind({"image": ["IMAGE"], "img_compression": ["INT", {"min": 0, "max": 100}]}, ["IMAGE"]),
+             "Pass": kind({"model": ["MODEL"], "latent": ["LATENT"], "text": TEXT, "a": ["IMAGE"], "b": ["IMAGE"],
+                           "steps": ["INT", {"min": 1, "max": 100}], "cfg": ["FLOAT", {"min": 0, "max": 100, "step": 0.1}],
+                           "sampler_name": [["euler", "dpm"], {}]}, ["LATENT"]),
+             "Decode": kind({"samples": ["LATENT"], "tile_size": ["INT", {"min": 64, "max": 4096, "step": 32}], "overlap": ["INT", {"min": 0}],
+                             "temporal_size": ["INT", {"min": 8, "max": 4096, "step": 4}],
+                             "temporal_overlap": ["INT", {"min": 4, "max": 4096, "step": 4}]}, ["IMAGE"]),
+             "Combine": kind({"images": ["IMAGE"], "video": ["BOOLEAN", {}]}, [], output_node=True)}
+
+    def setUp(self):
+        row = {"on": True, "lora": "sub/flow.safetensors", "strength": 0.8, "strengthTwo": None}
+        self.prompt = {
+            "1": node("Unet", unet_name="ltx-2.5-a.gguf"), "2": node("Lora", model=["1", 0], lora_name="x.safetensors", strength_model=0.3, strength_clip=0.3),
+            "3": node("Rows", model=["2", 0], lora_1=row, lora_2={**row, "on": False, "lora": "off.safetensors"}),
+            "20": node("LoadImage", image="a.png"), "21": node("LoadImage", image="b.png"),
+            "22": node("Squeeze", image=["20", 0], img_compression=18), "23": node("Squeeze", image=["21", 0], img_compression=18),
+            # The second pass is listed first: the order is the one they run in.
+            "5": node("Pass", model=["3", 0], latent=["4", 0], text=["9", 0], a=["22", 0], b=["23", 0], steps=4, cfg=2.0, sampler_name="dpm"),
+            "4": node("Pass", model=["3", 0], text=["9", 0], a=["22", 0], b=["23", 0], steps=["8", 0], cfg=1.0, sampler_name="euler"),
+            "6": node("Decode", samples=["5", 0], tile_size=512, overlap=64, temporal_size=2048, temporal_overlap=8),
+            "7": node("Combine", images=["6", 0], video=True), "8": node("Int", value=20), "9": node("Text", value="A cat")}
+        found = {"seed_fields": {}}
+        found["controls"] = cw.controls(self.prompt, self.TYPES, found)
+        self.wiring, self.by = found, {c["label"]: c for c in found["controls"]}
+
+    def applied(self, **by_label):
+        prompt = json.loads(json.dumps(self.prompt))
+        said = cw.apply_controls(prompt, self.wiring, {self.by[k.replace("_", " ")]["key"]: v for k, v in by_label.items()})
+        return prompt, said
+
+    def test_what_is_offered(self):
+        self.assertEqual({k: c["value"] for k, c in self.by.items()}, {
+            "Tile size": 512, "Tile overlap": 64, "Frames per piece": 2048, "Frames shared by two pieces": 8,
+            "x": 0.3, "flow": 0.8, "Model file": "ltx-2.5-a.gguf", "Steps 1": 20, "Steps 2": 4, "Guidance 1": 1.0, "Guidance 2": 2.0,
+            "Sampler 1": "euler", "Sampler 2": "dpm", "Picture compression": 18})
+        self.assertEqual(self.by["Model file"]["choices"], ["ltx-2.5-a.gguf", "ltx-2.5-b.gguf"])    # never another model
+
+    def test_values_go_where_they_belong(self):
+        prompt, said = self.applied(Steps_1=30, flow=0, x=0, Model_file="ltx-2.5-b.gguf", Picture_compression=30, Guidance_2=2.0)
+        at = {i: n["inputs"] for i, n in prompt.items()}
+        self.assertEqual((at["8"]["value"], at["5"]["steps"], at["1"]["unet_name"]), (30, 4, "ltx-2.5-b.gguf"))
+        self.assertEqual((at["3"]["lora_1"]["on"], at["3"]["lora_2"]), (False, self.prompt["3"]["inputs"]["lora_2"]))
+        self.assertEqual((at["2"]["strength_model"], at["2"]["strength_clip"]), (0, 0))
+        self.assertEqual((at["22"]["img_compression"], at["23"]["img_compression"]), (30, 30))
+        self.assertNotIn("Guidance 2", said)        # its own value is no change
+
+    def test_a_value_it_can_not_take(self):
+        with self.assertRaisesRegex(ValueError, "Tile size must be between 64 and 4096"):
+            cw.clean_setting(self.by["Tile size"], 9)
+        self.assertEqual(cw.clean_setting(self.by["Tile size"], 500), 512)
+        self.assertEqual(self.applied(Model_file="gone.gguf")[1], {})
+
+    def test_what_the_tool_fills_in_itself_is_not_offered(self):
+        found = cw.controls(self.prompt, self.TYPES, {"lengths": [{"node": "8", "field": "value"}]})
+        self.assertNotIn("Steps 1", [c["label"] for c in found])
+
+    def test_smaller_pieces_until_there_is_nothing_smaller(self):
+        values = {}
+        for tile, frames in ((512, 64), (256, 64)):
+            values.update(cw.smaller_pieces(self.wiring, values, "6"))
+            now = {**{c["key"]: c["value"] for c in self.wiring["controls"]}, **values}
+            self.assertEqual((now["6|tile_size"], now["6|temporal_size"]), (tile, frames))
+        self.assertIsNone(cw.smaller_pieces(self.wiring, values, "6"))
+        self.assertIsNone(cw.smaller_pieces(self.wiring, {}, "5"))      # not the step that decodes
+
+
 class RenderTest(unittest.TestCase):
     def build(self, prompt, **more):
         prompt, found = cw.fit(prompt, TYPES)

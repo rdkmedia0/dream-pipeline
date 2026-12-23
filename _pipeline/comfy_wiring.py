@@ -419,6 +419,7 @@ def fit(prompt, types, script=None):
     wiring["lengths"] = _length(view, notes)
     if not wiring["lengths"]:
         notes.append("Its length can't be set from here.")
+    wiring["controls"] = controls(prompt, types, wiring)
     return prompt, {"kind": kind, "wiring": wiring, "notes": notes, "texts": []}
 
 
@@ -469,6 +470,191 @@ def _strengths(view, loads):
     # One number for two pictures can't be set for each.
     places = [(k["node"], k["field"]) for k in out.values()]
     return out if len(set(places)) == len(places) else {}
+
+
+# --- Settings worth changing from here (F63) --------------------------------
+#
+# A workflow has a hundred values and most only break it. These are the ones
+# people change, by the names ComfyUI's steps give them, so they are found in
+# any workflow. What has none of them simply offers none.
+
+SETTINGS = {
+    "temporal_size": ("memory", "Frames per piece"), "temporal_overlap": ("memory", "Frames shared by two pieces"),
+    "tile_size": ("memory", "Tile size"), "overlap": ("memory", "Tile overlap"),
+    "unet_name": ("model", "Model file"), "ckpt_name": ("model", "Model file"),
+    "steps": ("look", "Steps"), "cfg": ("look", "Guidance"), "guidance": ("look", "Guidance"),
+    "video_cfg": ("look", "Guidance, video"), "audio_cfg": ("look", "Guidance, sound"),
+    "sampler_name": ("look", "Sampler"), "scheduler": ("look", "Scheduler"), "shift": ("look", "Shift"),
+    "img_compression": ("look", "Picture compression"), "crf": ("look", "File compression (CRF)"),
+}
+GROUPS = ("memory", "lora", "model", "look")
+PIECE_FRAMES, PIECE_OVERLAP, SMALL_TILE = 64, 16, 256
+
+
+def _run_order(view):
+    """The steps in the order they run, so the first pass comes first."""
+    done, out = set(), []
+
+    def visit(node_id):
+        if node_id in done:
+            return
+        done.add(node_id)
+        for value in view.prompt[node_id]["inputs"].values():
+            if view.link(value):
+                visit(str(value[0]))
+        out.append(node_id)
+    for node_id in view.prompt:
+        visit(node_id)
+    return out
+
+
+def _file_label(name):
+    return re.split(r"[\\/]", str(name))[-1].rsplit(".", 1)[0]
+
+
+def _used_places(wiring):
+    """What this tool fills in itself: script, pictures, seeds, size, length, weights."""
+    knobs = [k for v in (wiring.get("size") or {}).values() for k in v] + (wiring.get("ratios") or []) \
+        + (wiring.get("lengths") or []) + list((wiring.get("strengths") or {}).values())
+    return {(k["node"], k["field"]) for k in knobs} | {
+        (i, k.get("field")) for i, k in (wiring.get("seed_fields") or {}).items()}
+
+
+def controls(prompt, types, wiring):
+    """The settings of a fitted workflow that are worth offering, each with
+    where it is, its own value and its limits. "key" stays the same when the
+    workflow is changed in ComfyUI, as its steps keep their numbers there."""
+    view, used, out = _View(prompt, types), _used_places(wiring), []
+
+    def add(group, label, step, field, knob=None, **more):
+        node_id, name = knob or (step, field)
+        if (node_id, name) in used:
+            return
+        used.add((node_id, name))
+        value = prompt[node_id]["inputs"][name]
+        limits = {**_limits(view, step, field), "node": node_id, "field": name}
+        limits["whole"] = isinstance(value, int) and limits["whole"]
+        out.append({"key": f"{node_id}|{name}", "group": group, "label": label, "step_of": step, "name": _last(field),
+                    "value": value, **limits, **more})
+
+    for step in _run_order(view):
+        inputs, makes = prompt[step]["inputs"], view.makes(step)
+        if cc.constant(prompt, inputs.get("bypass")) or makes and makes <= {"STRING"}:
+            continue
+        for field, value in inputs.items():
+            row = isinstance(value, dict) and {"on", "lora", "strength"} <= set(value)
+            strength = next((f for f in ("strength_model", "strength") if f in inputs), None) if _last(field) == "lora_name" else None
+            if row and value["on"] and isinstance(value["lora"], str):
+                out.append({"key": f"{step}|{field}|{value['lora']}", "group": "lora", "label": _file_label(value["lora"]),
+                            "step_of": step, "name": "lora", "value": value["strength"], "node": step, "field": field,
+                            "whole": False, "min": min(0, value["strength"]), "max": max(2, value["strength"])})
+            elif strength and isinstance(value, str) and _is_number(inputs[strength]):
+                out.append({"key": f"{step}|{strength}|{value}", "group": "lora", "label": _file_label(value), "step_of": step,
+                            "name": "lora", "value": inputs[strength], "node": step, "field": strength, "whole": False,
+                            "min": min(0, inputs[strength]), "max": max(2, inputs[strength])})
+            name = _last(field)
+            if name not in SETTINGS:
+                continue
+            group, label = SETTINGS[name]
+            if group == "memory" and ("tile_size" not in inputs or "IMAGE" not in makes):
+                continue        # only where the finished video is decoded
+            choices = cc._choices(view.specs(step).get(field) or [])
+            if isinstance(value, str) and choices:
+                if group == "model":
+                    # Another file of the same model, never another model.
+                    choices = [c for c in choices if cc._model_key(c) == cc._model_key(value)]
+                if value in choices and len(choices) > 1:
+                    add(group, label, step, field, choices=choices)
+            elif not isinstance(value, str) and not choices:
+                knobs = _knobs(view, step, field)
+                if len(knobs) == 1 and knobs[0] != "picture":
+                    add(group, label, step, field, knobs[0])
+    # How closely it follows a picture, where that isn't a weight already.
+    pictures = wiring.get("image_nodes") or ({"": wiring["image_node"]} if wiring.get("image_node") else {})
+    for role, load in pictures.items():
+        for step, field in _places(view, load) if load in prompt and role not in (wiring.get("strengths") or {}) else ():
+            beside = _beside(field, "strength")
+            knobs = _knobs(view, step, beside)
+            if len(knobs) == 1 and knobs[0] != "picture":
+                add("look", f"{role} picture weight".strip().capitalize(), step, beside, knobs[0])
+    order = {step: i for i, step in enumerate(_run_order(view))}
+    out.sort(key=lambda c: (GROUPS.index(c["group"]), order[c["step_of"]] if c["group"] == "memory" else 0))
+    # Every picture goes through the same compression: one setting for all.
+    first = next((c for c in out if c["name"] == "img_compression"), None)
+    same = [c for c in out if c["name"] == "img_compression" and c["value"] == first["value"]] if first else []
+    if len(same) > 1:
+        first["also"] = [[c["node"], c["field"]] for c in same[1:]]
+        out = [c for c in out if c not in same[1:]]
+    names = [c["label"] for c in out]
+    for i, c in enumerate(out):
+        if names.count(c["label"]) > 1:
+            c["label"] += f" {names[:i + 1].count(names[i])}"
+    return out
+
+
+def _is_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def clean_setting(control, value):
+    """A typed value as this setting takes it. ValueError says what it takes."""
+    if control.get("choices"):
+        if value not in control["choices"]:
+            raise ValueError(f"{control['label']}: {value} isn't one of its choices.")
+        return value
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"{control['label']} must be a number.") from None
+    low, high = control.get("min"), control.get("max")
+    if value != value or low is not None and value < low or high is not None and value > high:
+        between = f"between {low:g} and {high:g}" if low is not None and high is not None else \
+            f"at least {low:g}" if low is not None else f"at most {high:g}" if high is not None else "a number"
+        raise ValueError(f"{control['label']} must be {between}.")
+    if control.get("step") and low is not None:
+        value = min(low + round((value - low) / control["step"]) * control["step"], high if high is not None else value + 1)
+    return int(round(value)) if control.get("whole") else round(value, 4)
+
+
+def apply_controls(prompt, wiring, values):
+    """Writes the settings chosen here into a workflow. Returns {label:
+    value} of those that differ from its own."""
+    changed = {}
+    for control in wiring.get("controls") or []:
+        if control["key"] not in (values or {}):
+            continue
+        try:
+            value = clean_setting(control, values[control["key"]])
+        except ValueError:
+            continue            # a file that is gone since, or a limit that changed
+        inputs, field = prompt[control["node"]]["inputs"], control["field"]
+        if value == control["value"]:
+            continue
+        if control["name"] == "lora" and isinstance(inputs[field], dict):
+            inputs[field] = {**inputs[field], "on": value != 0, "strength": value}
+        elif control.get("choices"):
+            inputs[field] = value
+        else:
+            for node_id, name in [(control["node"], field), *control.get("also", [])]:
+                prompt[node_id]["inputs"][name] = value
+            if control["name"] == "lora" and value == 0 and _is_number(inputs.get("strength_clip")):
+                inputs["strength_clip"] = 0.0
+        changed[control["label"]] = value
+    return changed
+
+
+def smaller_pieces(wiring, values, step):
+    """The next smaller way to decode, after the GPU ran out of memory in
+    that step: {key: value}, or None when it can't be made smaller."""
+    mine = {c["name"]: c for c in wiring.get("controls") or [] if c["group"] == "memory" and c["step_of"] == step}
+    now = {name: (values or {}).get(c["key"], c["value"]) for name, c in mine.items()}
+    if now.get("temporal_size", 0) > PIECE_FRAMES:
+        new = {"temporal_size": PIECE_FRAMES, "temporal_overlap": PIECE_OVERLAP}
+    elif now.get("tile_size", 0) > SMALL_TILE:
+        new = {"tile_size": SMALL_TILE, "overlap": min(now.get("overlap", 0), SMALL_TILE // 4)}
+    else:
+        return None
+    return {mine[name]["key"]: value for name, value in new.items() if name in mine}
 
 
 # --- Filling it in ----------------------------------------------------------

@@ -2247,3 +2247,24 @@ a.st-file-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 
   #settings-card-body { padding-bottom: calc(24px + env(safe-area-inset-bottom, 0px)); }
   .st-row-body input:not([type="checkbox"]):not([type="file"]), .st-row-body select { font-size: 16px; }
 }
+
+/* A workflow's Advanced settings, on the Creative tab and a video's page. */
+.wfs { margin-top: 0.75rem; border: 1px solid var(--border); border-radius: 10px; }
+.wfs > summary { display: flex; align-items: center; gap: 8px; min-height: 44px; padding: 0 12px; cursor: pointer; list-style: none; font-weight: 600; font-size: 14px; }
+.wfs > summary::-webkit-details-marker { display: none; }
+.wfs > summary .cp-chev { transition: transform 0.15s ease; }
+.wfs[open] > summary .cp-chev { transform: rotate(180deg); }
+.wfs-count { margin-left: auto; font-size: 12px; font-weight: 500; color: var(--muted-fg); }
+.wfs-body { padding: 0 12px 12px; }
+.wfs-group { margin-top: 14px; }
+.wfs-group h4 { margin: 0 0 4px; font-size: 13px; font-weight: 650; }
+.wfs-help { margin: 0 0 6px; font-size: 12px; line-height: 1.45; color: var(--muted-fg); }
+.wfs-error { margin: 6px 0; font-size: 13px; color: var(--danger); }
+.wfs-row { display: grid; grid-template-columns: minmax(0, 1fr) 6.5rem; align-items: center; gap: 2px 12px; padding: 4px 0; }
+.wfs-row.is-wide { grid-template-columns: minmax(0, 1fr) minmax(0, 13rem); }
+.wfs-row label { width: auto; margin: 0; font-size: 13px; font-weight: 400; overflow-wrap: anywhere; }
+.wfs-row.is-changed label { font-weight: 650; }
+.wfs-row input, .wfs-row select { width: 100%; min-width: 0; margin: 0; min-height: 40px; font-variant-numeric: tabular-nums; }
+.wfs-row input { text-align: right; }
+.wfs-back { grid-column: 1 / -1; justify-self: end; max-width: 100%; min-height: 32px; padding: 0 2px; border: 0; background: none; box-shadow: none; color: var(--accent); font-size: 12px; overflow-wrap: anywhere; text-align: right; }
+@media (prefers-reduced-motion: reduce) { .wfs > summary .cp-chev { transition: none; } }

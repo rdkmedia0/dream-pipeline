@@ -468,6 +468,9 @@ def _describe_workflow(filename, type_, entry=None):
     # The name ComfyUI shows. One that isn't from there has only its file's.
     return {"id": filename, "title": entry.get("title") or filename.removesuffix(".json"), "builtin": builtin,
             "type": type_, "workflow": TYPE_TO_WORKFLOW[type_], "slots": list(slots), "label": slots_label(slots),
+            "settings_key": entry.get("template") or filename,
+            "controls": [{k: c[k] for k in ("key", "group", "label", "value", "min", "max", "step", "choices", "whole") if k in c}
+                         for c in entry.get("controls") or []],
             "weights": [s for s in slots if s in (weights or ())], "max_s": comfy_wiring.longest(entry)}
 
 
@@ -1395,6 +1398,81 @@ def render_guide_strengths(spec):
     return merged or None
 
 
+# A workflow's Advanced settings (F63): only what was changed is kept, by the
+# workflow's name in ComfyUI, so a newer version of it keeps them. The
+# project's are in video_defaults.json, a video's own in its script file.
+
+def workflow_controls(workflow_id):
+    return (load_custom_workflows().get(workflow_id) or {}).get("controls") or []
+
+
+def workflow_settings_key(workflow_id):
+    return (load_custom_workflows().get(workflow_id) or {}).get("template") or workflow_id
+
+
+def _settings_in(holder):
+    kept = holder.get("workflow_settings")
+    return {k: v for k, v in kept.items() if isinstance(v, dict)} if isinstance(kept, dict) else {}
+
+
+def project_workflow_settings():
+    return _settings_in(_video_defaults())
+
+
+def render_workflow_settings(spec, workflow_id):
+    """{key: value} a render sends: the video's own over the project's."""
+    key = workflow_settings_key(workflow_id)
+    return {**project_workflow_settings().get(key, {}), **_settings_in(spec).get(key, {})}
+
+
+def clean_workflow_settings(sent):
+    """What the Creative tab sends, {workflow: {key: value}}, over what is
+    kept. A value that is the workflow's own isn't kept: it stays its own."""
+    import comfy_wiring
+    out = dict(project_workflow_settings())
+    known = {e["template"]: e.get("controls") or [] for e in load_custom_workflows().values() if e.get("template")}
+    for name, values in (sent or {}).items():
+        if name not in known or not isinstance(values, dict):
+            continue
+        found = {c["key"]: c for c in known[name]}
+        out[name] = {k: v for k, v in ((k, comfy_wiring.clean_setting(found[k], v)) for k, v in values.items() if k in found)
+                     if v != found[k]["value"]}
+    return {k: v for k, v in out.items() if v}
+
+
+def save_video_workflow_settings(number, workflow_id, values):
+    """One video's own Advanced settings. None for a value goes back to the
+    project's. Unlike the project's, the workflow's own value is kept too:
+    the project can have another one."""
+    import comfy_wiring
+    found = {c["key"]: c for c in workflow_controls(workflow_id)}
+    kept = _settings_in(load_json(DATA_DIR / f"spec_{number:03d}.json", {}))
+    key = workflow_settings_key(workflow_id)
+    mine = dict(kept.get(key, {}))
+    for name, value in (values or {}).items():
+        if name not in found:
+            raise ValueError("The workflow no longer has that setting. Reload the page.")
+        if value is None:
+            mine.pop(name, None)
+        else:
+            mine[name] = comfy_wiring.clean_setting(found[name], value)
+    merge_and_write_spec(number, {"workflow_settings": {k: v for k, v in {**kept, key: mine}.items() if v}})
+    return mine
+
+
+def remember_workflow_settings(spec, workflow_id, values):
+    """Keeps what a render found to work, where the value in use came from:
+    the video's own settings, else the project's."""
+    key, number = workflow_settings_key(workflow_id), spec["number"]
+    own = _settings_in(load_json(DATA_DIR / f"spec_{number:03d}.json", {})).get(key, {})
+    if set(own) & set(values):
+        save_video_workflow_settings(number, workflow_id, values)
+        return
+    kept = project_workflow_settings()
+    _video_defaults_path().write_text(json.dumps({**_video_defaults(), "workflow_settings": {
+        **kept, key: {**kept.get(key, {}), **values}}}, indent=2) + "\n", encoding="utf-8")
+
+
 def project_concept_directive():
     """This project's standing creative directive, from CREATIVE.md's
     '## Concept directive' section -- everything between that header and
@@ -1435,6 +1513,7 @@ def creative_fields():
         "style1": styles[0] if len(styles) > 0 else "",
         "style2": styles[1] if len(styles) > 1 else "",
         "guide_strengths": project_guide_strengths(),
+        "workflow_settings": project_workflow_settings(),
         "default_workflow": project_default_workflow(),
         "default_workflow_id": project_default_workflow_id(),
         # When this tab was last saved, for its "All saved" line.
@@ -1857,7 +1936,7 @@ def build_spec_request_payload(number, note=None, workflow=None):
         existing_spec_for_prompt = None
     elif existing_spec:
         existing_spec_for_prompt = {k: v for k, v in existing_spec.items()
-                                     if k not in CODE_OWNED_SPEC_FIELDS}
+                                     if k not in CODE_OWNED_SPEC_FIELDS and k != "workflow_settings"}
     else:
         existing_spec_for_prompt = None
 
@@ -2947,6 +3026,7 @@ def get_manage_row(number):
         "i2v_prompt": spec.get("i2v_generate_image_prompt", ""),
         "fml_prompts": {"first": kf.get("first", ""), "middle": kf.get("middle", ""), "last": kf.get("last", "")},
         "guide_strengths": guide_strengths,
+        "workflow_settings": _settings_in(spec),
         "rendered": entry is not None,
         "uploaded": bool(entry and entry.get("published")),
     }
@@ -6232,7 +6312,8 @@ def run_render(number, event_type, randomize_seeds=False, verbose=False, cancel_
     if not ok:
         if cancel_check is not None and cancel_check():
             raise RenderFailed("cancelled", stop=True)
-        raise RenderFailed(result["error"], stop=bool(result.get("comfyui_down")))
+        # Out of memory: the next ones would each render for minutes and fail too.
+        raise RenderFailed(result["error"], stop=bool(result.get("comfyui_down") or result.get("out_of_memory")))
     print(f"[dream_step] #{number} rendered in {round((time.monotonic() - started) / 60, 1)} min"
           + (f" (seeds {', '.join(map(str, result['seeds']))})" if result.get("seeds") else ""), flush=True)
     if staged:
@@ -7272,7 +7353,7 @@ def draft_creative_page(sentence, parts, current):
     return draft
 
 
-def save_creative_page(project_name, fields, sections, guide_strengths):
+def save_creative_page(project_name, fields, sections, guide_strengths, workflow_settings=None):
     """The Creative tab's one Save (v1.12.0): its fields, rules and video
     defaults, all checked before any is written, so rules over their word
     limit no longer leave the fields saved and the rules not. Until then
@@ -7289,6 +7370,7 @@ def save_creative_page(project_name, fields, sections, guide_strengths):
     resolution = clean_resolution(fields.get("resolution"))
     rules_text = _checked_golden_rules_text(sections or {})
     strengths = clean_guide_strengths(guide_strengths)
+    settings = clean_workflow_settings(workflow_settings)
     defaults = {k: v for k, v in _video_defaults().items() if k in ("default_workflow", "default_workflow_id")}
     if fields.get("default_workflow_id"):
         chosen = workflow_choice(fields["default_workflow_id"])
@@ -7304,7 +7386,7 @@ def save_creative_page(project_name, fields, sections, guide_strengths):
                             fields.get("concept_directive")), encoding="utf-8")
     _project_golden_rules_path().write_text(rules_text, encoding="utf-8")
     _video_defaults_path().write_text(
-        json.dumps({**defaults, "fml2v_guide_strengths": strengths},
+        json.dumps({**defaults, "fml2v_guide_strengths": strengths, "workflow_settings": settings},
                    indent=2) + "\n", encoding="utf-8")
     return creative_fields()
 
