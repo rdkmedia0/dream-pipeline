@@ -138,7 +138,8 @@ def workflows(base, force=False):
     """The workflows saved in ComfyUI that make a video. Nothing in ComfyUI's
     list says what one makes, so each file is read. "name" says where it is:
     "saved/<path>". One that can't be read is listed with the "problem":
-    left out without a word, people would look for it."""
+    left out without a word, people would look for it. A file with several
+    options is listed once for each that this tool can use."""
     found = sorted({f.replace("\\", "/")[:-5] for f in _cached(base, "/userdata?dir=workflows&recurse=true", force)
                     if isinstance(f, str) and f.endswith(".json")}, key=str.lower)
     if not found:
@@ -149,20 +150,123 @@ def workflows(base, force=False):
         try:
             workflow = _cached(base, _path(f"saved/{path}"), force)
         except ComfyError as e:         # one odd file doesn't hide the rest
-            return None, str(e)
+            return [("", None, str(e))]
         if not isinstance(workflow, dict) or not isinstance(workflow.get("nodes"), list):
-            return None, "It isn't in the format ComfyUI saves a workflow in. Open it in ComfyUI and save it there."
+            return [("", None, "It isn't in the format ComfyUI saves a workflow in. Open it in ComfyUI and save it there.")]
         try:
-            return used_nodes(workflow, types), None
+            each = [(o, used_nodes(_opened(workflow, types, o)[0], types), None) for o in options(workflow)]
+            usable = [e for e in each if e[1] and not any(_loads_clip(n, types) for n in e[1])]
+            return usable or [("", used_nodes(workflow, types), None)]
         except Exception as e:
             print(f"[comfy_catalog] {path}: {type(e).__name__}: {e}")
-            return None, "This tool couldn't read it."
+            return [("", None, "This tool couldn't read it.")]
     with concurrent.futures.ThreadPoolExecutor(8) as pool:
         read_all = list(pool.map(read, found))
     known = _model_names(base, force)
-    return [{"name": f"saved/{path}", "title": path.rsplit("/", 1)[-1], "model": model_of(
-                [v for n in nodes or [] for v in _saved_values(n) if _is_file(v)], path.rsplit("/", 1)[-1], known),
-             "problem": problem} for path, (nodes, problem) in zip(found, read_all) if nodes or problem]
+    out = []
+    for path, each in zip(found, read_all):
+        title = path.rsplit("/", 1)[-1]
+        out += [{"name": f"saved/{path}" + (OPTION + option if option else ""), "title": f"{title}: {option}" if option else title,
+                 "model": model_of([v for n in nodes or [] for v in _saved_values(n) if _is_file(v)], title, known),
+                 "problem": problem} for option, nodes, problem in each if nodes or problem]
+    return out
+
+
+# --- Several options in one file --------------------------------------------
+# A file can hold several ways to make a video, each in a group of its own,
+# with a panel that has one of them on at a time. Picking one here does what
+# clicking it on that panel does.
+
+OPTION = "#option="
+# What the panel calls a colour, and what the editor saves for it.
+_GROUP_COLOURS = {"red": "aa8888", "brown": "b06634", "green": "88aa88", "blue": "8888aa", "pale_blue": "3f789e",
+                  "cyan": "88aaaa", "purple": "a1309b", "yellow": "b58b2a", "black": "444444"}
+
+
+def _colour(text):
+    text = str(text or "").strip().lower().lstrip("#")
+    return _GROUP_COLOURS.get(text) or ("".join(c * 2 for c in text) if len(text) == 3 else text[:6])
+
+
+def _option_nodes(workflow):
+    """({option: [node, ...]}, the mode of the ones that are off)."""
+    for panel in workflow.get("nodes") or []:
+        kind, given = str(panel.get("type")), panel.get("properties") or {}
+        if not kind.startswith("Fast Groups ") or given.get("toggleRestriction") not in ("always one", "max one"):
+            continue
+        colours = {_colour(c) for c in str(given.get("matchColors") or "").split(",") if c.strip()}
+        try:
+            title = re.compile(given.get("matchTitle") or "", re.I)
+        except re.error:
+            continue
+        out = {}
+        for group in sorted(workflow.get("groups") or [], key=lambda g: str(g.get("title")).lower()):
+            name = str(group.get("title") or "").strip()
+            if not name or colours and _colour(group.get("color")) not in colours or not title.search(name):
+                continue
+            inside = [n for n in workflow["nodes"] if n is not panel and _is_inside(n, group.get("bounding"))]
+            if inside:
+                out[name] = inside
+        if len(out) > 1:
+            return out, MUTED if "Muter" in kind else BYPASSED
+    return {}, BYPASSED
+
+
+def _is_inside(node, box):
+    """A node belongs to the group its middle is in."""
+    def pair(value):        # older files save {"0": x, "1": y}
+        value = [value.get("0"), value.get("1")] if isinstance(value, dict) else value
+        return value[:2] if isinstance(value, list) and len(value) > 1 else None
+    at, size = pair(node.get("pos")), pair(node.get("size")) or (0, 0)
+    if at is None or not isinstance(box, list) or len(box) != 4:
+        return False
+    return all(box[k] <= (at[k] or 0) + (size[k] or 0) / 2 <= box[k] + box[k + 2] for k in (0, 1))
+
+
+def options(workflow):
+    return list(_option_nodes(workflow)[0])
+
+
+def _opened(workflow, types, option=""):
+    """(workflow, notes) with this option on and the others off. One that
+    works from a sound or video file often has a switch to do without: then
+    that is used, as this tool has no such file to send."""
+    workflow, notes = json.loads(json.dumps(workflow)), []
+    graphs = {g["id"]: g for g in (workflow.get("definitions") or {}).get("subgraphs") or []}
+    if option:
+        found, off = _option_nodes(workflow)
+        if option not in found:
+            raise ComfyError(f"{option} is no longer in this workflow. Press Check again.")
+        others = [n for name, nodes in found.items() if name != option for n in nodes]
+        if not all(n.get("mode") in (MUTED, BYPASSED) for n in others) \
+                or all(n.get("mode") in (MUTED, BYPASSED) for n in found[option]):
+            # The one that is on last: two can use the same subgraph.
+            for nodes, mode in ((others, off), (found[option], 0)):
+                todo, seen = list(nodes), set()
+                while todo:
+                    node = todo.pop()
+                    node["mode"] = mode
+                    if node.get("type") in graphs and node["type"] not in seen:
+                        seen.add(node["type"])
+                        todo += graphs[node["type"]].get("nodes") or []
+
+    def clip():
+        """Whether its video needs one; None when it makes no video."""
+        used = used_nodes(workflow, types)
+        return any(_loads_clip(n, types) for n in used) if used else None
+    if clip():
+        for node in [n for g in [workflow, *graphs.values()] for n in g.get("nodes") or []]:
+            values = node.get("widgets_values")
+            if not {"switch", "on_true", "on_false"} <= set(_fields(types.get(node.get("type")))) \
+                    or not isinstance(values, list) or not values or not isinstance(values[0], bool):
+                continue
+            values[0] = not values[0]
+            if clip() is False:
+                notes.append(f'Its switch "{node.get("title") or node["type"]}" is set to {values[0]}, '
+                             "so it needs no sound or video file.")
+                break
+            values[0] = not values[0]
+    return workflow, notes
 
 
 def _saved_values(node):
@@ -190,6 +294,7 @@ def used_nodes(workflow, types):
     graphs = {g["id"]: g for g in (workflow.get("definitions") or {}).get("subgraphs") or []}
     prompt, saved = {}, {}
     _Graph(workflow, graphs, types, made_types(types)).write(prompt, saved)
+    _settle(prompt, types)
     fed = {str(v[0]) for n in prompt.values() for v in n["inputs"].values() if _is_link(v, prompt)}
     ends = [i for i, n in prompt.items() if _makes_video(n["class_type"], types.get(n["class_type"])) and (
         types[n["class_type"]].get("output_node") if n["class_type"] in types else i not in fed)]
@@ -208,14 +313,20 @@ def _needed(outputs, nodes):
 
 
 def _path(name):
-    where, _, rest = name.partition("/")
+    where, _, rest = name.partition(OPTION)[0].partition("/")
     if where != "saved" or not rest or ".." in name or "\\" in name:
         raise ComfyError("No such workflow.")
     return "/userdata/" + urllib.parse.quote(f"workflows/{rest}.json", safe="")
 
 
 def template(base, name, force=False):
-    return _cached(base, _path(name or ""), force)
+    return _template(base, name, force)[0]
+
+
+def _template(base, name, force=False):
+    """(workflow, notes)"""
+    workflow = _cached(base, _path(name or ""), force)
+    return _opened(workflow, node_types(base, force), name.partition(OPTION)[2])
 
 
 def models(base, force=False):
@@ -264,7 +375,7 @@ def _same_file(a, b):
 def needs(base, name, force=False):
     """What a template still needs: node types ComfyUI doesn't have, and the
     model files it names, each with whether it is there."""
-    workflow, types = template(base, name, force), node_types(base, force)
+    (workflow, notes), types = _template(base, name, force), node_types(base, force)
     missing_nodes, files, paid, pictures, clips = {}, {}, False, 0, False
     for n in used_nodes(workflow, types):
         kind = n.get("type")
@@ -292,7 +403,7 @@ def needs(base, name, force=False):
     listed = [{"name": file, "folder": folder, "url": url if str(url or "").startswith("https://") else None,
                "there": any(_same_file(file, f) for f in have.get(folder, []))}
               for (folder, file), url in sorted(files.items())]
-    return {"name": name, "paid": paid, "pictures": pictures, "clips": clips, "missing_nodes": sorted(missing_nodes), "addons": missing_nodes,
+    return {"name": name, "paid": paid, "pictures": pictures, "clips": clips, "notes": notes, "missing_nodes": sorted(missing_nodes), "addons": missing_nodes,
             "models": listed, "ready": not missing_nodes and all(m["there"] for m in listed)}
 
 
@@ -449,6 +560,11 @@ def _widget_values(node, info, made):
             if name not in out and _is_widget(spec, made) and _default(spec) is not None:
                 out[name] = _default(spec)
                 grown = True
+    # A node whose rows of LoRAs are added on the page: the server lists
+    # none of them, and runs without any if they aren't sent as "lora_1"...
+    if isinstance(saved, list):
+        rows = [v for v in saved if isinstance(v, dict) and {"on", "lora", "strength"} <= set(v)]
+        out.update({f"lora_{i}": row for i, row in enumerate(rows, 1)})
     return out
 
 
@@ -619,6 +735,41 @@ def _is_link(value, nodes):
     return isinstance(value, list) and len(value) == 2 and str(value[0]) in nodes
 
 
+def constant(nodes, value):
+    """A switch's setting, also when a node of its own holds it."""
+    while _is_link(value, nodes):
+        inputs = nodes[str(value[0])]["inputs"]
+        if set(inputs) != {"value"}:
+            return None
+        value = inputs["value"]
+    return value if isinstance(value, bool) else None
+
+
+def _settle(nodes, types):
+    """Takes out the switches with a fixed setting: what is on their other
+    side isn't used, so it isn't missing or in the way either. A switch
+    between texts stays: comfy_wiring settles it once it knows the script."""
+    while True:
+        for node_id, node in nodes.items():
+            inputs = node["inputs"]
+            if "switch" not in inputs or not {"on_true", "on_false"} & set(inputs):
+                continue
+            made = [(types.get(nodes[str(inputs[k][0])]["class_type"]) or {}).get("output") or []
+                    for k in ("on_true", "on_false") if _is_link(inputs.get(k), nodes)]
+            side = constant(nodes, inputs["switch"])
+            value = inputs.get("on_true" if side else "on_false")
+            if side is None or value is None or any("STRING" in m for m in made):
+                continue
+            for user in nodes.values():
+                for key, given in user["inputs"].items():
+                    if _is_link(given, nodes) and str(given[0]) == node_id:
+                        user["inputs"][key] = value
+            del nodes[node_id]
+            break
+        else:
+            return
+
+
 def _fault(node_id, node, info, nodes):
     """Why a node can't run, or None. Puts in the file's own name where this
     ComfyUI has it in another folder."""
@@ -647,6 +798,7 @@ def convert(workflow, types):
     graphs = {g["id"]: g for g in (workflow.get("definitions") or {}).get("subgraphs") or []}
     nodes = {}
     _Graph(workflow, graphs, types, made_types(types)).write(nodes)
+    _settle(nodes, types)
     faults = {i: _fault(i, n, types.get(n["class_type"]), nodes) for i, n in nodes.items()}
     keep, left_out, first = set(), [], None
     outputs = [i for i, n in nodes.items() if (types.get(n["class_type"]) or {}).get("output_node")]
@@ -690,7 +842,11 @@ def absent_files(api, types):
     don't name them all. Pictures and clips to work on are left out: those
     are the human's own."""
     gone = set()
+    loras = {c for info in types.values() for c in _choices(_fields(info).get("lora_name") or []) if isinstance(c, str)}
     for node in api.values():
+        for row in node["inputs"].values():
+            if isinstance(row, dict) and row.get("on") and _is_file(row.get("lora")) and not any(_same_file(row["lora"], c) for c in loras):
+                gone.add(row["lora"])
         for key, spec in _flat(_fields(types[node["class_type"]]), node["inputs"]).items():
             value, choices = node["inputs"].get(key), _choices(spec)
             uploads = any(k.endswith("_upload") for k in _options(spec))

@@ -551,6 +551,63 @@ def _workflow_id_for(existing, workflow, workflow_id=None):
                 None) or _family_choice(workflow)["id"]
 
 
+def workflow_targets(workflow_id):
+    """The videos of this project that are neither approved nor uploaded,
+    for giving them all one workflow. change: made with another one now.
+    again: their video was made with another one (a video from before
+    v1.17.0 doesn't say, and counts as that)."""
+    videos = [v for v in list_media_folders(None) if v["video_file"] and v["number"] is not None]
+    active = {v["number"] for v in videos if v["location"] == "active"}
+    # A new video of an approved one waits to be watched again, as on its page.
+    approved = {v["number"] for v in videos if v["location"] == "reviewed"} - active
+    lines = {e.get("number"): e for e in _index_lines()}
+    change, again = [], []
+    for path in sorted(DATA_DIR.glob("spec_*.json")):
+        number, spec = int(path.stem.split("_")[1]), load_json(path, {})
+        line = lines.get(number) or {}
+        if number in approved or line.get("published") or not spec.get("positive_prompt"):
+            continue
+        has = spec.get("workflow_id")
+        if has != workflow_id and (has or (chosen_workflow(spec) or {}).get("id") != workflow_id):
+            change.append(number)
+        if number in active and line.get("workflow_id") != workflow_id:
+            again.append(number)
+    return {"change": change, "again": again}
+
+
+def use_workflow(workflow_id, numbers):
+    """Gives these videos one workflow; nothing is rendered. Their script,
+    pictures and current video stay. Returns what was changed, what failed
+    and why, and which now need a picture they have neither drawn nor
+    described."""
+    chosen = workflow_choice(workflow_id)
+    if chosen is None:
+        raise SystemExit("[dream_step] That workflow is no longer in this tool. Pick another one.")
+    done, failed, undescribed = [], [], []
+    for number in numbers:
+        path = DATA_DIR / f"spec_{number:03d}.json"
+        try:
+            fields, error = determine_code_owned_spec_fields(number, chosen["workflow"], workflow_id)
+            if error:
+                raise SystemExit(error)
+            _keep_copy(path, path.stem)
+            merge_and_write_spec(number, fields)
+        except (SystemExit, OSError, ValueError) as e:      # one bad script doesn't stop the rest
+            failed.append({"number": number, "error": str(e).replace("[dream_step] ", "")})
+            continue
+        done.append(number)
+        spec = load_json(path, {})
+        said = spec.get("fml2v_keyframe_prompts") if isinstance(spec.get("fml2v_keyframe_prompts"), dict) else {}
+        if chosen["workflow"] == "i2v":
+            ready = single_picture(number) is not None or bool((spec.get("i2v_generate_image_prompt") or "").strip())
+        else:
+            ready = not chosen["slots"] or fml2v_images_satisfied(number, tuple(chosen["slots"])) \
+                or all(str(said.get(s) or "").strip() for s in chosen["slots"])
+        if not ready:
+            undescribed.append(number)
+    return {"changed": done, "failed": failed, "undescribed": undescribed}
+
+
 def list_ollama_models(ollama_url=None):
     """Models actually installed at the configured Ollama instance (GET
     /api/tags) -- lets the Settings UI offer a real dropdown instead of a

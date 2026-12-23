@@ -121,7 +121,7 @@ class LibraryTest(unittest.TestCase):
     def setUp(self):
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), _ComfyUI)
         self.server.pages = dict(PAGES)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, args=(0.01,), daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
         self.base = f"http://127.0.0.1:{self.server.server_port}"
@@ -177,6 +177,69 @@ class LibraryTest(unittest.TestCase):
         out = self.all_in_one(sound_on=True)
         self.assertEqual((out["clips"], out["missing_nodes"]), (True, ["LipSync"]))
         self.assertIn("sound", web_ui._comfy_workflow_info(self.base, cc.workflows(self.base)[0])["problem"])
+
+    def several(self, switch=None):
+        """One file with a panel that turns on one group at a time: from a
+        picture (on), from words, and with a sound of one's own."""
+        flow = json.loads(json.dumps(PAID))
+        types = {**json.loads(json.dumps(TYPES)), "Words": {"input": {"required": {"prompt": ["STRING", {}]}}, "output": ["VIDEO"]},
+                 "LipSync": {"input": {"optional": {"audio": ["AUDIO"]}}, "output": ["VIDEO"]},
+                 "LoadAudio": {"input": {"required": {"audio": [["a.mp3"], {"audio_upload": True}]}}, "output": ["AUDIO"]},
+                 "Any": {"input": {"optional": {"a": ["VIDEO"], "b": ["VIDEO"], "c": ["VIDEO"]}}, "output": ["VIDEO"]},
+                 "Switch": {"input": {"required": {"switch": ["BOOLEAN", {}]}, "optional": {"on_false": ["*"], "on_true": ["*"]}}, "output": ["*"]}}
+        flow["nodes"][1].update(pos=[10, 10], size=[50, 50], outputs=[{"name": "VIDEO", "type": "VIDEO"}])
+        flow["nodes"][1]["inputs"][0]["type"] = "IMAGE"
+        flow["nodes"][2]["inputs"][0]["link"] = 84
+        flow["nodes"] += [
+            {"id": 20, "type": "Words", "mode": 4, "pos": {"0": 110, "1": 10}, "size": [50, 50], "widgets_values": ["a bee"]},
+            {"id": 21, "type": "LipSync", "mode": 4, "pos": [210, 10], "size": [50, 50], "inputs": [{"name": "audio", "type": "AUDIO", "link": 83}],
+             "outputs": [{"name": "VIDEO", "type": "VIDEO"}]},
+            {"id": 22, "type": "LoadAudio", "widgets_values": ["a.mp3"]},
+            {"id": 23, "type": "Any", "inputs": [{"name": "a", "link": 80}, {"name": "b", "link": 81}, {"name": "c", "link": 82}]},
+            {"id": 24, "type": "Fast Groups Bypasser (rgthree)", "properties": {"matchColors": "yellow", "matchTitle": "", "toggleRestriction": "always one"}}]
+        flow["links"] += [[80, 2, 0, 23, 0, "VIDEO"], [81, 20, 0, 23, 1, "VIDEO"], [82, 21, 0, 23, 2, "VIDEO"],
+                          [83, 22, 0, 21, 0, "AUDIO"], [84, 23, 0, 3, 0, "VIDEO"]]
+        if switch is not None:
+            types["Quiet"] = {"input": {"required": {}}, "output": ["AUDIO"]}
+            flow["nodes"] += [{"id": 25, "type": "Quiet"}, {"id": 26, "type": "Switch", "title": "Own sound off", "widgets_values": [switch], "inputs": [
+                {"name": "on_false", "link": 85}, {"name": "on_true", "link": 86}]}]
+            flow["links"] = [x for x in flow["links"] if x[0] != 83] + [[83, 26, 0, 21, 0, "AUDIO"], [85, 22, 0, 26, 0, "AUDIO"], [86, 25, 0, 26, 1, "AUDIO"]]
+        flow["groups"] = [{"title": t, "color": c, "bounding": [x, 0, 90, 90]} for t, c, x in (
+            ("2 From words", "#b58b2a", 100), ("1 Picture", "#B58B2A", 0), ("3 Lipsync", "#b58b2a", 200), ("Models", "#3f789e", 0))]
+        self.server.pages.update({SAVED: ["all.json"], "/userdata/workflows%2Fall.json": flow, "/object_info": types})
+        cc.forget()
+        return flow
+
+    def test_each_option_in_a_file_is_listed(self):
+        self.several()
+        listed = cc.workflows(self.base)
+        self.assertEqual([w["title"] for w in listed], ["all: 1 Picture", "all: 2 From words"])
+        rows = [web_ui._comfy_workflow_info(self.base, w) for w in listed]
+        self.assertIn("paid service", rows[0]["problem"])
+        self.assertEqual((rows[1]["takes"], rows[1]["problem"]), ([], None))
+        used = [{n["type"] for n in cc.used_nodes(cc.template(self.base, w["name"]), cc.node_types(self.base))} for w in listed]
+        self.assertEqual(["Words" in u for u in used], [False, True])
+        self.assertEqual(["LoadImage" in u for u in used], [True, False])
+
+    def test_an_option_does_without_a_sound_where_it_has_a_switch(self):
+        self.several(switch=False)
+        listed = cc.workflows(self.base)
+        self.assertEqual([w["title"] for w in listed][2:], ["all: 3 Lipsync"])
+        out = cc.needs(self.base, listed[2]["name"])
+        self.assertEqual(out["clips"], False)
+        self.assertIn('"Own sound off" is set to True', out["notes"][0])
+        self.several(switch=True)
+        self.assertEqual(cc.needs(self.base, listed[2]["name"])["notes"], [])
+
+    def test_an_option_that_is_gone_is_said(self):
+        self.several()
+        with self.assertRaisesRegex(cc.ComfyError, "no longer in this workflow"):
+            cc.template(self.base, "saved/all#option=9 Other")
+
+    def test_a_panel_that_allows_several_at_once_is_no_choice(self):
+        flow = self.several()
+        flow["nodes"][-1]["properties"]["toggleRestriction"] = "default"
+        self.assertEqual(cc.options(flow), [])
 
     def test_missing_files_are_named_beside_a_missing_add_on(self):
         types = {k: v for k, v in TYPES.items() if k != "CLIPTextEncode"}
@@ -405,6 +468,34 @@ class ToApiTest(unittest.TestCase):
         muted = json.loads(json.dumps(PAID))
         muted["nodes"].append({"id": 9, "type": "SaveVideo", "mode": 2, "inputs": []})
         self.assertNotIn("9", cc.to_api(muted, TYPES))
+
+    def test_loras_added_on_the_page_are_sent(self):
+        types = {**TYPES, "Rows": {"input": {"optional": {"model": ["MODEL"]}}, "output": ["MODEL"]},
+                 "LoraLoader": {"input": {"required": {"lora_name": [["sub\\here.safetensors"], {}]}}, "output": ["MODEL"]}}
+        rows = [{"on": True, "lora": "here.safetensors", "strength": 0.4}, {"on": True, "lora": "gone.safetensors", "strength": 1},
+                {"on": False, "lora": "off.safetensors", "strength": 1}]
+        flow = json.loads(json.dumps(FREE))
+        lora = next(n for n in flow["definitions"]["subgraphs"][0]["nodes"] if n["id"] == 8)
+        lora.update(type="Rows", mode=0, widgets_values=[{}, {"type": "Header"}, *rows, {}, ""])
+        api = cc.to_api(flow, types)
+        self.assertEqual([api["5:8"]["inputs"].get(f"lora_{i}") for i in (1, 2, 3)], rows)
+        self.assertEqual([f for f in cc.absent_files(api, types) if f not in ("new.safetensors",)], ["gone.safetensors"])
+
+    def test_the_other_side_of_a_switch_is_not_used(self):
+        types = {**TYPES, "Switch": {"input": {"required": {"switch": ["BOOLEAN", {}]}, "optional": {"on_false": ["*"], "on_true": ["*"]}},
+                                     "output": ["*"]}}
+        for side in (True, False):
+            flow = json.loads(json.dumps(PAID))
+            flow["nodes"] += [{"id": 8, "type": "LipSync", "widgets_values": ["a.mp3"], "outputs": [{"name": "*", "links": [70]}]},
+                              {"id": 9, "type": "Switch", "widgets_values": [side],
+                               "inputs": [{"name": "on_false", "link": 70}, {"name": "on_true", "link": 71}]}]
+            flow["links"] += [[70, 8, 0, 9, 0, "*"], [71, 2, 0, 9, 1, "*"], [72, 9, 0, 3, 0, "VIDEO"]]
+            next(n for n in flow["nodes"] if n["id"] == 3)["inputs"][0]["link"] = 72
+            used = {n["type"] for n in cc.used_nodes(flow, types)}
+            self.assertEqual("LipSync" in used, not side)
+            self.assertNotIn("Switch", used)
+            if side:
+                self.assertEqual(set(cc.to_api(flow, types)), {"1", "2", "3"})
 
 
 if __name__ == "__main__":

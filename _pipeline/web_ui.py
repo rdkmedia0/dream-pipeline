@@ -2487,6 +2487,7 @@ def _comfy_workflow_state(base, name, script=None, fresh=False):
         prompt, out["left_out"] = cc.convert(cc.template(base, name), types)
         try:
             prompt, found = cw.fit(prompt, types, script)
+            found["notes"] = out.get("notes", []) + found["notes"]
         except cc.ComfyError as e:
             out["problem"] = str(e)
     except cc.ComfyError as e:
@@ -2625,9 +2626,10 @@ def h_video_workflows(qs, body):
             # The same one after a change in ComfyUI, else one that takes the same pictures.
             was = (registry.get(before["id"]) or {}).get("template")
             new = [w for w in ds.workflow_choices() if w["id"] in files]
+            same_file = [w for w in new if was and registry[w["id"]].get("template").partition(cc.OPTION)[0] == was.partition(cc.OPTION)[0]]
             ds.save_config({"default_workflow_id": next(
                 (w["id"] for w in new if was and registry[w["id"]].get("template") == was),
-                next((w["id"] for w in new if w["slots"] == before["slots"]), new[0]["id"]))})
+                next((w["id"] for w in same_file + new if w["slots"] == before["slots"]), new[0]["id"]))})
     return {"workflows": rows}
 
 
@@ -2655,6 +2657,31 @@ def h_workflow_files_default(qs, body):
         _check_template_files(filename, found["title"])
     ds.save_config({"default_workflow_id": filename})
     return {"ok": True}
+
+
+def h_workflow_targets(qs, body):
+    """Which videos "Use for all unapproved" would change. Changes nothing."""
+    _project_from_qs(qs)
+    return ds.workflow_targets(qs.get("workflow_id", [""])[0])
+
+
+def h_workflow_apply(qs, body):
+    """Gives the videos that aren't approved one workflow. Body: {project,
+    workflow_id, numbers}: numbers as the human was shown them, so one that
+    was approved or uploaded since is left alone."""
+    project = _project_from_body(body)
+    workflow_id = body.get("workflow_id") or ""
+    found, seconds = ds.workflow_choice(workflow_id), ds.creative_fields()["duration_s"]
+    if found and found.get("max_s") and seconds and found["max_s"] < 0.75 * seconds:
+        raise ValueError(f"{found['title']} makes up to {int(found['max_s'])} seconds, and these videos take {seconds}.")
+    with JOBS_LOCK:
+        busy = {n for j in JOBS.values() if j["project"] == project and j["status"] in ("queued", "running")
+                for n in j.get("numbers") or []}
+    now = set(ds.workflow_targets(workflow_id)["change"])
+    asked = [n for n in body.get("numbers") or [] if n in now]
+    out = ds.use_workflow(workflow_id, [n for n in asked if n not in busy])
+    out["failed"] += [{"number": n, "error": "a job is working on it"} for n in asked if n in busy]
+    return {**out, "again": ds.workflow_targets(workflow_id)["again"]}
 
 
 def _job_subject(job):
@@ -2892,6 +2919,8 @@ ROUTES = {
     ("GET", "/api/comfy/library"): h_comfy_library,
     ("GET", "/api/comfy/template"): h_comfy_template,
     ("POST", "/api/video-workflows"): h_video_workflows,
+    ("GET", "/api/workflow-apply"): h_workflow_targets,
+    ("POST", "/api/workflow-apply"): h_workflow_apply,
     ("POST", "/api/workflow-files/default"): h_workflow_files_default,
 }
 
@@ -3184,7 +3213,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.20.1</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.21.0</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
@@ -4734,7 +4763,58 @@ function vmHtml() {
     ${t ? menu('vm-workflow', 'Default workflow', rows.filter(r => r.model === t.model).map(r => [r.name, r.title, r === t])) : ''}
     <p class="cp-help" role="status"${note ? '' : ' hidden'}>${esc(note)}</p>
     ${t && !vm.busy ? vmStatusHtml(t) : ''}
-    <div class="st-buttons"><button type="button" data-vm="again"${off}>Check again</button></div>`;
+    <div class="st-buttons"><button type="button" data-vm="again"${off}>Check again</button>${
+      state.project && projectKind() === 'make' && t && t.file && t.file === workflowFilesData.default
+        ? `<button type="button" data-vm="apply"${off}>Use for all unapproved ${esc(videoLabel(true))}</button>` : ''}</div>`;
+}
+
+// Gives every video that isn't approved the default workflow, then opens
+// the ones that already have a video, to render them again together.
+async function vmApply() {
+  const t = vmShown(), project = state.project, id = t.file;
+  const query = `project=${encodeURIComponent(project)}&workflow_id=${encodeURIComponent(id)}`;
+  let found;
+  try { found = await api('GET', `/api/workflow-apply?${query}`); }
+  catch (e) { vm.said = e.message; renderWorkflowFilesSection(); return; }
+  if (!found.change.length && !found.again.length) {
+    vm.said = `Every unapproved ${videoLabel()} in ${project} already uses it.`;
+    renderWorkflowFilesSection();
+    return;
+  }
+  const count = n => `${n} ${videoLabel(n !== 1)}`;
+  const again = found.again.length ? `${found.change.length ? 'Next, you' : 'You'} can render ${numberRanges(found.again)} again. ` : '';
+  if (!await confirmModal(found.change.length
+    ? `Use ${t.title} for ${count(found.change.length)} in ${project}: ${numberRanges(found.change)}?\n\n${again}Nothing is rendered yet.`
+    : `Every unapproved ${videoLabel()} already uses ${t.title}. ${again}Nothing is rendered yet.`,
+    found.change.length ? 'Use it' : 'Review them')) return;
+  // Typed changes on an open page would put the old workflow back when saved.
+  if (!await leaveTaleOk()) return;
+  let done = { changed: [], failed: [], undescribed: [], again: found.again };
+  if (found.change.length) {
+    vm.busy = true; renderWorkflowFilesSection();
+    try { done = await api('POST', '/api/workflow-apply', { project, workflow_id: id, numbers: found.change }); }
+    catch (e) { vm.busy = false; vm.said = e.message; renderWorkflowFilesSection(); return; }
+    vm.busy = false;
+  }
+  const said = [done.changed.length ? `${count(done.changed.length)} changed.` : '',
+    done.undescribed.length ? `${numberRanges(done.undescribed)} still ${done.undescribed.length === 1 ? 'needs' : 'need'} picture prompts.` : '',
+    ...done.failed.map(f => `#${f.number} was not changed: ${f.error}`)].filter(Boolean).join('\n');
+  vm.said = said.replace(/\n/g, ' ');
+  renderWorkflowFilesSection();
+  if (state.project !== project) return;
+  // Read again: the open list and page still show the old workflow.
+  if (state.tales) { state.tales.open = null; state.tales.rows = null; }
+  state.manageRows = null;
+  if (!done.again.length) {
+    if (state.view === 'tales') await renderTalesView();
+    return;
+  }
+  wfChanged = false;
+  closeSettings();
+  if (state.view === 'tales') await renderTalesView();
+  else await goToPlace('tales');
+  if (done.failed.length || done.undescribed.length) alert(said);
+  if (state.view === 'tales' && state.tales && state.tales.rows) await openRenderReview(done.again);
 }
 
 // Another model starts with a workflow that takes the same pictures as the
@@ -4791,6 +4871,7 @@ function wfInit(body) {
     const act = ev.target.closest('[data-vm]');
     if (act) {
       if (act.dataset.vm === 'again') vmLoad();
+      if (act.dataset.vm === 'apply') vmApply();
       if (act.dataset.vm === 'use') vmLoad({ template: vmShown().name, script: body.querySelector('input[name="vm-text"]:checked').value });
     }
   });

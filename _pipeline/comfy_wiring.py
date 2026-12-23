@@ -52,16 +52,6 @@ class _View:
 
 # --- Choices that are fixed in the template ---------------------------------
 
-def _constant(view, value):
-    """A switch's setting, also when a node of its own holds it."""
-    while view.link(value):
-        inputs = view.prompt[str(value[0])]["inputs"]
-        if set(inputs) != {"value"}:
-            return None
-        value = inputs["value"]
-    return value if isinstance(value, bool) else None
-
-
 def _switches(view):
     return [i for i, n in view.prompt.items() if {"switch", "on_true", "on_false"} <= set(n["inputs"])]
 
@@ -88,7 +78,7 @@ def _fold(prompt, types, script=None):
         view = _View(prompt, types)
         for node_id in _switches(view):
             inputs = prompt[node_id]["inputs"]
-            side = _constant(view, inputs["switch"])
+            side = cc.constant(prompt, inputs["switch"])
             sources = [str(inputs[k][0]) for k in ("on_true", "on_false") if view.link(inputs[k])]
             if not script and any("STRING" in view.makes(s) for s in sources):
                 continue        # settled once it is known which text is the script
@@ -348,9 +338,35 @@ def _pictures(view, notes):
         return loads, None
     if len(roles) == len(loads) and "middle" not in roles or set(roles) == {"first", "middle", "last"}:
         return loads, roles
-    notes.append("It doesn't say which picture is which. They are used in its own order: check the first video.")
     order = ("first", "last") if len(loads) == 2 else ("first", "middle", "last")
+    numbered = _numbered(view, loads)
+    if numbered:
+        return loads, dict(zip(order, numbered))
+    notes.append("It doesn't say which picture is which. They are used in its own order: check the first video.")
     return loads, dict(zip(order, loads))
+
+
+def _numbered(view, loads):
+    """The pictures in the order of the numbers they have: at the step that
+    places them in the video ("image_1" with "index_1"), else in their own
+    titles ("Load Image1"). None when they don't all have one."""
+    placed = {}
+    for load in loads:
+        for user, field in _places(view, load[0]):
+            number = re.search(r"(\d+)$", field)
+            if number:
+                at = view.prompt[user]["inputs"].get(_beside(field, "index"))
+                placed.setdefault(user, {}).setdefault(load, (int(number[1]), at))
+    for found in placed.values():
+        if len(found) == len(loads):
+            # Its place in the video says more than its number, where it is set.
+            if all(isinstance(at, int) for _, at in found.values()):
+                return sorted(loads, key=lambda k: (found[k][1] < 0, found[k][1], found[k][0]))
+            return sorted(loads, key=lambda k: found[k][0])
+    titles = [re.findall(r"\d+", view.title(node_id)) for node_id, _ in loads]
+    if all(len(t) == 1 for t in titles) and len({t[0] for t in titles}) == len(loads):
+        return [load for _, load in sorted(zip((int(t[0]) for t in titles), loads))]
+    return None
 
 
 def fit(prompt, types, script=None):
@@ -411,25 +427,40 @@ def _rewrites(view, node_id, script):
         _distance(view, v, script) is not None for v in view.prompt[node_id]["inputs"].values())
 
 
+def _beside(field, name):
+    """"num_images.image_2" -> "num_images.strength_2"."""
+    group, dot, last = field.rpartition(".")
+    return group + dot + re.sub("image|frame", name, last)
+
+
+def _places(view, load):
+    """[(step, input)] where a loaded picture goes into the video with a
+    strength beside it, also after steps that resize it."""
+    todo, seen, out = [load], set(), []
+    while todo:
+        current = todo.pop()
+        made = view.info(current).get("output") or []
+        for user, field, slot in view.users.get(current, []):
+            # Only the picture itself, not the size a step also gives.
+            if (user, field) in seen or slot >= len(made) or made[slot] in NUMBERS:
+                continue
+            seen.add((user, field))
+            beside = _beside(field, "strength")
+            if beside != field and beside in view.prompt[user]["inputs"]:
+                out.append((user, field))
+            elif "IMAGE" in view.makes(user) or any(o.startswith("COMFY_MATCHTYPE") for o in view.makes(user)):
+                todo.append(user)
+    return out
+
+
 def _strengths(view, loads):
     """{role: where its strength is set}: a step that places a picture in
     the video often takes a strength beside it ("image_2", "strength_2")."""
     out = {}
     for role, (load, _) in loads.items():
-        todo, seen, found = [load], set(), []
-        while todo:
-            current = todo.pop()
-            made = view.info(current).get("output") or []
-            for user, field, slot in view.users.get(current, []):
-                # Only the picture itself, not the size a step also gives.
-                if (user, field) in seen or slot >= len(made) or made[slot] in NUMBERS:
-                    continue
-                seen.add((user, field))
-                beside = re.sub("image|frame", "strength", field)
-                if beside != field and beside in view.prompt[user]["inputs"]:
-                    found += [k for k in _knobs(view, user, beside) if k != "picture" and k not in found]
-                elif "IMAGE" in view.makes(user):
-                    todo.append(user)
+        found = []
+        for user, field in _places(view, load):
+            found += [k for k in _knobs(view, user, _beside(field, "strength")) if k != "picture" and k not in found]
         if len(found) == 1:
             out[role] = _limits(view, *found[0])
             out[role].pop("step", None)      # the page's arrows only: 0.25 is fine

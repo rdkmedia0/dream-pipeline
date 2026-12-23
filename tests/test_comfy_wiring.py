@@ -138,6 +138,20 @@ class FitTest(unittest.TestCase):
         self.assertEqual(found["wiring"]["image_nodes"], {"first": "0", "last": "1"})
         self.assertIn("check the first video", " ".join(found["notes"]))
 
+    def test_numbered_pictures_go_by_their_number(self):
+        def placed(index_1, index_2, *titles):
+            return cw.fit({
+                "1": node("LoadImage", titles[0], image="a.png"), "2": node("LoadImage", titles[1], image="a.png"),
+                "3": node("Resize", image=["2", 0], width=512), "7": node("Guides", prompt="x", **{
+                    "g.image_1": ["3", 0], "g.strength_1": 1.0, "g.index_1": index_1,
+                    "g.image_2": ["1", 0], "g.strength_2": 1.0, "g.index_2": index_2}),
+                "8": node("Save", video=["7", 0])}, TYPES)[1]
+        for at, first in (((0, -1), "2"), ((-1, 0), "1"), ((0, ["9", 0]), "2")):
+            found = placed(*at, "Load", "Load")
+            self.assertEqual((found["wiring"]["image_nodes"]["first"], found["notes"]), (first, ["Its length can't be set from here."]))
+        found = cw.fit(self.pictures("Two", "a", "b", titles=("Load Image2", "Load Image1")), TYPES)[1]
+        self.assertEqual(found["wiring"]["image_nodes"], {"first": "1", "last": "0"})
+
     def test_each_picture_s_weight_is_found(self):
         prompt = {"1": node("LoadImage", "FIRST FRAME", image="a.png"), "2": node("LoadImage", "LAST FRAME", image="a.png"),
                   "3": node("Resize", image=["1", 0], width=512), "4": node("Resize", image=["2", 0], width=["3", 1]),
@@ -304,6 +318,16 @@ class PickTest(unittest.TestCase):
         # The default follows the same workflow, not another one like it.
         self.assertEqual(self.config["default_workflow_id"], self.config["video_workflows"][1])
         self.assertTrue(ds.workflow_choice(filename))
+
+    def test_the_default_stays_in_its_file_when_that_gets_options(self):
+        self.listed.append(self.saved("all"))
+        self.look()
+        self.config["default_workflow_id"] = self.config["video_workflows"][1]
+        self.listed[1:] = [{**self.saved(f"all: {o}"), "name": f"saved/all#option={o}"} for o in ("1 Words / a", "2 Words")]
+        rows = self.look()
+        self.assertEqual(self.config["default_workflow_id"], rows[1]["file"])
+        self.assertEqual(len({r["file"] for r in rows}), 3)
+        self.assertEqual(ds.workflow_choice(rows[1]["file"])["title"], "all: 1 Words / a")
 
     def test_picking_it_later_looks_whether_its_models_are_still_there(self):
         filename = self.confirmed()
