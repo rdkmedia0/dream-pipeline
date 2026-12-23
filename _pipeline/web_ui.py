@@ -2838,6 +2838,12 @@ def h_workflow_files_test(qs, body):
     test_id = uuid.uuid4().hex[:12]
     job_id = _start_job(None, "workflow_wiring_test", None,
                          _run_workflow_test_render, test_id, graph_path, wiring, test_image_paths, script)
+    title = (ds.load_custom_workflows().get(body["filename"]) or {}).get("title") or \
+        ds._describe_workflow(body["filename"], type_)["title"]
+    with JOBS_LOCK:
+        JOBS[job_id]["subject"] = {
+            "number": None, "filename": body["filename"], "workflow": f"{ds.slots_label(ds.workflow_slots(type_, wiring))} · {title}",
+            "title": f"With the script of #{body['number']}" if body.get("number") is not None else ""}
     _WORKFLOW_TESTS[body["filename"]] = {"type": type_, "wiring": wiring, "job_id": job_id, "test_id": test_id}
     return {"job_id": job_id, "test_id": test_id}
 
@@ -2894,6 +2900,23 @@ def h_workflow_files_test_result(qs, body):
     return {"ready": True, **result}
 
 
+def _job_subject(job):
+    """What a job is making, in words, for the message on every page: the
+    video it is at (or its only one), and the workflow."""
+    numbers = job.get("numbers") or []
+    number = job.get("current_number")
+    if number is None and len(numbers) == 1:
+        number = numbers[0]
+    if number is None or not job.get("project"):
+        return None
+    # By its own path: the job's project isn't always the one being looked at.
+    data = ds.projects_root() / job["project"] / "_data"
+    spec = ds.load_json(data / f"spec_{number:03d}.json", {})
+    workflow = ds.chosen_workflow(spec) if job["kind"] in ("generate", "rework") and spec.get("workflow") else None
+    return {"number": number, "title": spec.get("title") or "",
+            "workflow": f"{workflow['label']} · {workflow['title']}" if workflow else ""}
+
+
 def h_job(qs, body, job_id):
     with JOBS_LOCK:
         job = JOBS.get(job_id)
@@ -2904,6 +2927,11 @@ def h_job(qs, body, job_id):
     if job["started_at"] is not None:
         result["elapsed_s"] = int(time.time() - job["started_at"])
     result.update(_comfyui_progress())
+    try:
+        result["subject"] = job.get("subject") or _job_subject(job)
+    except Exception as e:      # only words: never in the way of the job's own status
+        print(f"[web_ui] job {job_id}: {type(e).__name__}: {e}")
+        result["subject"] = None
     return result
 
 
@@ -3432,7 +3460,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.17.0</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.17.1</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
@@ -3499,8 +3527,9 @@ function openSettings() {
   stAutoOpened = false;
   modal.style.display = 'flex';
   modal.scrollTop = 0;
-  loadSettingsForm();
+  const loaded = loadSettingsForm();
   document.getElementById('st-title').focus({ preventScroll: true });
+  return loaded;
 }
 function closeSettings() {
   document.getElementById('settings-modal').style.display = 'none';
@@ -11282,18 +11311,59 @@ async function runManageSave(selected) {
 // The status bar: what is running in the background, then how it ended.
 // On every page (it sits above the bottom bar on a phone), so leaving the
 // page that started it doesn't hide it. One bar per job, newest on top.
-function showJobBar({ id = 'job-bar', state: st, title, detail = '', closable = st !== 'running' }) {
+// goTo says what it is about ({project, number} or {workflow}): a click on
+// the bar opens that page.
+function showJobBar({ id = 'job-bar', state: st, title, about = '', detail = '', goTo = null, closable = st !== 'running' }) {
   let wrap = document.getElementById('job-bars');
   if (!wrap) { wrap = document.createElement('div'); wrap.id = 'job-bars'; document.body.appendChild(wrap); }
   let bar = document.getElementById(id);
-  if (!bar) { bar = document.createElement('div'); bar.id = id; wrap.prepend(bar); }
-  bar.className = `job-bar is-${st}`;
+  if (!bar) {
+    bar = document.createElement('div'); bar.id = id; wrap.prepend(bar);
+    // On the bar itself: what is in it is drawn again every few seconds.
+    bar.addEventListener('click', ev => {
+      if (ev.target.closest('.job-bar-close')) { bar.remove(); return; }
+      if (bar.goTo) openJobPage(bar);
+    });
+  }
+  const focused = bar.contains(document.activeElement) && document.activeElement.className;
+  bar.goTo = goTo;
+  bar.className = `job-bar is-${st}${goTo ? ' job-bar-link' : ''}`;
   bar.setAttribute('role', 'status');
   bar.innerHTML = `${st === 'running' ? '<span class="mf-spinner job-bar-spin" aria-hidden="true"></span>' : `<span class="job-bar-icon" aria-hidden="true">${st === 'done' ? '&#10003;' : '!'}</span>`}
-    <span class="job-bar-text"><strong>${esc(title)}</strong>${detail ? `<span>${esc(detail)}</span>` : ''}</span>
+    <${goTo ? 'button type="button"' : 'span'} class="job-bar-text"><strong>${esc(title)}</strong>${[].concat(about).filter(Boolean).map(line => `<span class="job-bar-about">${esc(line)}</span>`).join('')}${detail ? `<span>${esc(detail)}</span>` : ''}</${goTo ? 'button' : 'span'}>
+    ${goTo ? '<svg class="job-bar-go" aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 4l4 4-4 4"/></svg>' : ''}
     ${closable ? '<button type="button" class="job-bar-close" aria-label="Close">&times;</button>' : ''}`;
-  const close = bar.querySelector('.job-bar-close');
-  if (close) close.onclick = () => bar.remove();
+  if (focused) { const again = [...bar.querySelectorAll('button')].find(b => b.className === focused); if (again) again.focus({ preventScroll: true }); }
+}
+
+// Opens what a job bar is about: the video's page, or the workflow being
+// tried in Settings. A bar that said how it ended has done its work then.
+async function openJobPage(bar) {
+  const { project, number, workflow } = bar.goTo, ended = !bar.classList.contains('is-running');
+  const settingsOpen = document.getElementById('settings-modal').style.display !== 'none';
+  if (workflow) {
+    if (!settingsOpen) await openSettings();
+    stUserTouched = true;
+    wfOpenRows.add(workflow);
+    await loadWorkflowFilesSection();
+    const row = document.getElementById('st-row-workflows');
+    if (row) row.open = true;
+    if (wfRowEl(workflow)) wfRowEl(workflow).scrollIntoView({ block: 'center' });
+  } else {
+    if (settingsOpen) closeSettings();
+    if (project && project !== state.project) {
+      if (!await leaveTaleOk()) return;
+      await selectProject(project);
+    }
+    if (state.view === 'tales' && state.tales && state.tales.rows && state.tales.rows.some(r => r.number === number)) {
+      setPhonePane('app');
+      // Already there: only back to its top, so nothing typed is lost.
+      if (state.tales.open === number) (phoneLayout.matches ? document.body : document.getElementById('tale-page')).scrollIntoView({ block: 'start' });
+      else await openTale(number);
+      if (state.tales.open !== number) return;
+    } else await openTaleFromNumbers(number);
+  }
+  if (ended) bar.remove();
 }
 
 const trackedWriteJobs = new Set();
@@ -11315,7 +11385,8 @@ async function trackWriteJob(jobId, numbers, project) {
     }
     if (job.status === 'queued' || job.status === 'running') {
       showJobBar({ id, state: 'running', title: `Writing scripts: ${results.length} of ${total} done`,
-        detail: `${job.current_number ? `Now #${job.current_number}. ` : ''}Runs on the server, so you can leave this page.` });
+        about: job.current_number ? `Now #${job.current_number} ${(job.subject || {}).title || ''}` : '',
+        goTo: { project, number: job.current_number || numbers[0] }, detail: 'You can leave this page.' });
       await new Promise(r => setTimeout(r, 2000));
       continue;
     }
@@ -11333,7 +11404,7 @@ async function trackWriteJob(jobId, numbers, project) {
     showJobBar({ id, state: bad.length || left.length ? (ok.length ? 'partial' : 'failed') : 'done',
       title: ok.length === total ? `Scripts written for #${fmtRanges(ok)}`
         : `${ok.length} of ${total} scripts written${ok.length ? ` (#${fmtRanges(ok)})` : ''}`,
-      detail: why });
+      goTo: { project, number: numbers[0] }, detail: why });
     if (state.project === project) {
       try { await reloadTaleRow(numbers); } catch (e) { /* shown on the next visit */ }
       if (state.tales && state.tales.open === 'review' && document.getElementById('manage-table-wrap')) loadManageTable();
@@ -11366,6 +11437,11 @@ function renderBarFrom(jobs) {
   const failed = jobs.filter(j => j.status === 'failed');
   const nums = [...new Set(jobs.flatMap(j => j.numbers || []))].sort((a, b) => a - b);
   const which = nums.length ? `#${fmtRanges(nums)}` : 'the video';
+  // The job that is at it now; when all ended, the first.
+  const at = jobs.find(j => isActive(j) && j.subject) || jobs.find(j => j.subject) || {};
+  const subject = at.subject || {};
+  const goTo = nums.length ? { project: (jobs[0] || {}).project, number: subject.number || nums[0] } : null;
+  const title = nums.length === 1 ? subject.title || '' : '';
   if (active.length) {
     const cur = jobs.map(j => j.current_number).find(n => n !== undefined && n !== null);
     const el = jobs.find(j => j.elapsed_s !== undefined && j.elapsed_s !== null);
@@ -11374,28 +11450,29 @@ function renderBarFrom(jobs) {
     const step = active.some(j => j.stage === 'waiting for ComfyUI') ? 'Waiting for the video server. '
       : pj ? `This stage ${pj.percent}% done. ` : active.every(j => j.status === 'queued') ? 'Queued. ' : 'Starting. ';
     showJobBar({ id: 'render-bar', state: 'running', title: `Rendering ${cur !== undefined ? `#${cur}` : which}${time}`,
-      detail: `${step}Runs on the server, so you can leave this page.` });
+      about: [subject.title, subject.workflow], goTo, detail: `${step}You can leave this page.` });
   } else if (failed.some(j => j.error === 'Cancelled by user')) {
-    showJobBar({ id: 'render-bar', state: 'failed', title: `Render of ${which} cancelled` });
+    showJobBar({ id: 'render-bar', state: 'failed', title: `Render of ${which} cancelled`, about: title, goTo });
   } else if (failed.length) {
     const why = failed.map(j => j.error).filter(Boolean).join(' ').split('\n')[0];
-    showJobBar({ id: 'render-bar', state: 'failed', title: `Render of ${which} failed`, detail: why || 'Its page shows the log.' });
+    showJobBar({ id: 'render-bar', state: 'failed', title: `Render of ${which} failed`, about: title, goTo, detail: why || 'Its page shows the log.' });
   } else {
-    showJobBar({ id: 'render-bar', state: 'done', title: `${which} rendered`, detail: 'Watch it on its page, then approve it.' });
+    showJobBar({ id: 'render-bar', state: 'done', title: `${which} rendered`, about: title, goTo, detail: 'Watch it, then approve it.' });
   }
 }
 
 // The same bar for a workflow's test video, which has no number.
 function testBarFrom([job]) {
   const running = job.status === 'queued' || job.status === 'running';
-  const s = job.elapsed_s || 0;
+  const s = job.elapsed_s || 0, subject = job.subject || {};
+  const about = [subject.workflow, subject.title], goTo = subject.filename ? { workflow: subject.filename } : null;
   if (running) {
-    showJobBar({ id: 'test-bar', state: 'running', title: `Making a test video, ${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`,
-      detail: `${job.comfyui === 'rendering' && job.percent != null ? `This stage ${job.percent}% done. ` : 'Starting. '}Runs on the server, so you can leave this page.` });
+    showJobBar({ id: 'test-bar', state: 'running', title: `Making a test video, ${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`, about, goTo,
+      detail: `${job.comfyui === 'rendering' && job.percent != null ? `This stage ${job.percent}% done. ` : 'Starting. '}You can leave this page.` });
   } else if (job.status === 'failed') {
-    showJobBar({ id: 'test-bar', state: 'failed', title: 'The test video failed', detail: String(job.error || '').split('\n')[0] });
+    showJobBar({ id: 'test-bar', state: 'failed', title: 'The test video failed', about, goTo, detail: String(job.error || '').split('\n')[0] });
   } else {
-    showJobBar({ id: 'test-bar', state: 'done', title: 'Test video ready', detail: 'Watch it in Settings, under Video workflows.' });
+    showJobBar({ id: 'test-bar', state: 'done', title: 'Test video ready', about, goTo, detail: 'Watch it, then say if it is good.' });
   }
 }
 

@@ -100,7 +100,7 @@ class StatusBarTest(unittest.TestCase):
     def test_several_rows_go_to_the_job_and_the_bar_follows_it(self):
         self.assertIn("api('POST', '/api/manage/write-scripts'", PAGE)
         self.assertIn("if (selected.length > 1) {", PAGE)
-        self.assertIn("Runs on the server, so you can leave this page.", PAGE)
+        self.assertIn("You can leave this page.", PAGE)
         self.assertIn("`Writing scripts: ${results.length} of ${total} done`", PAGE)
         self.assertIn("resumeWriteJobs();", PAGE)
 

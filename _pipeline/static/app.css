@@ -1838,6 +1838,13 @@ body.new-shell:not(.chat-open) .sidebar { display: none; }
 .job-bar-spin { flex: none; margin-top: 2px; }
 .job-bar-text { display: grid; gap: 2px; flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .job-bar-text span { color: var(--muted-fg); }
+/* A bar that opens its video or workflow. */
+.job-bar-link { cursor: pointer; }
+.job-bar button.job-bar-text { min-height: 0; padding: 0; border: 0; background: none; box-shadow: none; color: inherit; font: inherit; text-align: left; transform: none; }
+.job-bar button.job-bar-text:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; border-radius: 6px; }
+.job-bar-text .job-bar-about { color: var(--fg); }
+.job-bar-go { flex: none; align-self: center; color: var(--muted-fg); }
+@media (hover: hover) and (pointer: fine) { .job-bar-link:hover { border-color: var(--accent); } }
 .job-bar-icon { flex: none; display: grid; place-items: center; width: 20px; height: 20px; border-radius: 50%; font-size: 12px; font-weight: 700; color: #fff; background: var(--warning); }
 .job-bar.is-done .job-bar-icon { background: color-mix(in srgb, #2e9d57 90%, black); }
 .job-bar.is-failed .job-bar-icon { background: var(--danger); }
