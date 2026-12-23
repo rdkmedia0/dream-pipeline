@@ -26,12 +26,16 @@ TYPES = {
     "CLIPLoader": {"input": {"required": {"clip_name": ["COMBO", {"options": ["t5.safetensors"]}]}}},
     "KSampler": {"input": {"required": {"model": ["MODEL"], "seed": ["INT", {}], "steps": ["INT", {}],
                                         "positive": ["CONDITIONING"]}}},
-    "SaveVideo": {"input": {"required": {"video": ["VIDEO"], "filename_prefix": ["STRING", {}]}}},
+    "SaveVideo": {"output_node": True, "input": {"required": {"video": ["VIDEO"], "filename_prefix": ["STRING", {}]}}},
     "LoadImage": {"input": {"required": {"image": [["a.png"], {"image_upload": True}]}}},
     "Magi2ImageToVideoApi": {"api_node": True, "input": {
         "required": {"prompt": ["STRING", {}], "duration": ["INT", {}], "first_frame": ["IMAGE"]},
         "optional": {"last_frame": ["IMAGE"], "seed": ["INT", {}]}}},
 }
+
+for _name, _makes in {"UNETLoader": "MODEL", "CLIPLoader": "CLIP", "CLIPTextEncode": "CONDITIONING", "KSampler": "VIDEO",
+                      "LoadImage": "IMAGE", "Magi2ImageToVideoApi": "VIDEO"}.items():
+    TYPES[_name]["output"] = [_makes]
 
 SUBGRAPH = "0b9c-video"
 FREE = {
@@ -171,6 +175,10 @@ class LibraryTest(unittest.TestCase):
                          [("new.safetensors", False), ("t5.safetensors", True)])
         self.assertEqual((out["missing_nodes"], out["ready"], out["paid"], out["problem"]), ([], False, False, None))
 
+    def test_what_comfyui_gave_can_be_looked_at(self):
+        out = web_ui.h_comfy_template({"name": ["api_paid"], "raw": ["1"]}, None)
+        self.assertEqual((out["template"], sorted(out["types"])), (PAID, ["LoadImage", "Magi2ImageToVideoApi", "SaveVideo"]))
+
     def test_only_https_links_are_handed_on(self):
         links = {m["name"]: m["url"] for m in cc.needs(self.base, "video_free")["models"]}
         self.assertTrue(links["new.safetensors"].startswith("https://"))
@@ -221,6 +229,71 @@ class ToApiTest(unittest.TestCase):
         broken["nodes"][1]["inputs"] = []
         with self.assertRaisesRegex(cc.ComfyError, "first_frame"):
             cc.to_api(broken, TYPES)
+
+    # One node of each newer kind, by itself with a SaveVideo after it.
+    def one(self, spec, node, **info):
+        types = {**TYPES, "X": {"input": {"required": spec}, "output": ["VIDEO"], **info}}
+        workflow = {"nodes": [{"id": 1, "type": "X", **node}, {"id": 2, "type": "SaveVideo", "widgets_values": ["v"],
+                                                              "inputs": [{"name": "video", "link": 1}]}],
+                    "links": [[1, 1, 0, 2, 0, "VIDEO"]]}
+        return cc.to_api(workflow, types)["1"]["inputs"]
+
+    def test_a_file_that_lists_only_some_inputs(self):
+        self.assertEqual(self.one({"name": [["a", "b"]], "kind": [["x", "y"]], "strength": ["FLOAT", {}]},
+                                  {"inputs": [{"name": "name", "widget": {"name": "name"}}], "widgets_values": ["b", "y", 0.5]}),
+                         {"name": "b", "kind": "y", "strength": 0.5})
+
+    def test_what_was_never_saved_gets_the_default(self):
+        self.assertEqual(self.one({"a": ["INT", {"default": 4}], "b": [["x", "y"]], "c": ["BOOLEAN", {}]},
+                                  {"widgets_values": [9]}), {"a": 9, "b": "x", "c": False})
+
+    CHOICE = {"model": ["COMFY_DYNAMICCOMBO_V3", {"options": [
+        {"key": "Lite", "inputs": {"required": {"prompt": ["STRING", {}]}}},
+        {"key": "Pro", "inputs": {"required": {"prompt": ["STRING", {}], "duration": ["INT", {}]}}}]}],
+        "seed": ["INT", {}]}
+
+    def test_a_choice_brings_its_own_inputs(self):
+        self.assertEqual(self.one(self.CHOICE, {"widgets_values": ["Pro", "a cat", 24, 7, "randomize"]}),
+                         {"model": "Pro", "model.prompt": "a cat", "model.duration": 24, "seed": 7})
+
+    def test_a_choice_that_is_gone_is_refused(self):
+        with self.assertRaisesRegex(cc.ComfyError, "Old"):
+            self.one(self.CHOICE, {"widgets_values": ["Old", 7]})
+
+    def test_a_group_that_grows_needs_only_its_minimum(self):
+        grow = {"images": ["COMFY_AUTOGROW_V3", {"template": {"min": 1}}]}
+        with self.assertRaisesRegex(cc.ComfyError, "images"):
+            self.one(grow, {})
+        grow["images"][1]["template"]["min"] = 0
+        self.assertEqual(self.one(grow, {}), {})
+
+    def test_a_value_in_the_wrong_place_is_refused(self):
+        with self.assertRaisesRegex(cc.ComfyError, "steps"):
+            self.one({"steps": ["INT", {}]}, {"widgets_values": ["euler"]})
+
+    def test_a_colour_is_set_on_the_node(self):
+        self.assertEqual(self.one({"color": ["COLOR", {}]}, {"widgets_values": ["#fff"]}), {"color": "#fff"})
+
+    def test_a_viewer_is_left_out(self):
+        types = {**TYPES, "Compare": {"output_node": True, "input": {"required": {"view": ["IMAGECOMPARE", {}]}}}}
+        more = {**PAID, "nodes": PAID["nodes"] + [{"id": 9, "type": "Compare", "widgets_values": []}]}
+        self.assertNotIn("9", cc.to_api(more, types))
+
+    def test_a_file_in_a_folder_of_its_own_is_found(self):
+        self.assertEqual(self.one({"f": [["ltx\\a.safetensors"]]}, {"widgets_values": ["a.safetensors"]}),
+                         {"f": "ltx\\a.safetensors"})
+
+    def test_a_file_no_template_named_is_still_missed(self):
+        types = {"L": {"input": {"required": {"f": [["b.pth"], {}], "pic": [[], {"image_upload": True}]}}}}
+        self.assertEqual(cc.absent_files({"1": {"class_type": "L", "inputs": {"f": "a.pth", "pic": "me.png"}}}, types), ["a.pth"])
+
+    def test_values_named_by_the_subgraph_itself(self):
+        newer = json.loads(json.dumps(FREE))
+        node = newer["nodes"][1]
+        node["inputs"][0].pop("link")
+        node["properties"] = {"proxyWidgets": [["4", "steps"], ["-1", "text"]]}
+        node["widgets_values"] = [12, "a fox"]
+        self.assertEqual(cc.to_api(newer, TYPES)["5:3"]["inputs"]["text"], "a fox")
 
     def test_a_muted_node_is_left_out(self):
         muted = json.loads(json.dumps(PAID))

@@ -2112,13 +2112,13 @@ body.new-shell:not(.chat-open) .sidebar { display: none; }
   .cp-sheet .pb-range input, .pb-from input[type="number"] { font-size: 16px; }
 }
 
-/* Settings (v1.14.0): a sheet with its title and Close kept at the top,
-   a status card, then one row per setting in four groups. A row says what
+/* Settings (v1.14.0): a sheet that scrolls as one, its title and Close
+   with it: a status card, then one row per setting in four groups. A row says what
    it is set to; tapping it opens it in place (details/summary). */
 .st-overlay { padding-top: 3rem; }
 .st-card { max-width: 36rem; padding: 0; background: var(--bg); }
 .st-head {
-  position: sticky; top: 0; z-index: 3; display: flex; align-items: center; gap: 8px;
+  display: flex; align-items: center; gap: 8px;
   padding: 10px 10px 10px 16px; background: var(--bg); border-bottom: 1px solid var(--border);
   border-radius: var(--radius) var(--radius) 0 0;
 }
@@ -2146,7 +2146,7 @@ body.new-shell:not(.chat-open) .sidebar { display: none; }
 .st-group { gap: 0; padding: 14px 16px 2px; }
 .st-group > .cp-h { margin-bottom: 2px; }
 .st-row + .st-row { border-top: 1px solid var(--border-soft); }
-.st-row { scroll-margin-top: 76px; }
+.st-row { scroll-margin-top: 12px; }
 .st-row > summary {
   list-style: none; display: flex; align-items: center; gap: 12px; min-height: 60px; padding: 8px 0;
   cursor: pointer; border-radius: 6px;

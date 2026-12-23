@@ -2562,11 +2562,22 @@ def h_comfy_template(qs, body):
     """What one template still needs, and whether this tool can run it."""
     import comfy_catalog as cc
     base, name = ds.load_config()["comfyui_url"], qs.get("name", [""])[0]
+    if qs.get("raw", [""])[0] == "1":
+        # What ComfyUI gave, to see why a template is refused.
+        types, workflow = cc.node_types(base), cc.template(base, name)
+        graphs = [workflow] + ((workflow.get("definitions") or {}).get("subgraphs") or [])
+        used = {n.get("type") for g in graphs for n in g.get("nodes") or []}
+        return {"template": workflow, "types": {k: v for k, v in types.items() if k in used}}
     out = cc.needs(base, name)
     out["problem"] = None
     if not out["missing_nodes"]:
         try:
-            cc.to_api(cc.template(base, name), cc.node_types(base))
+            types = cc.node_types(base)
+            named = {m["name"].lower() for m in out["models"]}
+            for file in cc.absent_files(cc.to_api(cc.template(base, name), types), types):
+                if file.replace("\\", "/").rsplit("/", 1)[-1].lower() not in named:
+                    out["models"].append({"name": file, "folder": "", "url": None, "there": False})
+                    out["ready"] = False
         except cc.ComfyError as e:
             out["problem"] = str(e)
     return out
@@ -3239,7 +3250,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.15.0</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.15.1</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
@@ -4742,9 +4753,9 @@ function clNeedsHtml(t) {
     : n.missing_nodes.length ? 'Needs add-ons this ComfyUI doesn\'t have.'
     : missing.length ? `Needs ${missing.length} more ${missing.length === 1 ? 'model' : 'models'}.`
     : n.problem ? 'Everything is there, but this tool can\'t run it yet.'
-    : t.paid ? 'Nothing to install. Each run uses Comfy credits.' : 'Everything it needs is there.';
+    : n.paid ? 'Nothing to install. Each run uses Comfy credits.' : 'Everything it needs is there.';
   const file = m => `<li data-there="${m.there}"><span class="cl-file">${esc(m.name)}</span>
-    <span class="cl-where">${m.there ? 'there' : 'missing'} · ${esc(m.folder)}</span>${!m.there && m.url ? ` <a href="${esc(m.url)}" target="_blank" rel="noopener">Source</a>` : ''}</li>`;
+    <span class="cl-where">${m.there ? 'there' : 'missing'}${m.folder ? ` · ${esc(m.folder)}` : ''}</span>${!m.there && m.url ? ` <a href="${esc(m.url)}" target="_blank" rel="noopener">Source</a>` : ''}</li>`;
   return `<p class="st-line">${verdict}</p>
     ${n.problem ? `<p class="cp-help">${esc(n.problem)}</p>` : ''}
     ${n.missing_nodes.length ? `<p class="cp-help">Missing: ${n.missing_nodes.map(esc).join(', ')}</p>` : ''}

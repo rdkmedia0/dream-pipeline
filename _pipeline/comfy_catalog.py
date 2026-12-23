@@ -28,6 +28,7 @@ import urllib.request
 CACHE_S = 600
 CONTROL_VALUES = {"fixed", "increment", "decrement", "randomize"}
 NOTE_TYPES = {"Note", "MarkdownNote"}
+MODEL_FILES = (".safetensors", ".ckpt", ".pt", ".pt2", ".pth", ".bin", ".gguf", ".sft", ".onnx", ".pkl")
 WIDGET_TYPES = {"INT", "FLOAT", "STRING", "BOOLEAN", "COMBO"}
 SEED_FIELDS = ("seed", "noise_seed")
 MUTED, BYPASSED = 2, 4
@@ -139,6 +140,8 @@ def models(base, force=False):
     out = {}
     for folder in _cached(base, "/models", force):
         files = _cached(base, "/models/" + urllib.parse.quote(folder), force)
+        # Some node packs list a folder of code or fonts here.
+        files = [f for f in files if f.lower().endswith(MODEL_FILES)]
         if files:
             out[folder] = sorted(files, key=str.lower)
     return out
@@ -197,31 +200,161 @@ def _fields(info):
     return {**(given.get("required") or {}), **(given.get("optional") or {})}
 
 
-def _is_widget(spec):
-    kind = spec[0] if isinstance(spec, list) and spec else None
-    return isinstance(kind, list) or kind in WIDGET_TYPES or str(kind).startswith("COMFY_DYNAMICCOMBO")
+def _kind_of(spec):
+    return spec[0] if isinstance(spec, (list, tuple)) and spec else None
 
 
-def _widget_values(node, info):
-    """{input: value} for what is typed into a node. The saved values are
-    only a list; the names come from the node's own inputs, or, in older
-    files that leave those out, from the node type. A seed is followed by
-    what happens to it after a run, which is no input."""
-    saved = node.get("widgets_values")
-    if isinstance(saved, dict):
-        return {k: v for k, v in saved.items() if k in _fields(info)}
-    names = [i["widget"].get("name") or i["name"] for i in node.get("inputs") or [] if i.get("widget")]
-    if not names:
-        linked = {i["name"] for i in node.get("inputs") or []}
-        names = [k for k, spec in _fields(info).items() if _is_widget(spec) and k not in linked]
-    out, values = {}, list(saved or [])
-    for name in names:
+def _options(spec):
+    return spec[1] if len(spec) > 1 and isinstance(spec[1], dict) else {}
+
+
+def _choices(spec):
+    kind = _kind_of(spec)
+    return kind if isinstance(kind, list) else (_options(spec).get("options") or []) if kind == "COMBO" else []
+
+
+def _is_dynamic(spec, what):
+    return str(_kind_of(spec)).startswith("COMFY_" + what)
+
+
+def made_types(types):
+    """Every type some node puts out. An input of any other type can't be
+    linked, so it is something set on the node itself (a colour, a curve)."""
+    return {o for info in types.values() for o in info.get("output") or [] if isinstance(o, str)}
+
+
+def _is_widget(spec, made):
+    kind = _kind_of(spec)
+    if _options(spec).get("forceInput"):
+        return False
+    if isinstance(kind, list) or kind in WIDGET_TYPES or _is_dynamic(spec, "DYNAMICCOMBO"):
+        return True
+    if not isinstance(kind, str) or kind == "*" or kind.startswith("COMFY_"):
+        return False
+    return bool(_options(spec).get("widgetType")) or not set(kind.split(",")) & made
+
+
+def _chosen(spec, value):
+    """The inputs that come with a choice, for one that brings its own."""
+    for option in _options(spec).get("options") or []:
+        if option.get("key") == value:
+            return _fields({"input": option.get("inputs")})
+    return {}
+
+
+def _default(spec):
+    """What the editor puts in a new node, or None when that isn't known."""
+    kind, options = _kind_of(spec), _options(spec)
+    if options.get("default") is not None:
+        return options["default"]
+    if _is_dynamic(spec, "DYNAMICCOMBO"):
+        return next((o.get("key") for o in options.get("options") or []), None)
+    if isinstance(kind, list) or kind == "COMBO":
+        return next(iter(_choices(spec)), None)
+    return {"INT": options.get("min", 0), "FLOAT": options.get("min", 0.0), "STRING": "", "BOOLEAN": False}.get(kind)
+
+
+def _is_file(value):
+    return isinstance(value, str) and bool(re.search(r"\.[A-Za-z][A-Za-z0-9]{1,11}$", value))
+
+
+def _wrong(spec, value):
+    """True when a value can't belong to this input. A file that isn't there
+    is no mistake: it may only have to be installed."""
+    kind, choices = _kind_of(spec), _choices(spec)
+    if isinstance(kind, list) or kind == "COMBO":
+        return bool(choices) and not isinstance(value, list) and value not in choices and not _is_file(value)
+    if _is_dynamic(spec, "DYNAMICCOMBO"):
+        return value not in [o.get("key") for o in _options(spec).get("options") or []]
+    number = isinstance(value, (int, float)) and not isinstance(value, bool)
+    return {"INT": not number, "FLOAT": not number, "STRING": not isinstance(value, str),
+            "BOOLEAN": not isinstance(value, bool)}.get(kind, False)
+
+
+def _flat(fields, values, prefix=""):
+    """{input: spec} with the inputs a choice brings, named "model.prompt"."""
+    out = {}
+    for name, spec in fields.items():
+        out[prefix + name] = spec
+        if _is_dynamic(spec, "DYNAMICCOMBO"):
+            out.update(_flat(_chosen(spec, values.get(prefix + name)), values, f"{prefix}{name}."))
+    return out
+
+
+def _take_control(values, name, spec=()):
+    """A seed is followed by what happens to it after a run: no input."""
+    if values and values[0] in CONTROL_VALUES and (
+            name.rsplit(".", 1)[-1] in SEED_FIELDS or _options(spec).get("control_after_generate")):
+        values.pop(0)
+
+
+def _by_type(fields, values, made, sockets, prefix=""):
+    """Names for the saved values from the node type, in its own order. A
+    choice is followed by the inputs it brings."""
+    out = {}
+    for name, spec in fields.items():
+        full = prefix + name
+        if full in sockets or not _is_widget(spec, made):
+            continue
         if not values:
             break
-        out[name] = values.pop(0)
-        if name.rsplit(".", 1)[-1] in SEED_FIELDS and values and values[0] in CONTROL_VALUES:
-            values.pop(0)
+        out[full] = values.pop(0)
+        _take_control(values, full, spec)
+        if _is_dynamic(spec, "DYNAMICCOMBO"):
+            out.update(_by_type(_chosen(spec, out[full]), values, made, sockets, full + "."))
     return out
+
+
+def _by_list(node):
+    """Names for the saved values from the node's own inputs."""
+    out, values = {}, list(node.get("widgets_values") or [])
+    for given in node.get("inputs") or []:
+        if given.get("widget") and values:
+            name = given["widget"].get("name") or given["name"]
+            out[name] = values.pop(0)
+            _take_control(values, name)
+    return out, values
+
+
+def _widget_values(node, info, made):
+    """{input: value} for what is typed into a node. The saved values are
+    only a list, without names. A file may list every one of them among the
+    node's inputs, or only those that can be linked, so both that and the
+    node type's order are tried and the one whose values fit is used. What
+    was never saved gets the editor's own default."""
+    fields, saved = _fields(info), node.get("widgets_values")
+    if isinstance(saved, dict):
+        out = {k: v for k, v in saved.items() if k in fields}
+    else:
+        sockets = {i["name"] for i in node.get("inputs") or [] if not i.get("widget")}
+        typed = _by_type(fields, list(saved or []), made, sockets)
+        listed, left = _by_list(node)
+
+        def faults(found):
+            flat = _flat(fields, found)
+            return sum(k not in flat or _wrong(flat[k], v) for k, v in found.items())
+        out = listed if listed and not left and faults(listed) < faults(typed) else typed
+    grown = True
+    while grown:        # a default choice can bring more inputs
+        grown = False
+        for name, spec in _flat(fields, out).items():
+            if name not in out and _is_widget(spec, made) and _default(spec) is not None:
+                out[name] = _default(spec)
+                grown = True
+    return out
+
+
+def _instance_values(node):
+    """What is typed into a subgraph from outside, by the name of its input.
+    Newer files name these in proxyWidgets, with "-1" for the subgraph."""
+    values = node.get("widgets_values")
+    if isinstance(values, dict):
+        return values
+    proxies = (node.get("properties") or {}).get("proxyWidgets") or []
+    if proxies and len(proxies) == len(values or []):
+        return {name: value for (owner, name, *_), value in zip(proxies, values) if str(owner) == "-1"}
+    listed, left = _by_list(node)
+    return {} if left else listed
 
 
 def _links(graph):
@@ -277,7 +410,7 @@ class _Graph:
         if given.get("link") is not None:
             return self.parent.source(given["link"])
         if given.get("widget"):
-            values = _widget_values(self.instance, None)
+            values = _instance_values(self.instance)
             if given["name"] in values:
                 return ("value", values[given["name"]])
         return None
@@ -299,17 +432,17 @@ class _Graph:
                 return found
         return None
 
-    def write(self, types, out):
+    def write(self, types, made, out):
         for node in self.nodes.values():
             kind = node["type"]
             if node.get("mode") in (MUTED, BYPASSED) or kind in NOTE_TYPES or kind in ("Reroute", "PrimitiveNode"):
                 continue
             if node["id"] in self.inner:
-                self.inner[node["id"]].write(types, out)
+                self.inner[node["id"]].write(types, made, out)
                 continue
             if kind not in types:
                 raise ComfyError(f"ComfyUI doesn't have {kind}, which this template uses.")
-            inputs = _widget_values(node, types[kind])
+            inputs = _widget_values(node, types[kind], made)
             for given in node.get("inputs") or []:
                 found = self.source(given.get("link"))
                 if found:
@@ -318,17 +451,70 @@ class _Graph:
                 "class_type": kind, "_meta": {"title": node.get("title") or kind}, "inputs": inputs}
 
 
+def _gaps(node, info):
+    """{input: spec} of what a node must have and doesn't. A group that
+    grows ("images.image0", "images.image1") needs only its minimum."""
+    inputs, gone = node["inputs"], {}
+    required = (info.get("input") or {}).get("required") or {}
+    todo = [("", required)]
+    while todo:
+        prefix, fields = todo.pop()
+        for name, spec in fields.items():
+            full = prefix + name
+            if _is_dynamic(spec, "AUTOGROW"):
+                have = sum(k.startswith(full + ".") for k in inputs)
+                if have < ((_options(spec).get("template") or {}).get("min") or 0):
+                    gone[full] = spec
+            elif full not in inputs:
+                gone[full] = spec
+            elif _is_dynamic(spec, "DYNAMICCOMBO"):
+                for option in _options(spec).get("options") or []:
+                    if option.get("key") == inputs[full]:
+                        todo.append((full + ".", (option.get("inputs") or {}).get("required") or {}))
+    return gone
+
+
 def to_api(workflow, types):
     """A template as ComfyUI's API takes it. Raises ComfyError, naming the
-    node, when an input it must have would be left out."""
+    node, when it would be incomplete or a value can't be right."""
     graphs = {g["id"]: g for g in (workflow.get("definitions") or {}).get("subgraphs") or []}
-    out = {}
-    _Graph(workflow, graphs).write(types, out)
-    for node_id, node in out.items():
-        required = ((types[node["class_type"]].get("input") or {}).get("required") or {})
-        gone = [k for k in required if k not in node["inputs"]]
+    out, made = {}, made_types(types)
+    _Graph(workflow, graphs).write(types, made, out)
+    for node_id, node in list(out.items()):
+        info, name = types[node["class_type"]], f"{node['_meta']['title']} ({node_id})"
+        gone = _gaps(node, info)
+        # A viewer (compare two pictures) only shows things on ComfyUI's own
+        # page, and what is set in it is never saved.
+        if gone and info.get("output_node") and not info.get("output") and all(
+                _is_widget(spec, made) and _kind_of(spec) not in WIDGET_TYPES for spec in gone.values()):
+            del out[node_id]
+            continue
         if gone:
-            raise ComfyError(f"{node['_meta']['title']} ({node_id}) would miss {', '.join(gone)}.")
-    if not out:
-        raise ComfyError("This template has nothing to run.")
+            raise ComfyError(f"{name} would miss {', '.join(gone)}.")
+        for key, spec in _flat(_fields(info), node["inputs"]).items():
+            value = node["inputs"].get(key)
+            if value is None or (isinstance(value, list) and len(value) == 2 and str(value[0]) in out):
+                continue
+            choices = _choices(spec)
+            if _is_file(value) and value not in choices:
+                # The same file, in a folder of its own on this ComfyUI.
+                node["inputs"][key] = next((c for c in choices if isinstance(c, str) and _same_file(c, value)), value)
+            elif _wrong(spec, value):
+                raise ComfyError(f"{name} can't have {str(value)[:60]!r} as its {key}.")
+    if not any(types[n["class_type"]].get("output_node") for n in out.values()):
+        raise ComfyError("This template saves nothing.")
     return out
+
+
+def absent_files(api, types):
+    """Files a template uses that ComfyUI doesn't offer, for templates that
+    don't name them all. Pictures and clips to work on are left out: those
+    are the human's own."""
+    gone = set()
+    for node in api.values():
+        for key, spec in _flat(_fields(types[node["class_type"]]), node["inputs"]).items():
+            value, choices = node["inputs"].get(key), _choices(spec)
+            uploads = any(k.endswith("_upload") for k in _options(spec))
+            if _is_file(value) and not uploads and (isinstance(_kind_of(spec), list) or choices) and value not in choices:
+                gone.add(value)
+    return sorted(gone)
