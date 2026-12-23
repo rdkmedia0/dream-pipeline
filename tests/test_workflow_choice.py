@@ -189,15 +189,12 @@ class SettingsTest(_Case):
         self.assertEqual(ds.render_workflow_settings(self.spec(), TEXT), {"1|steps": 30})
         self.assertEqual(ds.render_workflow_settings(self.spec(), TWO), {})
 
-    def test_the_tool_s_default_holds_until_another_value_is_chosen(self):
+    def test_the_workflow_s_own_value_holds_until_another_is_chosen(self):
         self.spec(workflow="fp8_t2v", workflow_id=TEXT)
-        registry = ds.load_custom_workflows()
-        registry[TEXT]["controls"][0]["default"] = 8        # the workflow's own is 20
-        ds.save_custom_workflows(registry)
+        self.assertEqual(ds.render_workflow_settings(self.spec(), TEXT), {})
+        self.assertEqual(self.save(**{"1|steps": 20})["workflow_settings"], {})       # the workflow's own
+        self.assertEqual(self.save(**{"1|steps": 8})["workflow_settings"], {"saved/words": {"1|steps": 8}})
         self.assertEqual(ds.render_workflow_settings(self.spec(), TEXT), {"1|steps": 8})
-        self.assertEqual(self.save(**{"1|steps": 8})["workflow_settings"], {})
-        self.assertEqual(self.save(**{"1|steps": 20})["workflow_settings"], {"saved/words": {"1|steps": 20}})
-        self.assertEqual(ds.render_workflow_settings(self.spec(), TEXT), {"1|steps": 20})
 
     def test_a_wrong_value_saves_nothing(self):
         self.save(**{"1|steps": 30})

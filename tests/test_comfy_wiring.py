@@ -250,12 +250,6 @@ class SettingsTest(unittest.TestCase):
             "Sampler 1": "euler", "Sampler 2": "dpm", "Picture compression": 18})
         self.assertEqual(self.by["Model file"]["choices"], ["ltx-2.5-a.gguf", "ltx-2.5-b.gguf"])    # never another model
 
-    def test_no_more_than_64_frames_are_decoded_at_a_time(self):
-        self.assertEqual({k: c["default"] for k, c in self.by.items() if "default" in c},
-                         {"Frames at a time": 64, "Frames shared with the next": 16})
-        self.prompt["6"]["inputs"].update(temporal_size=32)        # already less: left alone
-        self.assertFalse([c for c in cw.controls(self.prompt, self.TYPES, {}) if "default" in c])
-
     def test_values_go_where_they_belong(self):
         prompt, said = self.applied(Steps_1=30, flow=0, x=0, Model_file="ltx-2.5-b.gguf", Picture_compression=30, Guidance_2=2.0)
         at = {i: n["inputs"] for i, n in prompt.items()}

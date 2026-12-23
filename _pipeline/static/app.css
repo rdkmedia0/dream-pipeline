@@ -1889,9 +1889,11 @@ body.new-shell:not(.chat-open) .sidebar { display: none; }
 .cp-q:active { transform: none; }
 @media (hover: hover) and (pointer: fine) { .cp-q:hover { background: none; color: var(--fg); } }
 .cp-q:focus-visible { outline: 2px solid var(--accent); outline-offset: -6px; }
+/* Over the page, never in it: tipPlace() in web_ui.py puts it at its ?. */
 .cp-tip {
-  margin: 0; padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px;
-  background: var(--border-soft); color: var(--fg); font-size: 14px; line-height: 1.45;
+  position: fixed; inset: auto; z-index: 1000; width: max-content; max-width: min(320px, calc(100vw - 24px)); margin: 0; padding: 10px 12px;
+  border: 1px solid var(--border); border-radius: 10px; background: var(--card-bg); color: var(--fg);
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.28); font-size: 14px; font-weight: 400; line-height: 1.45; text-align: left;
 }
 .cp-tip[hidden] { display: none; }
 .cp-optional { margin-left: auto; padding: 2px 8px; border: 1px solid var(--border); border-radius: 999px; font-size: 12px; font-weight: 400; color: var(--muted-fg); }
@@ -1948,7 +1950,6 @@ body.new-shell:not(.chat-open) .sidebar { display: none; }
    would be a button inside a button. */
 .cp-rule-wrap { position: relative; border-top: 1px solid var(--border-soft); }
 .cp-rule-wrap > .cp-q { position: absolute; top: 0; right: -12px; margin: 0; }
-.cp-rule-wrap > .cp-tip { margin: -4px 0 12px; }
 .cp-rule summary { display: flex; align-items: flex-start; gap: 10px; min-height: 64px; padding: 12px 34px 12px 0; list-style: none; cursor: pointer; border-radius: 4px; }
 .cp-rule summary::-webkit-details-marker { display: none; }
 .cp-rule summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
@@ -2295,9 +2296,6 @@ a.st-file-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 
 .wfs-q > span { width: 18px; height: 18px; font-size: 11px; }
 .wfs-group h4 { display: flex; align-items: center; gap: 6px; }
 .wfs-group h4 .wfs-q { margin: -6px 0; }
-.wfs-tip { margin: 6px 0; font-size: 13px; font-weight: 400; }
-.wfs-field:has(.wfs-tip:not([hidden])) { grid-column: 1 / -1; }
-.wfs-passes > .wfs-tip { grid-column: 1 / -1; margin: 0 0 4px; }
 .wfs-passes { display: grid; grid-template-columns: 7.75rem repeat(2, minmax(0, 1fr)); align-items: start; gap: 8px 10px; margin-top: 8px; }
 .wfs-pass { font-size: 12px; font-weight: 600; color: var(--muted-fg); }
 .wfs-line { display: flex; align-items: center; gap: 6px; min-height: 42px; font-size: 13px; font-weight: 500; line-height: 1.3; }

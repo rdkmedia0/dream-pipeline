@@ -469,7 +469,7 @@ def _describe_workflow(filename, type_, entry=None):
     return {"id": filename, "title": entry.get("title") or filename.removesuffix(".json"), "builtin": builtin,
             "type": type_, "workflow": TYPE_TO_WORKFLOW[type_], "slots": list(slots), "label": slots_label(slots),
             "settings_key": entry.get("template") or filename,
-            "controls": [{k: c[k] for k in ("key", "group", "name", "label", "value", "default", "min", "max", "step", "choices", "whole") if k in c}
+            "controls": [{k: c[k] for k in ("key", "group", "name", "label", "value", "min", "max", "step", "choices", "whole") if k in c}
                          for c in entry.get("controls") or []],
             "weights": [s for s in slots if s in (weights or ())], "max_s": comfy_wiring.longest(entry)}
 
@@ -1420,15 +1420,14 @@ def project_workflow_settings():
 
 
 def render_workflow_settings(spec, workflow_id):
-    """{key: value} a render sends: the video's own over the project's, over
-    this tool's defaults."""
+    """{key: value} a render sends: the video's own over the project's."""
     key = workflow_settings_key(workflow_id)
-    return {**{c["key"]: c["default"] for c in workflow_controls(workflow_id) if "default" in c}, **project_workflow_settings().get(key, {}), **_settings_in(spec).get(key, {})}
+    return {**project_workflow_settings().get(key, {}), **_settings_in(spec).get(key, {})}
 
 
 def clean_workflow_settings(sent):
     """What the Creative tab sends, {workflow: {key: value}}, over what is
-    kept. A value that is the default isn't kept: it follows the default."""
+    kept. A value that is the workflow's own isn't kept: it follows the workflow."""
     import comfy_wiring
     out = dict(project_workflow_settings())
     known = {e["template"]: e.get("controls") or [] for e in load_custom_workflows().values() if e.get("template")}
@@ -1437,7 +1436,7 @@ def clean_workflow_settings(sent):
             continue
         found = {c["key"]: c for c in known[name]}
         out[name] = {k: v for k, v in ((k, comfy_wiring.clean_setting(found[k], v)) for k, v in values.items() if k in found)
-                     if v != comfy_wiring.default_of(found[k])}
+                     if v != found[k]["value"]}
     return {k: v for k, v in out.items() if v}
 
 

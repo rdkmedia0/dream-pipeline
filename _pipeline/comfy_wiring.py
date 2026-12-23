@@ -488,11 +488,7 @@ SETTINGS = {
     "img_compression": ("look", "Picture compression"), "crf": ("look", "File compression (CRF)"),
 }
 GROUPS = ("memory", "lora", "model", "look")
-# Frames decoded at a time. A workflow made for short videos can ask for all
-# of them at once, which doesn't fit a 16 GB card at 24 s (#147). It stays one
-# video: the decoder blends the shared frames itself.
-PIECE_FRAMES, PIECE_OVERLAP = 64, 16
-CONTROLS_VERSION = 2        # raise it when controls() changes: kept ones are then read again
+CONTROLS_VERSION = 3        # raise it when controls() changes: kept ones are then read again
 
 
 def _run_order(view):
@@ -589,12 +585,6 @@ def controls(prompt, types, wiring):
     if len(same) > 1:
         first["also"] = [[c["node"], c["field"]] for c in same[1:]]
         out = [c for c in out if c not in same[1:]]
-    # "default" is what this tool uses instead of the workflow's own value.
-    for c in [c for c in out if c["name"] == "temporal_size" and c["value"] > PIECE_FRAMES]:
-        c["default"] = PIECE_FRAMES
-        for other in out:
-            if other["name"] == "temporal_overlap" and other["step_of"] == c["step_of"]:
-                other["default"] = PIECE_OVERLAP
     names = [c["label"] for c in out]
     for i, c in enumerate(out):
         if names.count(c["label"]) > 1:
@@ -604,10 +594,6 @@ def controls(prompt, types, wiring):
 
 def _is_number(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool)
-
-
-def default_of(control):
-    return control.get("default", control["value"])
 
 
 def clean_setting(control, value):

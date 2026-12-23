@@ -3256,7 +3256,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.22.1</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.22.2</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
@@ -9854,9 +9854,9 @@ const WFS_GROUPS = [
 ];
 const wfsShort = v => typeof v === 'number' ? String(Math.round(v * 10000) / 10000) : String(v);
 const wfsOwn = (wf, kept) => (kept || {})[wf.settings_key] || {};
-const wfsBase = (c, project) => (c.key in project ? project[c.key] : c.default ?? c.value);
+const wfsBase = (c, project) => (c.key in project ? project[c.key] : c.value);
 // Rarely changed: folded under More.
-const WFS_RARE = new Set(['temporal_overlap', 'overlap', 'audio_cfg', 'shift', 'img_compression', 'crf']);
+const WFS_RARE = new Set(['audio_cfg', 'shift', 'img_compression', 'crf']);
 // What each one does, by the name ComfyUI's steps give it (comfy_wiring.SETTINGS).
 const WFS_TIPS = {
   temporal_size: 'How many frames are unpacked at once. Lower needs less GPU memory and takes a little longer.',
@@ -9883,12 +9883,46 @@ const wfsTip = (id, text) => `<p class="cp-tip wfs-tip" id="${id}-tip" hidden>${
 document.addEventListener('click', ev => {
   const q = ev.target.closest('[data-wfs-q]');
   if (!q) return;
-  const tip = document.getElementById(q.getAttribute('aria-controls')), show = tip.hidden, box = q.closest('.wfs');
-  box.querySelectorAll('.wfs-tip').forEach(t => { t.hidden = true; });
-  box.querySelectorAll('[data-wfs-q]').forEach(b => b.setAttribute('aria-expanded', 'false'));
-  tip.hidden = !show;
-  q.setAttribute('aria-expanded', String(show));
+  const tip = document.getElementById(q.getAttribute('aria-controls'));
+  tip.hidden = !tip.hidden;
+  q.setAttribute('aria-expanded', String(!tip.hidden));
 });
+// Every ? opens its text over the page (the popover layer), so nothing moves.
+// The views only show and hide it; where it goes is decided here.
+const tipQ = () => [...document.querySelectorAll('.cp-q[aria-expanded="true"]')];
+const tipOf = q => document.getElementById(q.getAttribute('aria-controls'));
+function tipClose(q) {
+  const tip = tipOf(q);
+  q.setAttribute('aria-expanded', 'false');
+  if (tip) tip.hidden = true;
+}
+function tipPlace(q) {
+  const tip = tipOf(q), at = q.getBoundingClientRect(), gap = 8;
+  if (!tip || !at.width || at.bottom < 0 || at.top > innerHeight) { tipClose(q); return; }
+  if (tip.showPopover) {
+    tip.setAttribute('popover', 'manual');
+    if (!tip.matches(':popover-open')) tip.showPopover();
+  }
+  const { width, height } = tip.getBoundingClientRect(), below = at.bottom + gap;
+  tip.style.left = `${Math.max(12, Math.min(at.left + at.width / 2 - 28, document.documentElement.clientWidth - width - 12))}px`;
+  tip.style.top = `${below + height > innerHeight - gap && at.top - gap - height > 0 ? at.top - gap - height : below}px`;
+}
+// Watched, not placed on the click: Settings keeps its clicks to itself.
+new MutationObserver(changes => {
+  const on = changes.map(c => c.target).filter(q => q.matches('.cp-q[aria-expanded="true"]')).pop();
+  if (on) tipQ().forEach(q => (q === on ? tipPlace(q) : tipClose(q)));
+}).observe(document.documentElement, { subtree: true, attributeFilter: ['aria-expanded'] });
+window.addEventListener('click', ev => {
+  if (!ev.target.closest('.cp-q, .cp-tip')) tipQ().forEach(tipClose);      // a tip can hold a link
+}, true);
+window.addEventListener('scroll', () => tipQ().forEach(tipPlace), { capture: true, passive: true });
+window.addEventListener('resize', () => tipQ().forEach(tipPlace));
+document.addEventListener('keydown', ev => {
+  const q = ev.key === 'Escape' && document.activeElement.closest('[data-wfs-q][aria-expanded="true"]');
+  if (q) { ev.stopPropagation(); tipClose(q); }
+}, true);
+// ComfyUI's step has the same four, in another order.
+const WFS_MEMORY = ['temporal_size', 'temporal_overlap', 'tile_size', 'overlap'];
 const wfsPlain = c => c.label.replace(/ \d+$/, '');
 const WFS_UNDO = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>';
 
@@ -9905,7 +9939,7 @@ function wfSettingsHtml(wf, own, project, id, moreOpen) {
     const step = c.step && !(c.whole && c.step > 1) ? c.step : c.whole ? 1 : 0.05;
     return `<input type="number" inputmode="decimal" ${attrs} value="${esc(wfsShort(c.now))}" step="${step}"${c.min !== undefined ? ` min="${c.min}"` : ''}${c.max !== undefined ? ` max="${c.max}"` : ''}>`;
   };
-  const about = list => `${WFS_TIPS[list[0].name] || ''} In the workflow: ${list.map(c => wfsShort(c.value)).join(' and ')}.`;
+  const about = list => `${WFS_TIPS[list[0].name] || ''} In ComfyUI: ${list[0].key.split('|')[1]}, set to ${list.map(c => wfsShort(c.value)).join(' and ')} in the workflow.`;
   const field = c => `<div class="wfs-field${c.group === 'model' ? ' is-full' : ''}"><div class="wfs-name"><label for="${c.id}">${esc(c.label)}</label>${back(c)}${wfsQ(c.id, c.label)}</div>${input(c)}${wfsTip(c.id, about([c]))}</div>`;
   // A LoRA: a switch, its file's name, and how strong it is.
   const lora = c => `<div class="wfs-lora${c.now === 0 ? ' is-off' : ''}">
@@ -9922,7 +9956,7 @@ function wfSettingsHtml(wf, own, project, id, moreOpen) {
   const main = all.filter(c => !WFS_RARE.has(c.name)), rare = all.filter(c => WFS_RARE.has(c.name));
   const rareChanged = rare.filter(c => c.changed).length;
   return WFS_GROUPS.map(([key, name, help]) => {
-    const list = main.filter(c => c.group === key).sort((a, b) => (b.name === 'temporal_size') - (a.name === 'temporal_size'));
+    const list = main.filter(c => c.group === key).sort((a, b) => WFS_MEMORY.indexOf(a.name) - WFS_MEMORY.indexOf(b.name));
     if (!list.length) return '';
     const body = key === 'lora' ? list.map(lora).join('') : key === 'look' ? look(list) : `<div class="wfs-fields">${list.map(field).join('')}</div>`;
     return `<section class="wfs-group" aria-label="${name}"><h4>${name}${key === 'lora' ? wfsQ(`${id}-lora`, 'a LoRA') : ''}</h4>${key === 'lora' ? wfsTip(`${id}-lora`, WFS_TIPS.lora) : ''}${help ? `<p class="wfs-help">${help}</p>` : ''}${body}</section>`;
