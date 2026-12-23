@@ -342,7 +342,7 @@ def _pictures(view, notes):
         return loads, None
     if len(roles) == len(loads) and "middle" not in roles or set(roles) == {"first", "middle", "last"}:
         return loads, roles
-    notes.append("It doesn't say which picture is which. They are used in its own order: check the test video.")
+    notes.append("It doesn't say which picture is which. They are used in its own order: check the first video.")
     order = ("first", "last") if len(loads) == 2 else ("first", "middle", "last")
     return loads, dict(zip(order, loads))
 

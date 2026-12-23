@@ -2212,7 +2212,6 @@ a.st-file-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 
 .cl-item > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 /* The workflows in Settings (F60). */
 .wf-list { margin: 12px 0; border-bottom: 1px solid var(--border-soft); }
-.wf-video { width: 100%; max-width: 260px; max-height: 60vh; border-radius: 10px; background: #000; }
 #wf-default, .cl-body select, #cl-type, #cp-workflow { width: 100%; min-height: 44px; }
 .cl-meta b { font-weight: 600; color: var(--fg); }
 .cl-title { font-weight: 600; font-size: 14px; }
@@ -2220,7 +2219,8 @@ a.st-file-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 
 .cl-meta, .cl-where { font-size: 13px; color: var(--muted-fg); }
 .cl-body { display: flex; flex-direction: column; gap: 8px; padding: 0 0 12px; }
 .cl-files { list-style: none; margin: 0; padding: 0 0 10px; display: flex; flex-direction: column; gap: 6px; font-size: 13px; }
-.cl-files a { display: inline-block; padding: 4px 6px; }
+.cl-files a { display: block; padding: 4px 0; }
+#workflow-files-section > .cp-field + .cp-field { margin-top: 12px; }
 .cl-file { overflow-wrap: anywhere; }
 .cl-body button { min-height: 44px; align-self: flex-start; }
 [data-cl-needs] { display: flex; flex-direction: column; gap: 8px; }

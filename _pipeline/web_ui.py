@@ -2440,67 +2440,11 @@ def h_youtube_analytics_ai_review(qs, body):
     return ai_review
 
 
-# Workflow files -- Settings' "Workflow files" section lets a user point
-# a type (t2v/i2v/fml) at any workflow_api_*.json already sitting in
-# _pipeline/ (built-in or their own custom drop-in) instead of only the
-# hardcoded default. See workflow_introspect.py for the detection
-# technique and the plan this implements for the full confirm flow:
-# discover -> detect wiring -> real test render -> human confirms ->
-# persisted to custom_workflows.json.
-_TEST_RENDER_RESULTS = {}
-# {file: the test that waits for a yes or no}, so any open page can show it,
-# not only the one that started it.
-_WORKFLOW_TESTS = {}
-
-
-def _test_render_dir():
-    d = ds.PIPELINE_DIR / "_test_renders"
-    d.mkdir(parents=True, exist_ok=True)
-    return d
-
-
-# The 3 user-selectable built-in graphs (t2i_flux2 is an internal
-# keyframe-generation helper, never a top-level type choice -- see
-# generate_dream.WORKFLOWS's "t2i_i2i" entry). Selecting one of these
-# never needs detection/confirmation since their wiring is the hand-verified
-# WORKFLOWS entry already in generate_dream.py.
-BUILTIN_WORKFLOW_FILES = ds.BUILTIN_WORKFLOW_FILES
-
-# The internal keyframe-generation helper itself (see BUILTIN_WORKFLOW_
-# FILES's own comment) -- not a per-TYPE built-in default the way the
-# three above are, so it never appears in BUILTIN_WORKFLOW_FILES, but
-# it's exactly as untouchable: not something Settings' Workflow files
-# section should ever offer to upload-overwrite or delete, same as the
-# three real built-ins.
-SYSTEM_WORKFLOW_FILES = {"workflow_api_t2i_flux2.json"}
-
-
-def h_workflow_files_list(qs, body):
-    import workflow_introspect
-    buckets = workflow_introspect.categorize_workflow_files()
-    registry = ds.load_custom_workflows()
-    ready = [{**w, "ready": True} for w in ds.workflow_choices()]
-    known = {w["id"] for w in ready} | SYSTEM_WORKFLOW_FILES
-    waiting = []
-    for kind, names in buckets.items():
-        for name in names:
-            if name in known:
-                continue
-            type_ = (registry.get(name) or {}).get("type") or (kind if kind in ds.TYPE_TO_WORKFLOW else None)
-            found = ds._describe_workflow(name, type_, registry.get(name)) if type_ else {
-                "id": name, "title": name, "type": None, "label": "", "slots": [], "builtin": False}
-            waiting.append({**found, "ready": False})
-    tests = {}
-    for name, test in list(_WORKFLOW_TESTS.items()):
-        result = _TEST_RENDER_RESULTS.get(test["test_id"])
-        tests[name] = {**test, "ok": result and result["ok"], "error": (result or {}).get("error")}
-    return {"tests": tests, "workflows": ready + waiting, "default": ds.settings_default_workflow()["id"]}
-
+# The workflows videos are made with: ComfyUI's templates of the model chosen
+# in Settings, see _add_template.
 
 def _workflow_file_path(filename):
-    # No path separators/traversal -- this only ever selects among files
-    # workflow_introspect.categorize_workflow_files() already found
-    # directly inside _pipeline/, never an arbitrary path from the client.
+    # A name only, never a path from the client.
     if not filename or "/" in filename or "\\" in filename or ".." in filename:
         raise ValueError(f"invalid workflow filename: {filename!r}")
     path = ds.workflow_file(filename)
@@ -2509,78 +2453,8 @@ def _workflow_file_path(filename):
     return path
 
 
-def h_workflow_files_upload(qs, body):
-    """Settings' Workflow files section -- lets a human add their own
-    ComfyUI-exported workflow_api_*.json graph through the browser,
-    instead of the only previous option (drop it directly into the
-    _pipeline folder), which needs real filesystem access to wherever
-    this process runs -- unavailable for a remote/Docker deployment.
-    Body: {filename, content}. filename must follow the same
-    workflow_api_*.json convention categorize_workflow_files() already
-    requires to discover a file at all (glob pattern), and must contain
-    one of t2v/i2v/fml to actually be usable for a type (see that
-    function's own docstring) -- checked here so a human gets a clear
-    error immediately instead of a silently-ignored upload. Overwrites
-    an existing file of the same name (re-uploading a corrected version
-    is a normal workflow, not an error)."""
-    filename = (body.get("filename") or "").strip()
-    content = body.get("content") or ""
-    if "/" in filename or "\\" in filename or ".." in filename:
-        raise ValueError(f"invalid filename: {filename!r}")
-    if not filename.lower().startswith("workflow_api_") or not filename.lower().endswith(".json"):
-        raise ValueError('filename must look like "workflow_api_<name>.json" to be found at all.')
-    import workflow_introspect
-    name_lower = filename.lower()
-    if not any(t in name_lower for t in workflow_introspect.TYPE_SUBSTRINGS):
-        raise ValueError('filename must contain "t2v", "i2v", or "fml" so it can be '
-                          'recognized as that type -- e.g. "workflow_api_myname_i2v.json".')
-    if filename in BUILTIN_WORKFLOW_FILES.values() or filename in SYSTEM_WORKFLOW_FILES:
-        raise ValueError(f"{filename} is a built-in filename -- choose a different name.")
-    try:
-        json.loads(content)
-    except Exception as e:
-        raise ValueError(f"not valid JSON: {e}")
-    (ds.WORKFLOWS_DIR / filename).write_text(content, encoding="utf-8")
-    return {"ok": True, "filename": filename}
-
-
-def h_workflow_files_delete(qs, body):
-    """Removes a previously-uploaded workflow_api_*.json -- never a
-    built-in default (those ship with the pipeline itself, not something
-    a human can re-add by re-uploading). Clears it from
-    custom_workflows.json first if it was ever confirmed/active for a
-    type, so that type cleanly falls back to its built-in default
-    instead of pointing at a file that no longer exists on the next
-    render."""
-    filename = (body.get("filename") or "").strip()
-    if filename in BUILTIN_WORKFLOW_FILES.values() or filename in SYSTEM_WORKFLOW_FILES:
-        raise ValueError("can't delete a built-in workflow file.")
-    path = _workflow_file_path(filename)
-    users = ds.workflow_users(filename)
-    if users:
-        more = f" and {len(users) - 4} more" if len(users) > 4 else ""
-        raise ValueError(f"It is still used by {', '.join(users[:4])}{more}. Pick another workflow there first.")
-    _WORKFLOW_TESTS.pop(filename, None)
-    registry = ds.load_custom_workflows()
-    if filename in registry:
-        del registry[filename]
-        ds.save_custom_workflows(registry)
-    path.unlink()
-    return {"ok": True}
-
-
-def h_workflow_files_detect(qs, body):
-    import workflow_introspect
-    type_ = body.get("type")
-    if type_ not in ("t2v", "i2v", "fml"):
-        raise ValueError("type must be t2v/i2v/fml")
-    path = _workflow_file_path(body.get("filename"))
-    entry = ds.load_custom_workflows().get(body.get("filename")) or {}
-    if entry.get("fit"):        # a ComfyUI template: worked out when it was picked
-        return {"confident": True, "wiring": {k: v for k, v in entry.items() if k not in ("type", "active", "untested")},
-                "explanation": ""}
-    comfyui_url = ds.load_config()["comfyui_url"]
-    return workflow_introspect.detect_workflow_wiring(path, type_, comfyui_url)
+def h_workflow_files_list(qs, body):
+    return {"workflows": [{**w, "ready": True} for w in ds.workflow_choices()], "default": ds.settings_default_workflow()["id"]}
 
 
 def h_comfy_library(qs, body):
@@ -2651,75 +2525,154 @@ def h_comfy_template(qs, body):
     return out
 
 
-# What each template is, worked out once in the background after the list is
-# asked for: the list itself doesn't say, and reading them all takes a while.
-_TEMPLATE_TYPES = {"for": None, "types": {}, "done": False}
-_TEMPLATE_TYPES_LOCK = threading.Lock()
-
-
-def _read_template_types(base, names, into):
+def _add_template(name, script=None):
+    """(file name, None) once ComfyUI has all a template needs: its prompt
+    is kept here, so later changes in ComfyUI don't change a video that uses
+    it. Else (None, what it needs)."""
     import comfy_catalog as cc
-    import comfy_wiring as cw
-    try:
-        types = cc.node_types(base)
-        for name in names:
-            try:
-                _, found = cw.fit(cc.convert(cc.template(base, name), types)[0], types)
-                into["types"][name] = ds.slots_label(ds.workflow_slots(found["kind"], found["wiring"]))
-            except cc.ComfyError:
-                into["types"][name] = ""        # its own row says why
-            except Exception as e:              # one odd file doesn't stop the rest
-                print(f"[web_ui] template {name}: {type(e).__name__}: {e}")
-                into["types"][name] = ""
-    except Exception as e:
-        print(f"[web_ui] template types: {e}")
-    finally:
-        into["done"] = True
-
-
-def h_comfy_types(qs, body):
-    """{template name: its type} as far as they have been read."""
-    import comfy_catalog as cc
-    global _TEMPLATE_TYPES
     base = ds.load_config()["comfyui_url"]
-    names = [t["name"] for t in cc.templates(base)]
-    with _TEMPLATE_TYPES_LOCK:
-        if _TEMPLATE_TYPES["for"] != (base, names):
-            _TEMPLATE_TYPES = {"for": (base, names), "types": {}, "done": False}
-            threading.Thread(target=_read_template_types, args=(base, names, _TEMPLATE_TYPES), daemon=True).start()
-        return {"types": dict(_TEMPLATE_TYPES["types"]), "done": _TEMPLATE_TYPES["done"]}
-
-
-def h_comfy_template_use(qs, body):
-    """Picks a template for this tool's videos: looks again whether all it
-    needs is there, then keeps it as a workflow that still needs its test
-    video. Body: {name, script} - script only when it had to be asked."""
-    import comfy_catalog as cc
-    base, name = ds.load_config()["comfyui_url"], (body.get("name") or "").strip()
-    out, prompt, found = _template_state(base, name, body.get("script") or None, fresh=True)
-    if out["missing_nodes"] or not out["ready"]:
-        return {"ok": False, "needs": out}
+    listed = next((t for t in cc.templates(base) if t["name"] == name), None)
+    if listed is None:
+        raise ValueError("ComfyUI no longer has this template.")
+    out, prompt, found = _template_state(base, name, script)
+    if out["missing_nodes"] or not out["ready"] or listed.get("needs_version"):
+        return None, out
     if out["problem"]:
         raise ValueError(out["problem"])
     if out["paid"]:
         raise ValueError("Paid templates need a Comfy key, and this tool can't send one yet.")
     if found["wiring"] is None:
-        raise ValueError("Choose which text is the script.")
-    title = next((t["title"] for t in cc.templates(base) if t["name"] == name), name)
-    kind, wiring = found["kind"], {**found["wiring"], "title": title, "notes": found["notes"]}
+        return None, out        # which text is the script has to be asked
+    kind = found["kind"]
+    entry = {"type": kind, "active": False, **found["wiring"], "title": listed["title"], "notes": found["notes"],
+             "model": listed["model"], "template": name}
     # Not the template's own name alone: it can hold another kind's letters.
     stem = f"workflow_api_template_{re.sub('(?i)t2v|i2v|fml', '', re.sub(r'[^A-Za-z0-9.-]+', '_', name)).replace('..', '.')}_{kind}"
-    registry, filename = ds.load_custom_workflows(), f"{stem}.json"
-    # Picked again: the one videos can already use stays as it is.
-    n = 2
-    while filename in registry and not registry[filename].get("untested"):
+    registry, filename, text, n = ds.load_custom_workflows(), f"{stem}.json", json.dumps(prompt, indent=1), 2
+    # Another version of it can be in use by videos: that one stays as it is.
+    while filename in registry and not registry[filename].get("untested") and not (
+            ds.workflow_file(filename).exists() and ds.workflow_file(filename).read_text(encoding="utf-8") == text
+            and registry[filename].get("positive") == entry.get("positive")):
         filename, n = f"{stem}_{n}.json", n + 1
-        title = f"{title.removesuffix(f' ({n - 2})')} ({n - 1})"
-    wiring["title"] = title
-    (ds.WORKFLOWS_DIR / filename).write_text(json.dumps(prompt, indent=1), encoding="utf-8")
-    registry[filename] = {"type": kind, "active": False, "untested": True, **wiring}
+    (ds.WORKFLOWS_DIR / filename).write_text(text, encoding="utf-8")
+    entry["active"] = bool((registry.get(filename) or {}).get("active"))
+    registry[filename] = entry
     ds.save_custom_workflows(registry)
-    return {"ok": True, "type": kind, "filename": filename, "wiring": wiring}
+    return filename, None
+
+
+# What each template takes and lacks, worked out once in the background:
+# ComfyUI's list doesn't say, and reading them all takes a while.
+_TEMPLATE_INFO = {"for": None, "info": {}, "done": False}
+_TEMPLATE_INFO_LOCK = threading.Lock()
+
+
+def _template_info(base, t):
+    """One template for the list of types. None when this tool can't use it."""
+    import comfy_catalog as cc
+    import comfy_wiring as cw
+    try:
+        out, _, found = _template_state(base, t["name"])
+    except cc.ComfyError as e:
+        print(f"[web_ui] template {t['name']}: {e}")
+        return None
+    except Exception as e:              # one odd file doesn't stop the rest
+        print(f"[web_ui] template {t['name']}: {type(e).__name__}: {e}")
+        return None
+    addons = out["missing_nodes"]
+    if out["paid"] or (not found and not addons):
+        return None
+    lacks = [{k: m[k] for k in ("name", "folder", "url")} for m in out["models"] if not m["there"]]
+    longest = cw.longest(found["wiring"]) if found and found["wiring"] else None
+    return {"name": t["name"], "title": t["title"], "model": t["model"], "source": t["source"],
+            "takes": list(ds.workflow_slots(found["kind"], found["wiring"])) if found else None,
+            "ready": not (addons or lacks or t["needs_version"]), "missing": lacks, "addons": addons,
+            "needs_version": t["needs_version"], "notes": found["notes"] if found else [],
+            "texts": found["texts"] if found and found["wiring"] is None else [],
+            "longest": longest if longest is not None and longest < 60 else None}
+
+
+def _read_template_info(base, listed, into):
+    try:
+        for t in listed:
+            into["info"][t["name"]] = _template_info(base, t)
+    finally:
+        into["done"] = True
+
+
+def _free_templates(base):
+    import comfy_catalog as cc
+    return [t for t in cc.templates(base) if not t["paid"]]
+
+
+def h_video_models(qs, body):
+    """ComfyUI's templates by model, under their own names and in its own
+    order: what is installed, and what is missing."""
+    global _TEMPLATE_INFO
+    config = ds.load_config()
+    base = config["comfyui_url"]
+    listed = _free_templates(base)
+    names = [t["name"] for t in listed]
+    with _TEMPLATE_INFO_LOCK:
+        if _TEMPLATE_INFO["for"] != (base, names):
+            _TEMPLATE_INFO = {"for": (base, names), "info": {}, "done": False}
+            threading.Thread(target=_read_template_info, args=(base, listed, _TEMPLATE_INFO), daemon=True).start()
+        info, done = dict(_TEMPLATE_INFO["info"]), _TEMPLATE_INFO["done"]
+    registry, chosen = ds.load_custom_workflows(), config.get("video_model") or ""
+    in_use = {registry[f].get("template") for f in config.get("video_templates") or [] if f in registry}
+    models = {}
+    # What people saved comes after ComfyUI's own.
+    for t in sorted(listed, key=lambda t: bool(t["source"])):
+        if t["name"] in info and not info[t["name"]]:
+            continue        # this tool can't use it
+        rows = models.setdefault(t["model"], [])
+        if t["name"] in info:
+            rows.append({**info[t["name"]], "in_use": t["name"] in in_use})
+    return {"model": chosen, "done": done, "models": [
+        {"name": m, "templates": rows, "installed": any(t["ready"] for t in rows)} for m, rows in models.items()]}
+
+
+def h_video_model_set(qs, body):
+    """Chooses a model: looks again at what ComfyUI has, and takes each of
+    the model's templates that is complete. Nothing changes while none is:
+    the answer says what to install. Body: {model}, and {template, script}
+    for one where it had to be asked which text is the script."""
+    import comfy_catalog as cc
+    config, model = ds.load_config(), body.get("model") or ""
+    base = config["comfyui_url"]
+    cc.forget()
+    mine = [t for t in _free_templates(base) if t["model"] == model]
+    if not mine:
+        raise ValueError(f"ComfyUI has no templates for {model or 'this model'}.")
+    fresh = {t["name"]: _template_info(base, t) for t in mine}
+    h_video_models(qs, None)
+    with _TEMPLATE_INFO_LOCK:
+        _TEMPLATE_INFO["info"].update(fresh)
+    registry, files = ds.load_custom_workflows(), []
+    for name, info in fresh.items():
+        if not info or not info["ready"]:
+            continue
+        asked = body.get("script") if name == body.get("template") else None
+        if info["texts"] and not asked:     # answered before, or not yet
+            files += [f for f in config.get("video_templates") or [] if (registry.get(f) or {}).get("template") == name]
+            continue
+        try:
+            filename, _ = _add_template(name, asked)
+        except ValueError as e:
+            if asked:
+                raise
+            print(f"[web_ui] template {name}: {e}")
+            continue
+        if filename:
+            files.append(filename)
+    if not files:
+        return {"ok": False, **h_video_models(qs, None)}
+    before = ds.settings_default_workflow()
+    ds.save_config({"video_model": model, "video_templates": files})
+    if before["id"] not in files:       # one that takes the same pictures as before
+        new = [w for w in ds.workflow_choices() if w["id"] in files]
+        ds.save_config({"default_workflow_id": next((w["id"] for w in new if w["slots"] == before["slots"]), new[0]["id"])})
+    return {"ok": True, **h_video_models(qs, None)}
 
 
 def _check_template_files(filename, title):
@@ -2734,144 +2687,6 @@ def _check_template_files(filename, title):
         raise ValueError(f"{title} can't be used: ComfyUI no longer has {', '.join(gone)}.")
 
 
-def _decode_test_image(data_base64, suffix=".png"):
-    import tempfile
-    raw = base64.b64decode(data_base64)
-    fd, tmp_name = tempfile.mkstemp(suffix=suffix)
-    with open(fd, "wb") as f:
-        f.write(raw)
-    return Path(tmp_name)
-
-
-def _test_videos(slots):
-    """{number: spec} of this project's videos a workflow can be tried with:
-    a finished script, and a picture for each slot. Newest first."""
-    out = {}
-    for path in sorted(ds.DATA_DIR.glob("spec_*.json"), reverse=True):
-        number, spec = path.stem[5:], ds.load_json(path, {})
-        if number.isdigit() and (spec.get("positive_prompt") or "").strip() \
-                and all(ds.resolve_slot_image_lenient(int(number), "", s) for s in slots):
-            out[int(number)] = spec
-    return out
-
-
-def h_workflow_test_videos(qs, body):
-    _project_from_qs(qs)
-    slots = [s for s in qs.get("slots", [""])[0].split(",") if s]
-    return {"videos": [{"number": n, "title": s.get("title", "")} for n, s in sorted(_test_videos(slots).items(), reverse=True)]}
-
-
-def _run_workflow_test_render(test_id, graph_path, wiring, test_image_paths, script=None):
-    import shutil
-    import generate_dream
-    config = ds.load_config()
-    comfyui_path = config.get("comfyui_path")
-    # Only used for the OUTPUT side (a same-machine fast path that skips
-    # an HTTP download when it happens to exist) -- images are uploaded
-    # to ComfyUI over HTTP (see upload_image_to_comfyui), no local input
-    # dir needed at all. None (no comfyui_path configured) is fine:
-    # download_or_locate() already falls back to HTTP when there's no local
-    # path to check, so no machine-specific default is needed here.
-    output_dir = Path(comfyui_path) / "output" if comfyui_path else None
-    tmp_path = None
-    try:
-        tmp_path, used_seeds = generate_dream.run_test_render(
-            graph_path, wiring, output_dir, test_image_paths, script)
-        dest = _test_render_dir() / f"{test_id}.mp4"
-        shutil.copy2(tmp_path, dest)
-        _TEST_RENDER_RESULTS[test_id] = {"ok": True, "seeds": used_seeds}
-    except Exception as e:
-        _TEST_RENDER_RESULTS[test_id] = {"ok": False, "error": str(e)}
-        raise
-    finally:
-        # download_or_locate()'s temp file needs explicit cleanup here on
-        # every path (success included) -- unlike generate_dream.py's own
-        # callers of run_once/generate_one_attempt, which already delete
-        # it after copying.
-        if tmp_path is not None and tmp_path.parent == generate_dream.PIPELINE_DIR:
-            tmp_path.unlink(missing_ok=True)
-        if test_image_paths is not None:
-            paths = (test_image_paths.values() if isinstance(test_image_paths, dict)
-                      else [test_image_paths])
-            for p in paths:
-                Path(p).unlink(missing_ok=True)
-
-
-def h_workflow_files_test(qs, body):
-    type_ = body.get("type")
-    if type_ not in ("t2v", "i2v", "fml"):
-        raise ValueError("type must be t2v/i2v/fml")
-    if body.get("project"):     # tested at this project's size and length
-        _project_from_body(body)
-    graph_path = _workflow_file_path(body.get("filename"))
-    wiring = body.get("wiring")
-    if not isinstance(wiring, dict):
-        raise ValueError("wiring is required (the result of /api/workflow-files/detect)")
-
-    test_image_paths, script = None, None
-    if body.get("number") is not None:
-        # A real video's own script and pictures: a fixed test text about
-        # something else says little about how a workflow follows a script.
-        number, slots = int(body["number"]), ds.workflow_slots(type_, wiring)
-        spec = _test_videos(slots).get(number)
-        if spec is None:
-            raise ValueError(f"#{number} doesn't have a script and every picture this workflow needs.")
-        script = (spec["positive_prompt"], spec.get("negative_prompt") or "")
-        copies = {}
-        for slot in slots:      # copies: the test throws its pictures away
-            picture = ds.resolve_slot_image_lenient(number, "", slot)
-            copies[slot] = _decode_test_image(base64.b64encode(picture.read_bytes()), picture.suffix)
-        test_image_paths = copies.get("image") or copies or None
-    elif type_ == "i2v":
-        data = body.get("test_image_base64")
-        if not data:
-            raise ValueError("i2v test render needs test_image_base64")
-        test_image_paths = _decode_test_image(data)
-    elif type_ == "fml":
-        images = body.get("test_images_base64") or {}
-        roles = [r for r in ("first", "middle", "last") if r in (wiring.get("image_nodes") or {})]
-        missing = [r for r in roles if not images.get(r)]
-        if missing:
-            raise ValueError(f"fml test render needs test images for: {missing}")
-        test_image_paths = {r: _decode_test_image(images[r]) for r in roles}
-
-    test_id = uuid.uuid4().hex[:12]
-    job_id = _start_job(None, "workflow_wiring_test", None,
-                         _run_workflow_test_render, test_id, graph_path, wiring, test_image_paths, script)
-    title = (ds.load_custom_workflows().get(body["filename"]) or {}).get("title") or \
-        ds._describe_workflow(body["filename"], type_)["title"]
-    with JOBS_LOCK:
-        JOBS[job_id]["subject"] = {
-            "number": None, "filename": body["filename"], "workflow": title,
-            "title": f"With the script of #{body['number']}" if body.get("number") is not None else ""}
-    _WORKFLOW_TESTS[body["filename"]] = {"type": type_, "wiring": wiring, "job_id": job_id, "test_id": test_id}
-    return {"job_id": job_id, "test_id": test_id}
-
-
-def h_workflow_files_confirm(qs, body):
-    """"Happy with this result?" -- yes makes the workflow one that can be
-    picked, in Settings, for a project and for a video. It changes nothing
-    that is already set (F60). No leaves it waiting for a better test."""
-    accept = bool(body.get("accept"))
-    _WORKFLOW_TESTS.pop(body.get("filename"), None)
-    if not accept:
-        return {"ok": True, "saved": False}
-    type_ = body.get("type")
-    if type_ not in ("t2v", "i2v", "fml"):
-        raise ValueError("type must be t2v/i2v/fml")
-    filename = body.get("filename")
-    _workflow_file_path(filename)  # re-validate it still exists
-    wiring = body.get("wiring")
-    if not isinstance(wiring, dict):
-        raise ValueError("wiring is required")
-    if filename in BUILTIN_WORKFLOW_FILES.values():
-        return {"ok": True, "saved": False}     # nothing to keep: it is always there
-    registry = ds.load_custom_workflows()
-    registry[filename] = {"type": type_, "active": bool((registry.get(filename) or {}).get("active")), **wiring}
-    ds.save_custom_workflows(registry)
-    return {"ok": True, "saved": True}
-
-
 def h_workflow_files_default(qs, body):
     """The workflow new videos start with, for every project that doesn't
     choose its own. Videos that have a script keep theirs."""
@@ -2879,25 +2694,11 @@ def h_workflow_files_default(qs, body):
     found = ds.workflow_choice(filename)
     if found is None:
         entry = ds.load_custom_workflows().get(filename) or {}
-        raise ValueError(f"{entry.get('title') or filename} needs a test video first.")
+        raise ValueError(f"{entry.get('title') or filename} is no longer in this tool.")
     if (ds.load_custom_workflows().get(filename) or {}).get("fit"):
         _check_template_files(filename, found["title"])
     ds.save_config({"default_workflow_id": filename})
     return {"ok": True}
-
-
-def h_workflow_files_test_result(qs, body):
-    """Polled once the test-render job (h_workflow_files_test) reports
-    status "done"/"failed" via /api/job/<id> -- separate from the job
-    dict itself since the job runner only tracks status/log/error, not
-    arbitrary per-kind results (see _run_workflow_test_render)."""
-    test_id = qs.get("test_id", [None])[0]
-    if not test_id:
-        raise ValueError("test_id is required")
-    result = _TEST_RENDER_RESULTS.get(test_id)
-    if result is None:
-        return {"ready": False}
-    return {"ready": True, **result}
 
 
 def _job_subject(job):
@@ -2928,7 +2729,7 @@ def h_job(qs, body, job_id):
         result["elapsed_s"] = int(time.time() - job["started_at"])
     result.update(_comfyui_progress())
     try:
-        result["subject"] = job.get("subject") or _job_subject(job)
+        result["subject"] = _job_subject(job)
     except Exception as e:      # only words: never in the way of the job's own status
         print(f"[web_ui] job {job_id}: {type(e).__name__}: {e}")
         result["subject"] = None
@@ -2947,12 +2748,12 @@ def h_active_jobs(qs, body):
     it." kind is included so the frontend only auto-resumes the ones it
     knows how to render a progress panel for (video-gen jobs --
     "generate"/"rework"/"feedback-rework"), not e.g. a spec-write job.
-    A workflow's test video belongs to no project, so it is in every list."""
+    """
     project = _project_from_qs(qs)
     with JOBS_LOCK:
         jobs = [{"job_id": jid, "kind": j["kind"], "numbers": j["numbers"]}
                 for jid, j in JOBS.items()
-                if (j["project"] == project or j["kind"] == "workflow_wiring_test") and j["status"] in ("queued", "running")]
+                if j["project"] == project and j["status"] in ("queued", "running")]
     return {"jobs": jobs}
 
 
@@ -3134,16 +2935,9 @@ ROUTES = {
     ("GET", "/api/workflow-files"): h_workflow_files_list,
     ("GET", "/api/comfy/library"): h_comfy_library,
     ("GET", "/api/comfy/template"): h_comfy_template,
-    ("POST", "/api/comfy/template/use"): h_comfy_template_use,
-    ("POST", "/api/workflow-files/upload"): h_workflow_files_upload,
-    ("POST", "/api/workflow-files/delete"): h_workflow_files_delete,
-    ("POST", "/api/workflow-files/detect"): h_workflow_files_detect,
-    ("POST", "/api/workflow-files/test"): h_workflow_files_test,
-    ("GET", "/api/workflow-files/test-result"): h_workflow_files_test_result,
-    ("POST", "/api/workflow-files/confirm"): h_workflow_files_confirm,
+    ("GET", "/api/video-models"): h_video_models,
+    ("POST", "/api/video-models"): h_video_model_set,
     ("POST", "/api/workflow-files/default"): h_workflow_files_default,
-    ("GET", "/api/workflow-files/test-videos"): h_workflow_test_videos,
-    ("GET", "/api/comfy/types"): h_comfy_types,
 }
 
 
@@ -3211,26 +3005,6 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 remaining -= len(chunk)
 
-    def _serve_test_render_video(self, test_id):
-        """A confirmed-pending test render's output -- small/short clips,
-        plain 200 (no Range support, unlike _serve_media's real renders)
-        is fine here."""
-        m = re.match(r"^[a-f0-9]+$", test_id or "")
-        if not m:
-            self.send_response(404)
-            self.end_headers()
-            return
-        path = _test_render_dir() / f"{test_id}.mp4"
-        if not path.exists():
-            self.send_response(404)
-            self.end_headers()
-            return
-        data = path.read_bytes()
-        self.send_response(200)
-        self.send_header("Content-Type", "video/mp4")
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
 
     def _serve_slot_image(self, project, number, workflow, slot):
         """A manage-table image slot's current thumbnail -- small files,
@@ -3375,11 +3149,6 @@ class Handler(BaseHTTPRequestHandler):
             self._serve_earlier_picture(*m.groups())
             return
 
-        m = re.match(r"^/api/workflow-files/test-video/([a-f0-9]+)$", parsed.path)
-        if method == "GET" and m:
-            self._serve_test_render_video(m.group(1))
-            return
-
         if parsed.path == "/" and method == "GET":
             page = INDEX_HTML.encode("utf-8")
             self.send_response(200)
@@ -3460,7 +3229,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.17.2</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.18.0</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
@@ -4559,7 +4328,6 @@ const ST_TIPS = {
   excerpts: "Also reads those videos' scripts, when they're still on disk.",
   vision: "Looks at each Tale's pictures before its video is rendered.",
   pictures: "Where each Tale's pictures are drawn. Gemini is billed per picture. A Tale set to Online photo uses Gemini anyway.",
-  workflows: 'Each workflow says which pictures it takes, and a video shows those. A new one makes a test video before you can pick it.',
 };
 const ST_THEMES = [['ocean', 'Ocean', '#2f6db5'], ['forest', 'Forest', '#2f9e59'], ['sunset', 'Sunset', '#e2703a'],
                    ['grape', 'Grape', '#8a4fe2'], ['rose', 'Rose', '#e2437a'], ['slate', 'Slate', '#546e7a']];
@@ -4693,13 +4461,10 @@ function settingsFormHtml(config) {
 
     <section class="cp-card st-group" aria-labelledby="st-g-vid">
       <h3 class="cp-h" id="st-g-vid">Videos</h3>
-      ${stRow('workflows', 'Video workflows', `
-        <div class="cp-label-row"><p class="st-line">What makes your videos in ComfyUI.</p>${stQ('workflows', 'Video workflows')}</div>${stTip('workflows')}
+      ${stRow('workflows', 'Video model', `
         <div id="workflow-files-section">loading...</div>`)}
-      ${stRow('templates', 'ComfyUI templates', '<div id="cl-templates"></div>')}
-      ${stRow('models', 'ComfyUI models', '<div id="cl-models"></div>')}
-      ${stRow('reserve', 'Earlier videos kept', `
-        <div class="st-inline-num"><input id="cfg-reserve-limit" type="number" min="0" max="20" aria-label="Earlier videos kept per Tale" value="${esc(config.reserve_limit)}" onchange="autoSaveField(this,'reserve_limit','int')"><span>per Tale</span></div>
+      ${stRow('reserve', 'Previous renders kept', `
+        <div class="st-inline-num"><input id="cfg-reserve-limit" type="number" min="0" max="20" aria-label="Previous renders kept per video" value="${esc(config.reserve_limit)}" onchange="autoSaveField(this,'reserve_limit','int')"><span>per video</span></div>
         <p class="cp-help">A re-render keeps the old video, so you can go back to it. 0 keeps none.</p>`)}
       ${stRow('gpu', 'Wait for the GPU', `
         <div class="st-inline-num"><input id="cfg-stop-timeout" type="number" min="1" aria-label="Seconds to wait for the GPU" value="${esc(config.graceful_stop_timeout_s)}" onchange="autoSaveField(this,'graceful_stop_timeout_s','int')"><span>seconds</span></div>
@@ -4857,11 +4622,9 @@ function stSync() {
   const needsKey = document.getElementById('st-kf-needs-key');
   if (needsKey && needsKey.hidden !== !!state.geminiEnabled) needsKey.hidden = !!state.geminiEnabled;
   const wfDefault = workflowFilesData && workflowFilesData.workflows.find(w => w.id === workflowFilesData.default);
-  stSetText('st-sum-workflows', wfDefault ? `Default: ${wfName(wfDefault)}` : 'Checking...');
-  stSetText('st-sum-templates', clSummary('templates'));
-  stSetText('st-sum-models', clSummary('models'));
+  stSetText('st-sum-workflows', wfDefault ? wfName(wfDefault) : 'Checking...');
   const reserve = parseInt((document.getElementById('cfg-reserve-limit') || {}).value, 10) || 0;
-  stSetText('st-sum-reserve', reserve ? `${reserve} per Tale` : 'None, turned off');
+  stSetText('st-sum-reserve', reserve ? `${reserve} per video` : 'None, turned off');
   stSetText('st-sum-gpu', `Up to ${(document.getElementById('cfg-stop-timeout') || {}).value || 0} seconds`);
   const theme = localStorage.getItem('theme') || 'ocean';
   stSetText('st-sum-theme', `${(ST_THEMES.find(t => t[0] === theme) || ST_THEMES[0])[1]} · this device only`);
@@ -4884,7 +4647,6 @@ function stInit() {
   new MutationObserver(stSyncSoon).observe(body, { subtree: true, childList: true, attributes: true, characterData: true });
   body.addEventListener('change', stSyncSoon);
   body.addEventListener('input', stSyncSoon);
-  clInit(body);
   wfInit(body);
   // One row open at a time. toggle does not bubble, so it is caught on the way down.
   body.addEventListener('toggle', (ev) => {
@@ -4892,7 +4654,7 @@ function stInit() {
     if (!row.matches || !row.matches('details.st-row') || !row.open) return;
     body.querySelectorAll('details.st-row[open]').forEach(other => { if (other !== row) other.open = false; });
     if (stUserTouched) row.scrollIntoView({ block: 'nearest' });
-    if (row.dataset.stRow === 'templates' || row.dataset.stRow === 'models') clOpen();
+    if (row.dataset.stRow === 'workflows' && !vm.data && !vm.loading) vmLoad();
   }, true);
   body.addEventListener('click', (ev) => {
     if (ev.target.closest('summary')) stUserTouched = true;
@@ -4910,212 +4672,6 @@ function stInit() {
     const help = ev.target.closest('[data-st-help]');
     if (help) { ev.preventDefault(); closeSettings(); openHelp(help.dataset.stHelp); }
   });
-}
-
-// --- What the connected ComfyUI has: its templates and model files ---
-// Read when one of the two rows is opened: the list of node types is
-// several MB on a ComfyUI with many node packs.
-const cl = { data: null, error: '', loading: false, price: 'all', type: '', types: {}, typesDone: false, find: '', needs: {} };
-
-function clSummary(which) {
-  if (cl.loading) return 'Asking ComfyUI...';
-  if (cl.error) return cl.error;
-  if (!cl.data) return which === 'templates' ? 'Free and paid, from your ComfyUI' : 'The files your ComfyUI has';
-  if (which === 'models') {
-    const n = Object.values(cl.data.models).reduce((sum, files) => sum + files.length, 0);
-    return `${n} ${n === 1 ? 'file' : 'files'}`;
-  }
-  const all = cl.data.templates, free = all.filter(t => !t.paid).length;
-  return `${free} free, ${all.length - free} paid`;
-}
-
-function clShown() {
-  const words = cl.find.toLowerCase().split(/\s+/).filter(Boolean);
-  return cl.data.templates.filter(t => (cl.price === 'all' || t.paid === (cl.price === 'paid'))
-    && (!cl.type || cl.types[t.name] === cl.type)
-    && words.every(w => `${t.title} ${t.source || ''} ${t.models.join(' ')} ${t.description}`.toLowerCase().includes(w)));
-}
-
-async function clOpen(fresh) {
-  if (cl.loading || (cl.data && !fresh)) { clRender(); return; }
-  cl.loading = true; cl.error = ''; cl.needs = {};
-  clRender();
-  try { cl.data = await api('GET', `/api/comfy/library${fresh ? '?fresh=1' : ''}`); }
-  catch (e) { cl.data = null; cl.error = e.message; }
-  cl.loading = false;
-  clRender();
-  if (cl.data) clReadTypes();
-}
-
-// Which pictures each template takes. ComfyUI's list doesn't say, so the
-// tool reads them one by one in the background and they fill in here.
-async function clReadTypes() {
-  const data = cl.data;
-  cl.types = {}; cl.typesDone = false;
-  while (cl.data === data && !cl.typesDone) {
-    try {
-      const r = await api('GET', '/api/comfy/types');
-      cl.types = r.types;
-      cl.typesDone = r.done;
-    } catch (e) { return; }
-    clShowTypes();
-    if (!cl.typesDone) await new Promise(r => setTimeout(r, 2500));
-  }
-}
-function clTypeOptions() {
-  const all = [...new Set(Object.values(cl.types).filter(Boolean))].sort();
-  return `<option value="">Any type${cl.typesDone ? '' : ' (reading...)'}</option>` +
-    all.map(t => `<option${t === cl.type ? ' selected' : ''}>${esc(t)}</option>`).join('');
-}
-// In place, so an open template stays open.
-function clShowTypes() {
-  const pick = document.getElementById('cl-type');
-  if (pick && document.activeElement !== pick) pick.innerHTML = clTypeOptions();
-  document.querySelectorAll('[data-cl-type]').forEach(el => { el.textContent = clTypeText(el.dataset.clType); });
-}
-const clTypeText = name => cl.types[name] ? `${cl.types[name]} · ` : '';
-
-function clSegHtml(field, label, options) {
-  return `<div class="st-seg cl-seg" role="group" aria-label="${label}" style="--n:${options.length}">${options.map(([v, text]) =>
-    `<button type="button" data-cl-set="${field}" data-cl-to="${v}" aria-pressed="${cl[field] === v}">${text}</button>`).join('')}</div>`;
-}
-
-function clHeadHtml() {
-  const a = cl.data.about;
-  const line = [`ComfyUI ${esc(a.version || '?')}`, esc(a.card), a.vram_gb ? `${a.vram_gb} GB` : ''].filter(Boolean).join(' · ');
-  return `<div class="cl-head"><p class="st-line">${line}</p><button type="button" data-cl-fresh>Refresh</button></div>
-    ${cl.data.problems.map(p => `<p class="cp-help">${esc(p)}</p>`).join('')}`;
-}
-
-// Installing is done in ComfyUI itself, on its own machine: over the
-// network it doesn't allow it.
-function clInstallHtml(t, missing, addons) {
-  const steps = ['On the machine that runs ComfyUI, open ComfyUI.'];
-  if (addons.length) steps.push(`In its Manager, install the missing add-ons: ${addons.map(esc).join(', ')}. Then restart ComfyUI.`);
-  if (missing.length || addons.length) steps.push(`Open ${t.name.startsWith('saved/') ? 'Workflows' : 'Templates'} and pick <b>${esc(t.title)}</b>.`);
-  if (missing.length) {
-    steps.push('ComfyUI lists the missing models. Download each one. If a site asks you to sign in or accept terms, do that first.');
-    steps.push('If a file lands in your Downloads folder, move it to the folder shown here, inside ComfyUI\'s models folder.');
-  }
-  steps.push('Come back here and press Check again.');
-  return `<div class="cl-install"><p class="cp-label">To install</p><ol>${steps.map(s => `<li>${s}</li>`).join('')}</ol>
-    <button type="button" data-cl-again>Check again</button></div>`;
-}
-
-function clNeedsHtml(t) {
-  const n = cl.needs[t.name];
-  if (!n) return '<p class="cp-help">Checking your ComfyUI...</p>';
-  if (n.error) return `<p class="cp-help">${esc(n.error)}</p><button type="button" data-cl-again>Try again</button>`;
-  const missing = n.models.filter(m => !m.there), addons = n.missing_nodes;
-  const usable = !n.problem && !addons.length;
-  const verdict = t.needs_version ? `Needs ComfyUI ${esc(t.needs_version)} or newer. Update ComfyUI first.`
-    : n.problem ? `This tool can't use it. ${esc(n.problem)}`
-    : addons.length ? 'Not installed: add-ons are missing.'
-    : missing.length ? `Not installed: ${missing.length} ${missing.length === 1 ? 'model is' : 'models are'} missing.`
-    : n.paid ? 'Nothing to install. Each run uses Comfy credits.' : 'Installed.';
-  const file = m => `<li data-there="${m.there}"><span class="cl-file">${esc(m.name)}</span>
-    <span class="cl-where">${m.there ? 'there' : 'missing'}${m.folder ? ` · ${esc(m.folder)}` : ''}</span>${!m.there && m.url ? ` <a href="${esc(m.url)}" target="_blank" rel="noopener">Source</a>` : ''}</li>`;
-  const facts = usable ? [`Type: ${esc(n.label)}.`, n.longest ? `Makes up to ${Math.floor(n.longest)} seconds.` : '', ...(n.notes || []).map(esc)].filter(Boolean) : [];
-  const installed = !missing.length && !addons.length && !t.needs_version;
-  const ask = usable && installed && !n.paid && n.texts.length ? `<fieldset class="cl-texts"><legend class="cp-label">Which text is the script?</legend>
-    ${n.texts.map((x, i) => `<label><input type="radio" name="cl-text" value="${esc(x.id)}"${i ? '' : ' checked'}><span><b>${esc(x.title)}</b> ${esc(x.text || '(empty)')}</span></label>`).join('')}</fieldset>` : '';
-  return `<p class="st-line" data-cl-verdict="${installed && !n.problem ? 'ok' : 'no'}">${verdict}</p>
-    ${facts.length ? `<p class="cp-help">${facts.join(' ')}</p>` : ''}
-    ${n.models.length && !n.problem ? `<ul class="cl-files">${n.models.map(file).join('')}</ul>` : ''}
-    ${!installed && !n.problem && !t.needs_version ? clInstallHtml(t, missing, addons) : ''}
-    ${ask}
-    ${usable && installed ? (n.paid ? '<p class="cp-help">Paid templates need a Comfy key, and this tool can\'t send one yet.</p>'
-      : '<button type="button" class="btn-primary" data-cl-use>Use for videos</button>') : ''}
-    <p class="cp-help" data-cl-said role="status"></p>`;
-}
-
-// Looks again at ComfyUI, then hands the template to the same test and
-// confirm steps an added workflow file goes through.
-async function clUse(item) {
-  const name = item.dataset.clName, said = item.querySelector('[data-cl-said]'), btn = item.querySelector('[data-cl-use]');
-  const picked = item.querySelector('input[name="cl-text"]:checked');
-  btn.disabled = true;
-  said.textContent = 'Checking your ComfyUI...';
-  try {
-    const r = await api('POST', '/api/comfy/template/use', { name, script: picked ? picked.value : '' });
-    if (!r.ok) {
-      cl.needs[name] = { ...cl.needs[name], ...r.needs };
-      item.querySelector('[data-cl-needs]').innerHTML = clNeedsHtml(cl.data.templates.find(x => x.name === name));
-      return;
-    }
-    workflowFilesData = await api('GET', '/api/workflow-files');
-    await wfStartTry(workflowFilesData.workflows.find(w => w.id === r.filename), r.wiring);
-    document.getElementById('st-row-workflows').open = true;
-    wfRowEl(r.filename).scrollIntoView({ block: 'center' });
-    btn.disabled = false;
-    said.textContent = '';
-  } catch (e) { said.textContent = e.message; btn.disabled = false; }
-}
-
-function clListHtml() {
-  const list = clShown();
-  if (!list.length) return '<p class="cp-help">No template matches.</p>';
-  return list.map(t => `<details class="cl-item" data-cl-name="${esc(t.name)}">
-    <summary><span class="cl-title">${esc(t.title)}</span>
-      <span class="cl-meta"><b data-cl-type="${esc(t.name)}">${esc(clTypeText(t.name))}</b>${[t.paid ? 'Paid' : 'Free', esc(t.source || ''), t.models.map(esc).join(', '), t.size_gb ? `${t.size_gb} GB of models` : '', t.needs_version ? `needs ${esc(t.needs_version)}` : ''].filter(Boolean).join(' · ')}</span></summary>
-    <div class="cl-body">${t.description ? `<p class="cp-help">${esc(t.description)}</p>` : ''}<div data-cl-needs></div></div></details>`).join('');
-}
-
-function clRender() {
-  const templates = document.getElementById('cl-templates'), models = document.getElementById('cl-models');
-  if (!templates || !models) return;
-  if (!cl.data) {
-    const text = cl.loading ? '<p class="cp-help">Asking ComfyUI...</p>'
-      : `<p class="cp-help">${esc(cl.error)}</p><div class="st-buttons"><button type="button" data-cl-fresh>Try again</button></div>`;
-    templates.innerHTML = models.innerHTML = text;
-    return;
-  }
-  templates.innerHTML = `${clHeadHtml()}
-    ${clSegHtml('price', 'Price', [['all', 'All'], ['free', 'Free'], ['paid', 'Paid']])}
-    <select id="cl-type" aria-label="Type">${clTypeOptions()}</select>
-    <input type="search" id="cl-find" aria-label="Find a template" placeholder="Find a template" value="${esc(cl.find)}">
-    <div id="cl-list">${clListHtml()}</div>`;
-  const folders = Object.entries(cl.data.models);
-  models.innerHTML = clHeadHtml() + (folders.length ? folders.map(([name, files]) => `<details class="cl-item">
-    <summary><span class="cl-title">${esc(name)}</span><span class="cl-meta">${files.length} ${files.length === 1 ? 'file' : 'files'}</span></summary>
-    <ul class="cl-files">${files.map(f => `<li><span class="cl-file">${esc(f)}</span></li>`).join('')}</ul></details>`).join('') : '<p class="cp-help">No model files.</p>');
-}
-
-async function clOpenTemplate(item, again) {
-  const name = item.dataset.clName, t = cl.data.templates.find(x => x.name === name);
-  const show = () => { const el = item.querySelector('[data-cl-needs]'); if (el) el.innerHTML = clNeedsHtml(t); };
-  if (again) delete cl.needs[name];
-  show();
-  if (cl.needs[name] && !cl.needs[name].error) return;
-  try { cl.needs[name] = await api('GET', `/api/comfy/template?name=${encodeURIComponent(name)}${again ? '&fresh=1' : ''}`); }
-  catch (e) { cl.needs[name] = { error: e.message }; }
-  show();
-}
-
-function clInit(body) {
-  body.addEventListener('click', (ev) => {
-    if (ev.target.closest('[data-cl-fresh]')) { clOpen(true); return; }
-    if (ev.target.closest('[data-cl-again]')) { clOpenTemplate(ev.target.closest('.cl-item'), true); return; }
-    if (ev.target.closest('[data-cl-use]')) { clUse(ev.target.closest('.cl-item')); return; }
-    const seg = ev.target.closest('[data-cl-set]');
-    if (!seg) return;
-    cl[seg.dataset.clSet] = seg.dataset.clTo;
-    seg.parentElement.querySelectorAll('button').forEach(b => b.setAttribute('aria-pressed', String(b === seg)));
-    document.getElementById('cl-list').innerHTML = clListHtml();
-  });
-  body.addEventListener('change', (ev) => {
-    if (ev.target.id !== 'cl-type') return;
-    cl.type = ev.target.value;
-    document.getElementById('cl-list').innerHTML = clListHtml();
-  });
-  body.addEventListener('input', (ev) => {
-    if (ev.target.id !== 'cl-find') return;
-    cl.find = ev.target.value;
-    document.getElementById('cl-list').innerHTML = clListHtml();
-  });
-  body.addEventListener('toggle', (ev) => {
-    if (ev.target.matches && ev.target.matches('details[data-cl-name]') && ev.target.open) clOpenTemplate(ev.target);
-  }, true);
 }
 
 function stToggleTip(btn) {
@@ -5141,26 +4697,18 @@ function stReplaceGeminiKey() {
   if (input) input.focus();
 }
 
-// Video workflows (F60): which one new videos start with, and the list
-// behind every workflow menu. A workflow already knows which pictures it
-// takes, so there is no separate choice of type anywhere. It can be picked
-// once it has made a test video someone liked.
-//
-// workflowFilesPending[file] holds a workflow that is being tried:
-// what is known of how to fill it in, what it is tried with, and the job.
+// Video model: ComfyUI's templates, by model and under the names it gives
+// them. A template decides which pictures a video takes. Any installed one
+// of the chosen model can be the default, and each video can switch (v1.18.0).
 let workflowFilesData = null;
-const workflowFilesPending = {};
 const wfOpenRows = new Set();
-const wfTestVideos = {};    // slots -> this project's videos that have them all
 
 // Also used by the Creative tab and a video's page.
-// By its own name only: the pictures follow from the workflow (v1.17.2).
 const wfName = w => w.title;
-const WF_TAKES = { '': 'It takes no pictures, only the script.', image: 'It takes a first picture.', 'first,last': 'It takes a first and a last picture.',
-  'first,middle,last': 'It takes a first, a middle and a last picture.' };
 const wfTooLong = (w, seconds) => w.max_s && seconds && w.max_s < 0.75 * seconds;
 function wfOptionsHtml(list, value, seconds) {
   const known = list.some(w => w.id === value);
+  list = list.filter(w => w.offered || w.id === value);
   return (value && !known ? `<option value="${esc(value)}" selected>No longer in this tool</option>` : '') +
     list.map(w => `<option value="${esc(w.id)}"${w.id === value ? ' selected' : ''}${wfTooLong(w, seconds) && w.id !== value ? ' disabled' : ''}>${esc(wfName(w))}${
       wfTooLong(w, seconds) ? ` (up to ${Math.floor(w.max_s)} s)` : ''}</option>`).join('');
@@ -5171,14 +4719,7 @@ async function loadWorkflowFilesSection() {
   if (!el) return;
   try {
     workflowFilesData = await api('GET', '/api/workflow-files');
-    // A test video started before this page opened, or on another device.
-    for (const [filename, t] of Object.entries(workflowFilesData.tests)) {
-      if (workflowFilesPending[filename]) continue;
-      workflowFilesPending[filename] = { filename, type: t.type, wiring: t.wiring, jobId: t.job_id, testId: t.test_id,
-        stage: t.ok ? 'review' : t.ok === false ? 'test-failed' : 'testing', explanation: t.error || '' };
-      wfOpenRows.add(filename);
-      if (t.ok === null) pollWorkflowTestJob(filename);
-    }
+    if (vm.data && !vm.busy) { vm.look = vm.data.model; vm.said = ''; }
     renderWorkflowFilesSection();
   } catch (e) {
     el.innerHTML = `<p class="cp-help">${esc(e.message)}</p>`;
@@ -5188,131 +4729,101 @@ async function loadWorkflowFilesSection() {
 function renderWorkflowFilesSection() {
   const el = document.getElementById('workflow-files-section');
   if (!el || !workflowFilesData) return;
-  const { workflows } = workflowFilesData;
-  el.innerHTML = `
-    <div class="cp-field"><label class="cp-label" for="wf-default">Default</label>
-      <select id="wf-default">${wfOptionsHtml(workflows.filter(w => w.ready), workflowFilesData.default)}</select>
-      <p class="cp-help">What new videos start with. A project or a video can use another one.</p></div>
-    <div class="wf-list">${workflows.map(wfRowHtml).join('')}</div>
-    <div class="st-buttons"><button type="button" data-wf-browse>Add from ComfyUI</button>
-      <label class="st-file-btn">Add a file<input type="file" id="workflow-file-upload-input" accept=".json,application/json"></label></div>
-    <p id="workflow-file-upload-result" class="cp-help" role="status"></p>`;
+  el.innerHTML = vmHtml();
   stSync();
 }
 
-function wfRowHtml(w) {
-  const p = workflowFilesPending[w.id];
-  const state = p && p.stage === 'testing' ? 'Making a test video' : p && p.stage === 'review' ? 'Test video ready'
-    : w.ready ? 'Ready' : w.type ? 'Needs a test video' : 'Type unknown';
-  const idle = !p || p.stage === 'failed' || p.stage === 'test-failed';
-  return `<details class="cl-item" data-wf-file="${esc(w.id)}"${wfOpenRows.has(w.id) ? ' open' : ''}>
-    <summary><span class="cl-title">${esc(w.title)}</span><span class="cl-meta">${[w.builtin ? 'Built-in' : '', state].filter(Boolean).map(esc).join(' · ')}</span></summary>
-    <div class="cl-body">${w.type ? `<p class="cp-help">${WF_TAKES[w.slots.join(',')] || ''}</p>` : ''}${p ? wfFlowHtml(p, w) : ''}
-      ${!w.type ? '<p class="cp-help">Put t2v, i2v or fml in its file name, then add it again.</p>' : ''}
-      ${idle ? `<div class="st-buttons">${w.type ? '<button type="button" data-wf-do="try">Make a test video</button>' : ''}
-        ${w.builtin ? '' : '<button type="button" class="st-danger" data-wf-do="remove">Remove</button>'}</div>` : ''}
-      <p class="cp-help" data-wf-said role="status"></p></div></details>`;
-}
+// look: the model shown, which is the chosen one until another is looked at.
+const vm = { data: null, error: '', loading: false, busy: false, look: '', said: '' };
 
-function wfFlowHtml(p, w) {
-  if (p.stage === 'detecting') return '<p class="cp-help">Reading the workflow...</p>';
-  if (p.stage === 'failed') return `<p class="cp-help">This tool can't use it. ${esc(p.explanation)}</p>`;
-  if (p.stage === 'testing') return '<p class="cp-help">Making the test video. You can leave this page.</p>';
-  if (p.stage === 'test-failed') return `<p class="cp-help">The test video failed. ${esc(p.explanation)}</p>`;
-  if (p.stage === 'review') {
-    return `<video class="wf-video" src="/api/workflow-files/test-video/${esc(p.testId)}" controls playsinline></video>
-      <p class="st-line">${w.ready ? 'Still good?' : 'Use this workflow for videos?'}</p>
-      <div class="st-buttons"><button type="button" class="btn-primary" data-wf-do="yes">${w.ready ? 'Yes' : 'Yes, use it'}</button>
-        <button type="button" data-wf-do="no">No</button></div>`;
+async function vmLoad() {
+  vm.loading = true; vm.error = '';
+  renderWorkflowFilesSection();
+  // The first time, the tool reads every template; they fill in as it goes.
+  for (;;) {
+    try { vm.data = await api('GET', '/api/video-models'); }
+    catch (e) { vm.error = e.message; break; }
+    if (!vm.look) vm.look = vm.data.model;
+    if (!vm.busy) renderWorkflowFilesSection();
+    if (vm.data.done || !document.getElementById('workflow-files-section')) break;
+    await new Promise(r => setTimeout(r, 2500));
   }
-  const videos = wfTestVideos[wfVideosKey(w)] || [];
-  const own = p.from === '';
-  return `${(p.wiring.notes || []).map(n => `<p class="cp-help">${esc(n)}</p>`).join('')}
-    <label class="cp-field"><span class="cp-label">${w.slots.length ? 'Script and pictures from' : 'Script from'}</span>
-      <select data-wf-from>${videos.map(v => `<option value="${v.number}"${String(v.number) === String(p.from) ? ' selected' : ''}>#${v.number} ${esc(v.title)}</option>`).join('')}
-        <option value=""${own ? ' selected' : ''}>A short test script${w.slots.length ? ', my own pictures' : ''}</option></select></label>
-    ${own ? w.slots.map(s => `<label class="cp-field"><span class="cp-label">${{ image: 'Picture', first: 'First picture', middle: 'Middle picture', last: 'Last picture' }[s]}</span>
-      <input type="file" accept="image/*" data-wf-picture="${s}"></label>`).join('') : ''}
-    <div class="st-buttons"><button type="button" class="btn-primary" data-wf-do="test">Make a test video</button>
-      <button type="button" data-wf-do="cancel">Cancel</button></div>`;
-}
-
-const wfVideosKey = w => `${state.project}|${w.slots.join(',')}`;
-
-// Ready to be tried: with the newest video that has a script and every
-// picture it needs, because a real script says more than a made-up one.
-async function wfStartTry(w, wiring) {
-  const key = wfVideosKey(w);
-  if (state.project) {
-    try {
-      wfTestVideos[key] = (await api('GET', `/api/workflow-files/test-videos?project=${encodeURIComponent(state.project)}&slots=${w.slots.join(',')}`)).videos;
-    } catch (e) { wfTestVideos[key] = []; }
-  }
-  const videos = wfTestVideos[key] || [];
-  workflowFilesPending[w.id] = { stage: 'confirm-test', filename: w.id, type: w.type, wiring, pictures: {},
-    from: videos.length ? videos[0].number : '' };
-  wfOpenRows.add(w.id);
+  vm.loading = false;
   renderWorkflowFilesSection();
 }
 
-async function wfTry(w) {
-  workflowFilesPending[w.id] = { stage: 'detecting', filename: w.id };
+// Asks ComfyUI again each time, so what was just installed counts.
+async function vmChoose(more = {}) {
+  vm.busy = true; vm.said = '';
   renderWorkflowFilesSection();
   try {
-    const r = await api('POST', '/api/workflow-files/detect', { type: w.type, filename: w.id });
-    if (r.confident) { await wfStartTry(w, r.wiring); return; }
-    workflowFilesPending[w.id] = { stage: 'failed', filename: w.id, explanation: r.explanation };
-  } catch (e) {
-    workflowFilesPending[w.id] = { stage: 'failed', filename: w.id, explanation: e.message };
-  }
-  renderWorkflowFilesSection();
-}
-
-async function runWorkflowFileTest(p, w, said) {
-  const body = { type: p.type, filename: p.filename, wiring: p.wiring, project: state.project || undefined };
-  if (p.from !== '') body.number = Number(p.from);
-  else {
-    const missing = w.slots.filter(s => !p.pictures[s]);
-    if (missing.length) { said.textContent = `Choose ${missing.length === 1 ? 'the picture' : 'the pictures'} first.`; return; }
-    if (w.type === 'i2v') body.test_image_base64 = p.pictures.image;
-    if (w.type === 'fml') body.test_images_base64 = p.pictures;
-  }
-  p.stage = 'testing';
-  renderWorkflowFilesSection();
-  try {
-    const r = await api('POST', '/api/workflow-files/test', body);
-    p.jobId = r.job_id;
-    p.testId = r.test_id;
-    pollWorkflowTestJob(p.filename);
-    resumeWriteJobs();      // the status bar, at once
-  } catch (e) {
-    p.stage = 'test-failed';
-    p.explanation = e.message;
-    renderWorkflowFilesSection();
-  }
-}
-
-async function pollWorkflowTestJob(filename) {
-  const p = workflowFilesPending[filename];
-  if (!p || p.stage !== 'testing') return;
-  try {
-    const job = await api('GET', `/api/job/${p.jobId}`);
-    if (job.status === 'done' || job.status === 'failed') {
-      p.stage = job.status === 'done' ? 'review' : 'test-failed';
-      p.explanation = job.error || '';
-      renderWorkflowFilesSection();
-      return;
+    const r = await api('POST', '/api/video-models', { model: vm.look, ...more });
+    vm.data = r;
+    if (r.ok) {
+      wfChanged = true;
+      workflowFilesData = await api('GET', '/api/workflow-files');
     }
-  } catch (e) { /* asked again below: one missed answer isn't the end of the render */ }
-  setTimeout(() => pollWorkflowTestJob(filename), 3000);
+  } catch (e) { vm.said = e.message; }
+  vm.busy = false;
+  renderWorkflowFilesSection();
 }
 
-async function wfAnswer(p, w, accept) {
-  await api('POST', '/api/workflow-files/confirm', { type: p.type, filename: p.filename, wiring: p.wiring, accept });
-  delete workflowFilesPending[p.filename];
-  wfChanged = wfChanged || accept;
-  await loadWorkflowFilesSection();
-  if (accept && !w.ready) wfSay(p.filename, 'Ready. Pick it as the default above, in Creative, or on a video.');
+function vmHtml() {
+  if (!vm.data) return vm.error ? `<p class="cp-help">${esc(vm.error)}</p><div class="st-buttons"><button type="button" data-vm="reload">Try again</button></div>`
+    : '<p class="cp-help" role="status">Asking ComfyUI...</p>';
+  const { models, done } = vm.data, m = models.find(x => x.name === vm.look);
+  const chosen = m && vm.data.model === m.name;
+  const usable = workflowFilesData.workflows.filter(w => w.ready);
+  const def = workflowFilesData.default;
+  const lacks = m && m.templates.some(t => !t.ready);
+  return `<label class="cp-field"><span class="cp-label">Model</span>
+      <select id="vm-model"${vm.busy ? ' disabled' : ''}>${m ? '' : '<option value="">Choose a model</option>'}${models.map(x =>
+        `<option value="${esc(x.name)}"${x === m ? ' selected' : ''}>${esc(x.name)}${x.installed || !done ? '' : ' (not installed)'}</option>`).join('')}</select></label>
+    ${chosen ? `<label class="cp-field"><span class="cp-label">Default for new videos</span>
+      <select id="wf-default"${vm.busy ? ' disabled' : ''}>${wfOptionsHtml(usable, def)}</select></label>` : ''}
+    <p class="cp-help" role="status">${vm.busy ? 'Checking its models in ComfyUI...' : !done ? 'Reading the templates in ComfyUI...'
+      : vm.said ? esc(vm.said) : m && !chosen && vm.data.model ? `Videos keep using ${esc(vm.data.model)} until this is installed.` : ''}</p>
+    ${m ? `<div class="wf-list">${m.templates.map(t => vmTemplateHtml(t, chosen && t.in_use)).join('')}</div>` : ''}
+    ${lacks && !vm.busy ? vmInstallHtml(m) : ''}`;
+}
+
+const VM_TAKES = { '': 'Makes the video from the script alone.', image: 'Starts from a first picture.', 'first,last': 'Uses a first and a last picture.',
+  'first,middle,last': 'Uses a first, a middle and a last picture.' };
+function vmTemplateHtml(t, inUse) {
+  const state = t.needs_version ? `Needs ComfyUI ${t.needs_version}` : t.addons.length ? 'Add-ons missing'
+    : t.missing.length ? `${t.missing.length} ${t.missing.length === 1 ? 'file' : 'files'} missing`
+    : t.texts.length && !inUse ? 'Needs a choice' : 'Installed';
+  const facts = [t.takes ? VM_TAKES[t.takes.join(',')] : '', t.longest ? `Makes up to ${Math.floor(t.longest)} seconds.` : '', ...t.notes].filter(Boolean);
+  return `<details class="cl-item" data-wf-file="${esc(t.name)}"${wfOpenRows.has(t.name) ? ' open' : ''}>
+    <summary><span class="cl-title">${esc(t.title)}</span><span class="cl-meta">${esc(state)}</span></summary>
+    <div class="cl-body">${facts.length ? `<p class="cp-help">${facts.map(esc).join(' ')}</p>` : ''}
+      ${t.ready && t.texts.length && !inUse ? `<fieldset class="cl-texts"><legend class="cp-label">Which text is the script?</legend>
+        ${t.texts.map((x, i) => `<label><input type="radio" name="vm-text" value="${esc(x.id)}"${i ? '' : ' checked'}><span><b>${esc(x.title)}</b> ${esc(x.text || '(empty)')}</span></label>`).join('')}</fieldset>
+        <button type="button" class="btn-primary" data-vm="use">Use it</button>` : ''}</div></details>`;
+}
+
+// Each missing file once, for all templates of the model together, with the
+// link the template gives. Installing is done in ComfyUI itself, on its own
+// machine: over the network it doesn't allow it.
+function vmInstallHtml(m) {
+  const files = new Map(), addons = new Set(), versions = new Set();
+  m.templates.forEach(t => {
+    if (t.needs_version) versions.add(t.needs_version);
+    t.addons.forEach(a => addons.add(a));
+    t.missing.forEach(f => {
+      const at = f.name.split(/[\\/]/).pop().toLowerCase(), had = files.get(at) || { name: f.name, folder: '', url: '', for: [] };
+      files.set(at, { ...had, folder: had.folder || f.folder, url: had.url || f.url, for: [...had.for, t.title] });
+    });
+  });
+  const all = m.templates.filter(t => !t.ready).length;
+  return `<div class="cl-install"><p class="cp-label">To install for ${esc(m.name)}</p>
+    ${versions.size ? `<p class="cp-help">ComfyUI ${esc([...versions].sort().pop())} or newer.</p>` : ''}
+    ${addons.size ? `<p class="cp-help">Add-ons, in ComfyUI's Manager: ${[...addons].map(esc).join(', ')}</p>` : ''}
+    ${files.size ? `<ul class="cl-files">${[...files.values()].map(f => `<li>${f.url
+      ? `<a class="cl-file" href="${esc(f.url)}" target="_blank" rel="noopener">${esc(f.name)}</a>` : `<span class="cl-file">${esc(f.name)}</span>`}
+      <span class="cl-where">${[f.folder ? `models/${esc(f.folder)}` : '', f.url ? '' : 'the template gives no link', f.for.length < all ? `for ${esc(f.for.join('; '))}` : ''].filter(Boolean).join(' · ')}</span></li>`).join('')}</ul>
+      <p class="cp-help">Put each file in its folder on the machine that runs ComfyUI.</p>` : ''}
+    <button type="button" data-vm="again">Check again</button></div>`;
 }
 
 // The page behind Settings shows the new list and default. What was typed
@@ -5335,59 +4846,28 @@ async function showChangedWorkflows() {
   document.querySelectorAll('.mf-type, .mf-wf-pick').forEach(el => { el.innerHTML = wfOptionsHtml(workflowList(), el.value, state.videoSeconds); });
 }
 
-function wfRowEl(filename) {
-  return [...document.querySelectorAll('[data-wf-file]')].find(el => el.dataset.wfFile === filename);
-}
-function wfSay(filename, text) {
-  const row = wfRowEl(filename);
-  if (row) row.querySelector('[data-wf-said]').textContent = text;
-}
-
 function wfInit(body) {
-  body.addEventListener('click', async ev => {
-    if (ev.target.closest('[data-wf-browse]')) {
-      const row = document.getElementById('st-row-templates');
-      row.open = true;
-      row.scrollIntoView({ block: 'start' });
-      return;
-    }
-    const btn = ev.target.closest('[data-wf-do]');
-    if (!btn) return;
-    const row = btn.closest('[data-wf-file]'), id = row.dataset.wfFile;
-    const w = workflowFilesData.workflows.find(x => x.id === id), p = workflowFilesPending[id];
-    btn.disabled = true;
-    try {
-      if (btn.dataset.wfDo === 'try') await wfTry(w);
-      if (btn.dataset.wfDo === 'test') await runWorkflowFileTest(p, w, row.querySelector('[data-wf-said]'));
-      if (btn.dataset.wfDo === 'cancel') { delete workflowFilesPending[id]; renderWorkflowFilesSection(); }
-      if (btn.dataset.wfDo === 'yes' || btn.dataset.wfDo === 'no') await wfAnswer(p, w, btn.dataset.wfDo === 'yes');
-      if (btn.dataset.wfDo === 'remove' && await confirmModal(`Remove ${w.title} from this tool? It stays in ComfyUI.`, 'Remove')) {
-        await api('POST', '/api/workflow-files/delete', { filename: id });
-        wfChanged = true;
-        delete workflowFilesPending[id];
-        await loadWorkflowFilesSection();
+  body.addEventListener('click', ev => {
+    const act = ev.target.closest('[data-vm]');
+    if (act) {
+      if (act.dataset.vm === 'reload') vmLoad();
+      if (act.dataset.vm === 'again') vmChoose();
+      if (act.dataset.vm === 'use') {
+        const row = act.closest('[data-wf-file]');
+        vmChoose({ template: row.dataset.wfFile, script: row.querySelector('input[name="vm-text"]:checked').value });
       }
-    } catch (e) { wfSay(id, e.message); }
-    if (btn.isConnected) btn.disabled = false;
+    }
   });
 
   body.addEventListener('change', async ev => {
     const el = ev.target;
     if (el.id === 'wf-default') {
-      const said = document.getElementById('workflow-file-upload-result');
-      try { await api('POST', '/api/workflow-files/default', { filename: el.value }); workflowFilesData.default = el.value; wfChanged = true; stSync(); }
-      catch (e) { el.value = workflowFilesData.default; said.textContent = e.message; }
-    } else if (el.id === 'workflow-file-upload-input') {
-      uploadWorkflowFile(el);
-    } else if (el.matches('[data-wf-from]')) {
-      const p = workflowFilesPending[el.closest('[data-wf-file]').dataset.wfFile];
-      p.from = el.value;
+      try { await api('POST', '/api/workflow-files/default', { filename: el.value }); workflowFilesData.default = el.value; wfChanged = true; vm.said = ''; }
+      catch (e) { vm.said = e.message; }
       renderWorkflowFilesSection();
-    } else if (el.matches('[data-wf-picture]') && el.files[0]) {
-      const p = workflowFilesPending[el.closest('[data-wf-file]').dataset.wfFile];
-      const reader = new FileReader();
-      reader.onload = () => { p.pictures[el.dataset.wfPicture] = reader.result.split(',')[1]; };
-      reader.readAsDataURL(el.files[0]);
+    } else if (el.id === 'vm-model') {
+      vm.look = el.value;
+      vmChoose();
     }
   });
 
@@ -5396,21 +4876,6 @@ function wfInit(body) {
     const row = ev.target.closest && ev.target.closest('[data-wf-file]');
     if (row && row === ev.target) wfOpenRows[row.open ? 'add' : 'delete'](row.dataset.wfFile);
   }, true);
-}
-
-// Adding a file through the browser is the only way when the tool runs
-// where nobody can reach its folder.
-async function uploadWorkflowFile(input) {
-  const file = input.files[0];
-  if (!file) return;
-  const say = text => { document.getElementById('workflow-file-upload-result').textContent = text; };
-  say('Adding...');
-  try {
-    await api('POST', '/api/workflow-files/upload', { filename: file.name, content: await file.text() });
-    wfOpenRows.add(file.name);
-    await loadWorkflowFilesSection();
-    say(`${file.name} is added.`);
-  } catch (e) { say(e.message); }
 }
 
 // Merged with the old dependencies-only checkDependencies() (removed --
@@ -6871,9 +6336,9 @@ function applyFieldToRow(tr, field, value) {
   if (field === 'type') {
     const sel = tr.querySelector('.mf-type');
     // A workflow, or only a type (the chat): the one it has, the default, or
-    // the built-in of that type.
+    // the one the menus offer for that type.
     if (!sel) return false;
-    const of = [sel.value, state.defaultWorkflow, ...workflowList().filter(w => w.builtin).map(w => w.id)];
+    const of = [sel.value, state.defaultWorkflow, ...[...workflowList()].sort((a, b) => b.offered - a.offered).map(w => w.id)];
     const id = workflowById(value) ? value : of.find(x => (workflowById(x) || {}).type === value);
     if (!id) return false;
     sel.value = id;
@@ -10061,7 +9526,7 @@ function renderManageTable() {
     </th>`;
   const textFilter = (col, placeholder) => `<input class="mf-filter" data-col="${col}" placeholder="${esc(placeholder || 'filter...')}">`;
   const typeFilter = `<select class="mf-filter" data-col="type">
-    <option value="">any</option>${wfOptionsHtml(workflowList(), '')}
+    <option value="">any</option>${wfOptionsHtml(workflowList().map(w => ({ ...w, offered: true })), '')}
   </select>`;
   wrap.innerHTML = `
     <div class="manage-table-scroll"><table class="manage-table">
@@ -11314,8 +10779,8 @@ async function runManageSave(selected) {
 // The status bar: what is running in the background, then how it ended.
 // On every page (it sits above the bottom bar on a phone), so leaving the
 // page that started it doesn't hide it. One bar per job, newest on top.
-// goTo says what it is about ({project, number} or {workflow}): a click on
-// the bar opens that page.
+// goTo is the video it is about ({project, number}): a click on the bar
+// opens that page.
 function showJobBar({ id = 'job-bar', state: st, title, about = '', detail = '', goTo = null, closable = st !== 'running' }) {
   let wrap = document.getElementById('job-bars');
   if (!wrap) { wrap = document.createElement('div'); wrap.id = 'job-bars'; document.body.appendChild(wrap); }
@@ -11339,33 +10804,22 @@ function showJobBar({ id = 'job-bar', state: st, title, about = '', detail = '',
   if (focused) { const again = [...bar.querySelectorAll('button')].find(b => b.className === focused); if (again) again.focus({ preventScroll: true }); }
 }
 
-// Opens what a job bar is about: the video's page, or the workflow being
-// tried in Settings. A bar that said how it ended has done its work then.
+// Opens the page of the video a job bar is about. A bar that said how it ended has done its work then.
 async function openJobPage(bar) {
-  const { project, number, workflow } = bar.goTo, ended = !bar.classList.contains('is-running');
+  const { project, number } = bar.goTo, ended = !bar.classList.contains('is-running');
   const settingsOpen = document.getElementById('settings-modal').style.display !== 'none';
-  if (workflow) {
-    if (!settingsOpen) await openSettings();
-    stUserTouched = true;
-    wfOpenRows.add(workflow);
-    await loadWorkflowFilesSection();
-    const row = document.getElementById('st-row-workflows');
-    if (row) row.open = true;
-    if (wfRowEl(workflow)) wfRowEl(workflow).scrollIntoView({ block: 'center' });
-  } else {
-    if (settingsOpen) closeSettings();
-    if (project && project !== state.project) {
-      if (!await leaveTaleOk()) return;
-      await selectProject(project);
-    }
-    if (state.view === 'tales' && state.tales && state.tales.rows && state.tales.rows.some(r => r.number === number)) {
-      setPhonePane('app');
-      // Already there: only back to its top, so nothing typed is lost.
-      if (state.tales.open === number) (phoneLayout.matches ? document.body : document.getElementById('tale-page')).scrollIntoView({ block: 'start' });
-      else await openTale(number);
-      if (state.tales.open !== number) return;
-    } else await openTaleFromNumbers(number);
+  if (settingsOpen) closeSettings();
+  if (project && project !== state.project) {
+    if (!await leaveTaleOk()) return;
+    await selectProject(project);
   }
+  if (state.view === 'tales' && state.tales && state.tales.rows && state.tales.rows.some(r => r.number === number)) {
+    setPhonePane('app');
+    // Already there: only back to its top, so nothing typed is lost.
+    if (state.tales.open === number) (phoneLayout.matches ? document.body : document.getElementById('tale-page')).scrollIntoView({ block: 'start' });
+    else await openTale(number);
+    if (state.tales.open !== number) return;
+  } else await openTaleFromNumbers(number);
   if (ended) bar.remove();
 }
 
@@ -11426,8 +10880,6 @@ async function resumeWriteJobs() {
     active.filter(j => j.kind === 'write').forEach(j => trackWriteJob(j.job_id, j.numbers, state.project));
     const renders = active.filter(j => j.kind === 'generate' || j.kind === 'rework').map(j => j.job_id);
     if (renders.length) followRenderJobs(renders);
-    const tests = active.filter(j => j.kind === 'workflow_wiring_test').map(j => j.job_id);
-    if (tests.length) followRenderJobs(tests, testBarFrom);
   } catch (e) { /* tried again on the next load */ }
 }
 
@@ -11464,31 +10916,16 @@ function renderBarFrom(jobs) {
   }
 }
 
-// The same bar for a workflow's test video, which has no number.
-function testBarFrom([job]) {
-  const running = job.status === 'queued' || job.status === 'running';
-  const s = job.elapsed_s || 0, subject = job.subject || {};
-  const about = [subject.workflow, subject.title], goTo = subject.filename ? { workflow: subject.filename } : null;
-  if (running) {
-    showJobBar({ id: 'test-bar', state: 'running', title: `Making a test video, ${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`, about, goTo,
-      detail: `${job.comfyui === 'rendering' && job.percent != null ? `This stage ${job.percent}% done. ` : 'Starting. '}You can leave this page.` });
-  } else if (job.status === 'failed') {
-    showJobBar({ id: 'test-bar', state: 'failed', title: 'The test video failed', about, goTo, detail: String(job.error || '').split('\n')[0] });
-  } else {
-    showJobBar({ id: 'test-bar', state: 'done', title: 'Test video ready', about, goTo, detail: 'Watch it, then say if it is good.' });
-  }
-}
-
 // Follows renders started earlier or somewhere else, for the bar only.
 const followedRenders = new Set();
-async function followRenderJobs(ids, show = renderBarFrom) {
+async function followRenderJobs(ids) {
   if (ids.every(id => followedRenders.has(id))) return;
   ids.forEach(id => followedRenders.add(id));
   for (;;) {
     let jobs;
     try { jobs = await Promise.all(ids.map(id => api('GET', `/api/job/${id}`))); }
     catch (e) { await new Promise(r => setTimeout(r, 4000)); continue; }
-    show(jobs);
+    renderBarFrom(jobs);
     if (!jobs.some(j => j.status === 'queued' || j.status === 'running')) break;
     await new Promise(r => setTimeout(r, 3000));
   }

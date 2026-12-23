@@ -12,7 +12,6 @@ import json
 import shutil
 import sys
 import tempfile
-import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -82,35 +81,28 @@ class _Case(unittest.TestCase):
 class ListTest(_Case):
     def test_each_workflow_says_which_pictures_it_takes(self):
         found = {w["id"]: (w["label"], w["slots"], w["weights"]) for w in ds.workflow_choices()}
-        self.assertEqual(found[BUILTIN["t2v"]], ("Text only", [], []))
-        self.assertEqual(found[BUILTIN["i2v"]], ("First picture", ["image"], []))
-        self.assertEqual(found[BUILTIN["fml"]], ("First, middle, last", ["first", "middle", "last"], ["first", "middle", "last"]))
-        self.assertEqual(found[TWO], ("First and last", ["first", "last"], []))
+        self.assertEqual(found[BUILTIN["t2v"]], ("Text to Video", [], []))
+        self.assertEqual(found[BUILTIN["i2v"]], ("Image to Video", ["image"], []))
+        self.assertEqual(found[BUILTIN["fml"]], ("First, Middle, Last Frame", ["first", "middle", "last"], ["first", "middle", "last"]))
+        self.assertEqual(found[TWO], ("First and Last Frame", ["first", "last"], []))
 
-    def test_named_by_the_template_not_by_its_pictures(self):
+    def test_named_as_comfyui_names_it(self):
         titles = {w["id"]: w["title"] for w in ds.workflow_choices()}
-        self.assertEqual([titles[BUILTIN[t]] for t in ("t2v", "i2v", "fml")],
-                         ["LTX-2.3: Text to Video", "LTX-2.3: Image to Video", "LTX-2.3: First Middle Last Frame"])
-        self.assertEqual(titles[TWO], "Two pictures")
+        self.assertEqual((titles[TWO], titles[BUILTIN["i2v"]]), ("Two pictures", "workflow_api_i2v"))
         registry = ds.load_custom_workflows()
-        registry[TWO]["title"] = "LTX-2.3: Image to Video"
+        registry[TWO]["title"] = "Words"
         ds.save_custom_workflows(registry)
-        self.assertEqual(ds.workflow_choice(BUILTIN["i2v"])["title"], "LTX-2.3: Image to Video (built-in)")
+        ds.save_config({"video_model": "LTX-2.3", "video_templates": [TEXT]})
+        self.assertEqual([ds.workflow_choice(x)["title"] for x in (TEXT, TWO)], ["Words", "Words (earlier version)"])
 
-    def test_the_models_name_from_its_file(self):
-        for file, name in (("ltx-2-3-22b-dev_fp8.safetensors", "LTX-2.3"), ("ltx-2-19b-dev.safetensors", "LTX-2"),
-                           ("wan2.2_i2v_14B.safetensors", "WAN-2.2"), ("sub\\hunyuan_video.gguf", "")):
-            (self.dir / TEXT).write_text(json.dumps({"1": {"class_type": "UNETLoader", "inputs": {"unet_name": file}}}), encoding="utf-8")
-            ds._MODEL_NAMES.clear()
-            self.assertEqual(ds.workflow_model_name(TEXT), name)
-
-    def test_removing_one_that_is_needed_is_refused_with_where(self):
-        self.spec(workflow="fml2v", workflow_id=TWO)
-        with self.assertRaisesRegex(ValueError, rf"#{N} in {PROJECT}"):
-            web_ui.h_workflow_files_delete({}, {"filename": TWO})
-        (self.data / "index.json").write_text(json.dumps([{"number": N, "published": True}]), encoding="utf-8")
-        web_ui.h_workflow_files_delete({}, {"filename": TWO})
-        self.assertIsNone(ds.workflow_choice(TWO))
+    def test_only_the_chosen_models_templates_are_offered(self):
+        offered = lambda: [w["id"] for w in ds.workflow_choices() if w["offered"]]
+        self.assertEqual(len(offered()), 5)
+        ds.save_config({"video_model": "LTX-2.3", "video_templates": [TWO]})
+        self.assertEqual(offered(), [TWO])
+        # A video that has another one keeps it, and still renders with it.
+        self.assertEqual(ds.chosen_workflow({"workflow": "fp8_t2v", "workflow_id": TEXT})["id"], TEXT)
+        self.assertEqual(ds._workflow_id_for({}, "fml2v"), TWO)
 
 
 class DefaultTest(_Case):
@@ -145,6 +137,15 @@ class RenderTest(_Case):
         ds.save_custom_workflows(registry)
         self.assertEqual(self.load("fp8_t2v")["path"].name, TEXT)
         self.assertEqual(self.load("fp8_t2v", BUILTIN["t2v"])["path"].name, BUILTIN["t2v"])
+
+    def test_switched_to_script_only_it_renders_and_keeps_its_pictures(self):
+        self.spec(workflow="fp8_t2v", workflow_id=TEXT)
+        for slot in ("first", "middle", "last"):
+            self.picture(slot)
+        with mock.patch.object(ds, "run_render") as render:
+            ds._rework_one(N, False, None, False, None, None)
+        self.assertTrue(render.called)
+        self.assertEqual(len(ds.find_reference_images(N)), 3)
 
     def test_a_removed_one_is_said_and_nothing_else_is_used(self):
         with self.assertRaisesRegex(SystemExit, "no longer in this tool"):
@@ -200,43 +201,6 @@ class FirstAndLastTest(_Case):
         with mock.patch.object(ds, "_creative_completion", side_effect=answers) as call:
             merged, _ = ds._generate_keyframes_content(N, "x", slots=("first", "last"))
         self.assertEqual((call.call_count, merged["fml2v_keyframe_prompts"]), (2, {"first": "a", "last": "b"}))
-
-
-class TestVideoTest(_Case):
-    def run_test(self, **body):
-        with mock.patch.object(web_ui, "_run_workflow_test_render") as render, \
-                mock.patch.object(web_ui, "_check_template_files"):
-            web_ui.h_workflow_files_test({"project": [PROJECT]}, {
-                "project": PROJECT, "type": "fml", "filename": TWO, "wiring": {"image_nodes": {"first": "1", "last": "2"}}, **body})
-            for _ in range(200):
-                if render.called:
-                    break
-                time.sleep(0.01)
-        web_ui._WORKFLOW_TESTS.clear()
-        return render.call_args[0]
-
-    def test_a_real_videos_own_script_and_pictures(self):
-        self.spec(workflow="fml2v")
-        self.picture("first")
-        self.assertEqual(web_ui.h_workflow_test_videos({"project": [PROJECT], "slots": ["first,last"]}, {})["videos"], [])
-        self.picture("last")
-        self.assertEqual(web_ui.h_workflow_test_videos({"project": [PROJECT], "slots": ["first,last"]}, {})["videos"],
-                         [{"number": N, "title": "Duck"}])
-        args = self.run_test(number=N)
-        self.assertEqual(args[4], (SCRIPT, "text"))
-        self.assertEqual(sorted(args[3]), ["first", "last"])
-        # Copies: the test deletes the pictures it was given.
-        ours = {str(p) for p in ds.find_reference_images(N)}
-        self.assertFalse(ours & {str(p) for p in args[3].values()})
-
-    def test_the_script_is_what_is_sent(self):
-        class Sent(Exception):
-            pass
-        with mock.patch.object(gd, "build_prompt", side_effect=Sent) as build, \
-                mock.patch.object(gd, "find_comfyui_base_url", return_value="http://x"):
-            with self.assertRaises(Sent):
-                gd.run_test_render(self.dir / TEXT, {}, None, None, ("my words", "no text"))
-        self.assertEqual(build.call_args[0][2:4], ("my words", "no text"))
 
 
 if __name__ == "__main__":

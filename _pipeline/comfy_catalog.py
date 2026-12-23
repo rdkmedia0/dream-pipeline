@@ -21,6 +21,7 @@ server has no converter (its web page does it), so to_api() does it here,
 with the node types' own declarations as the guide, and refuses when the
 result would not be complete.
 """
+import collections
 import concurrent.futures
 import json
 import re
@@ -114,9 +115,42 @@ def templates(base, force=False):
             out.append({"name": name, "title": t.get("title") or name, "description": t.get("description") or "",
                         "paid": is_paid(t), "models": t.get("models") or [],
                         "size_gb": round((t.get("size") or 0) / 1024 ** 3, 1),
-                        "source": "",
+                        "source": "", "model": _model_tag(t.get("models")),
                         "needs_version": needs if needs and version and version_tuple(needs) > version else None})
-    return _others(base, force) + out
+    others, known = _others(base, force), {t["model"] for t in out if t["model"]}
+    for t in others:
+        t["model"] = model_of(t.pop("files"), t["title"], known)
+    return others + out
+
+
+# Which model a template is for: ComfyUI tags its own ("LTX-2.3"), and the
+# rest are told by the model files they load.
+
+_VERSIONED = re.compile(r"([a-z]+)[-_ ]?v?(\d+(?:[-_.]\d+(?![\db]))*)")
+
+
+def _model_tag(tags):
+    """The most exact of a template's tags: "Wan2.2", not "Wan"."""
+    return next((t for t in tags or [] if re.search(r"\d", t)), (tags or [""])[0])
+
+
+def _model_key(text):
+    """The same for "LTX-2.3" and "ltx-2-3-22b-dev_fp8.safetensors". The
+    number after the version is the model's size, not part of it."""
+    text = re.split(r"[\\/]", str(text).lower())[-1]
+    found = _VERSIONED.match(text)
+    return f"{found[1]} {re.sub('[-_]', '.', found[2])}" if found else re.sub(r"[^a-z0-9]", "", text)
+
+
+def model_of(files, title, known):
+    keys = {_model_key(k): k for k in known}
+
+    def match(text):
+        key = _model_key(text)
+        return keys.get(key) or next((keys[k] for k in sorted(keys, key=len, reverse=True)
+                                      if " " not in k and k and key.startswith(k)), None)
+    hits = collections.Counter(filter(None, map(match, files)))
+    return hits.most_common(1)[0][0] if hits else match(title) or "Other"
 
 
 # The Templates window also shows what add-ons bring, and people keep
@@ -154,10 +188,16 @@ def _others(base, force):
     for (name, title, source), workflow in read_all:
         nodes = list(_all_nodes(workflow)) if workflow else []
         if _makes_our_video(nodes, types):
-            out.append({"name": name, "title": title.replace("_", " "), "description": "", "models": [], "size_gb": 0,
+            out.append({"name": name, "title": title, "description": "", "models": [], "size_gb": 0,
                         "paid": any((types.get(n.get("type")) or {}).get("api_node") for n in nodes),
-                        "source": source, "needs_version": None})
+                        "source": source, "needs_version": None,
+                        "files": [v for n in nodes for v in _saved_values(n) if _is_file(v)]})
     return out
+
+
+def _saved_values(node):
+    saved = node.get("widgets_values")
+    return list(saved.values()) if isinstance(saved, dict) else saved or []
 
 
 def _makes_our_video(nodes, types):

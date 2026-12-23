@@ -35,7 +35,7 @@ creative-backend-gemini cfg-lock-creative-model cfg-spec-trend-mode cfg-spec-tre
 cfg-spec-trend-excerpts-row cfg-vision-backend cfg-vision-model cfg-gemini-vision-model vision-backend-ollama
 vision-backend-gemini vision-backend-gemini-note cfg-kf-backend kf-gemini-model-wrap cfg-gemini-model
 workflow-files-section cfg-reserve-limit cfg-stop-timeout cfg-projects-root""".split()
-ROWS = "comfyui ollama gemini youtube writing vision pictures workflows templates models reserve gpu theme folder".split()
+ROWS = "comfyui ollama gemini youtube writing vision pictures workflows reserve gpu theme folder".split()
 
 CONFIG = {"comfyui_url": "http://gpu:8188", "ollama_url": "http://gpu:11434", "creative_backend": "ollama",
           "creative_model": "qwen3:14b", "vision_backend": "gemini", "vision_model": "", "gemini_vision_model": "g-v",

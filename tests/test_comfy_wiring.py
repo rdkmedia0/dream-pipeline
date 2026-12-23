@@ -6,8 +6,6 @@ Run from the repo root:  python -m unittest discover -s tests
 import json
 import sys
 import tempfile
-import time
-import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -20,7 +18,6 @@ import comfy_wiring as cw  # noqa: E402
 import dream_step as ds  # noqa: E402
 import generate_dream as gd  # noqa: E402
 import web_ui  # noqa: E402
-import workflow_introspect  # noqa: E402
 
 TEXT, INT = ["STRING", {"multiline": True}], ["INT", {}]
 
@@ -131,7 +128,7 @@ class FitTest(unittest.TestCase):
     def test_unnamed_pictures_go_in_order_and_it_says_so(self):
         found = cw.fit(self.pictures("Two", "a", "b"), TYPES)[1]
         self.assertEqual(found["wiring"]["image_nodes"], {"first": "0", "last": "1"})
-        self.assertIn("check the test video", " ".join(found["notes"]))
+        self.assertIn("check the first video", " ".join(found["notes"]))
 
     def test_each_picture_s_weight_is_found(self):
         prompt = {"1": node("LoadImage", "FIRST FRAME", image="a.png"), "2": node("LoadImage", "LAST FRAME", image="a.png"),
@@ -200,73 +197,90 @@ class NoProjectTest(unittest.TestCase):
 
 
 class PickTest(unittest.TestCase):
-    """From Settings: checked, kept, tested, confirmed."""
+    """From Settings: a model is chosen, and its installed templates kept."""
 
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp())
         self.types = json.loads(json.dumps(TYPES))
-        self.needs = {"name": "x_i2v", "paid": False, "pictures": 0, "missing_nodes": [], "models": [], "ready": True}
+        self.config = {"comfyui_url": "http://x"}
+        self.needs = {"paid": False, "pictures": 0, "missing_nodes": [], "models": [], "ready": True}
+        self.missing = {}       # template name -> model files it lacks
+        self.listed = [self.template("x_i2v", "My template")]
+        self.prompt = json.loads(json.dumps(LONG))
+        def needs(base, name, *a, **k):
+            return {"name": name, **json.loads(json.dumps(self.needs)), **(
+                {"ready": False, "models": self.missing[name]} if name in self.missing else {})}
         for target, name, value in (
                 (ds, "WORKFLOWS_DIR", self.dir), (ds, "CUSTOM_WORKFLOWS_PATH", self.dir / "custom_workflows.json"),
-                (ds, "load_config", lambda: {"comfyui_url": "http://x"}), (cc, "needs", lambda *a, **k: json.loads(json.dumps(self.needs))),
+                (ds, "load_config", lambda: self.config), (ds, "save_config", lambda new: self.config.update(new)),
+                (cc, "needs", needs), (cc, "forget", lambda: None),
                 (cc, "node_types", lambda *a, **k: self.types), (cc, "template", lambda *a, **k: {}),
-                (cc, "convert", lambda *a: (json.loads(json.dumps(LONG)), [])),
-                (cc, "templates", lambda *a, **k: [{"name": "x_i2v", "title": "My template", "kind": "video"}])):
+                (cc, "convert", lambda *a: (json.loads(json.dumps(self.prompt)), [])),
+                (cc, "templates", lambda *a, **k: self.listed)):
             patch = mock.patch.object(target, name, value)
             patch.start()
             self.addCleanup(patch.stop)
 
-    def use(self):
-        return web_ui.h_comfy_template_use({}, {"name": "x_i2v"})
+    def template(self, name, title, model="LTX-2.3", source="", paid=False, needs_version=None):
+        return {"name": name, "title": title, "model": model, "source": source, "paid": paid, "needs_version": needs_version}
 
-    def test_missing_models_are_named_and_nothing_is_kept(self):
-        self.needs.update(ready=False, models=[{"name": "big.safetensors", "folder": "vae", "url": None, "there": False}])
-        with mock.patch.dict(LONG["6"]["inputs"], {"text": "big.safetensors"}):
-            out = self.use()
-        self.assertEqual((out["ok"], out["needs"]["models"][0]["name"]), (False, "big.safetensors"))
-        self.assertEqual(list(self.dir.iterdir()), [])
+    def lacks(self, name, *files):
+        self.missing[name] = [{"name": f, "folder": "vae", "url": f"https://x/{f}", "there": False} for f in files]
+        self.prompt["6"]["inputs"]["text"] = files[0]      # used by the prompt
+
+    def choose(self, **more):
+        return web_ui.h_video_model_set({}, {"model": "LTX-2.3", **more})
+
+    def use(self):
+        self.assertTrue(self.choose()["ok"])
+        filename = self.config["video_templates"][0]
+        return {"type": "t2v", "filename": filename, "wiring": ds.load_custom_workflows()[filename]}
+
+    def test_a_model_that_is_not_installed_says_what_to_install_with_links(self):
+        self.lacks("x_i2v", "big.safetensors")
+        out = self.choose()
+        self.assertFalse(out["ok"])
+        row = out["models"][0]["templates"][0]
+        self.assertEqual((row["title"], row["missing"]),
+                         ("My template", [{"name": "big.safetensors", "folder": "vae", "url": "https://x/big.safetensors"}]))
+        self.assertFalse(out["models"][0]["installed"])
+        self.assertEqual((list(self.dir.iterdir()), self.config), ([], {"comfyui_url": "http://x"}))
 
     def test_a_model_for_a_step_that_is_skipped_is_not_needed(self):
         self.needs["models"] = [{"name": "writer.safetensors", "folder": "text_encoders", "url": None, "there": False}]
         self.types["Rewrite"]["input"]["required"]["model"] = [["other.safetensors"], {}]
-        self.assertTrue(self.use()["ok"])
+        self.assertTrue(self.choose()["ok"])
 
-    def test_it_needs_a_test_video_before_it_is_used(self):
+    def test_choosing_a_model_offers_its_templates_and_a_default(self):
         out = self.use()
-        self.assertEqual((out["type"], out["filename"]), ("t2v", "workflow_api_template_x__t2v.json"))
+        self.assertEqual(out["filename"], "workflow_api_template_x__t2v.json")
+        self.assertEqual((self.config["video_model"], self.config["default_workflow_id"]), ("LTX-2.3", out["filename"]))
+        self.assertEqual([w["title"] for w in ds.workflow_choices() if w["offered"]], ["My template"])
         files = web_ui.h_workflow_files_list({}, None)
-        mine = next(w for w in files["workflows"] if w["id"] == out["filename"])
-        self.assertEqual((mine["title"], mine["label"], mine["ready"]), ("My template", "Text only", False))
-        self.assertNotIn(out["filename"], [w["id"] for w in ds.workflow_choices()])
-        with self.assertRaisesRegex(ValueError, "test video"):
-            web_ui.h_workflow_files_default({}, {"filename": out["filename"]})
-        self.assertTrue(web_ui.h_workflow_files_detect({}, {"type": "t2v", "filename": out["filename"]})["confident"])
+        self.assertTrue(next(w for w in files["workflows"] if w["id"] == out["filename"])["ready"])
 
-    def test_a_test_video_shows_in_every_project_until_it_is_answered(self):
-        out, go = self.use(), threading.Event()
-        body = {"type": "t2v", "filename": out["filename"], "wiring": out["wiring"]}
-        def render(test_id, *args):
-            go.wait(5)
-            web_ui._TEST_RENDER_RESULTS[test_id] = {"ok": True}
-        waiting = lambda: web_ui.h_workflow_files_list({}, None)["tests"].get(out["filename"])
-        with mock.patch.object(web_ui, "_run_workflow_test_render", render), \
-                mock.patch.object(web_ui, "_project_from_qs", return_value="Any"):
-            job = web_ui.h_workflow_files_test({}, body)["job_id"]
-            self.assertIn(job, [j["job_id"] for j in web_ui.h_active_jobs({}, None)["jobs"]])
-            self.assertIsNone(waiting()["ok"])
-            go.set()
-            for _ in range(100):
-                if waiting()["ok"]:
-                    break
-                time.sleep(0.02)
-            self.assertEqual((waiting()["ok"], waiting()["type"]), (True, "t2v"))
-        web_ui.h_workflow_files_confirm({}, {**body, "accept": False})
-        self.assertIsNone(waiting())
+    def test_every_installed_template_of_the_model_is_offered(self):
+        self.listed += [self.template("saved/b_c", "b_c", source="Saved in ComfyUI"), self.template("w", "Other", "Wan2.2"),
+                        self.template("p", "Paid", paid=True)]
+        self.use()
+        out = web_ui.h_video_models({}, None)
+        self.assertEqual([m["name"] for m in out["models"]], ["LTX-2.3", "Wan2.2"])
+        self.assertEqual([(t["title"], t["in_use"]) for t in out["models"][0]["templates"]], [("My template", True), ("b_c", True)])
+        self.assertEqual([w["title"] for w in ds.workflow_choices() if w["offered"]], ["b_c", "My template"])
+
+    def test_what_is_missing_is_left_out(self):
+        self.listed += [self.template("saved/b", "Mine", source="Saved in ComfyUI")]
+        self.lacks("x_i2v", "big.safetensors")
+        with mock.patch.object(cc, "absent_files", return_value=[]):
+            self.assertTrue(self.choose()["ok"])
+        self.assertEqual([ds.load_custom_workflows()[f]["template"] for f in self.config["video_templates"]], ["saved/b"])
+
+    def test_a_newer_comfyui_is_asked_for(self):
+        self.listed[0]["needs_version"] = "9.0"
+        self.assertFalse(self.choose()["ok"])
 
     def confirmed(self):
-        out = self.use()
-        web_ui.h_workflow_files_confirm({}, {"accept": True, "type": "t2v", "filename": out["filename"], "wiring": out["wiring"]})
-        return out["filename"]
+        return self.use()["filename"]
 
     def test_confirmed_it_makes_the_videos_that_pick_it(self):
         filename = self.confirmed()
@@ -275,13 +289,14 @@ class PickTest(unittest.TestCase):
             cfg, template = gd.load_workflow_template("fp8_t2v", filename)
         self.assertEqual((cfg["path"], cfg["positive"], template["1"]["class_type"]), (self.dir / filename, "1", "Text"))
 
-    def test_picked_again_the_one_in_use_is_left_alone(self):
+    def test_changed_in_comfyui_the_one_in_use_is_left_alone(self):
         filename = self.confirmed()
-        again = self.use()
-        self.assertNotEqual(again["filename"], filename)
-        self.assertEqual([w["id"] for w in ds.workflow_choices() if not w["builtin"]], [filename])
-        titles = [w["title"] for w in web_ui.h_workflow_files_list({}, None)["workflows"] if not w["builtin"]]
-        self.assertEqual(sorted(titles), ["My template", "My template (2)"])
+        self.choose()
+        self.assertEqual(self.config["video_templates"][0], filename)
+        self.prompt["6"]["inputs"]["text"] = "changed"
+        self.choose()
+        self.assertNotEqual(self.config["video_templates"][0], filename)
+        self.assertTrue(ds.workflow_choice(filename))
 
     def test_picking_it_later_looks_whether_its_models_are_still_there(self):
         filename = self.confirmed()
@@ -297,12 +312,6 @@ class PickTest(unittest.TestCase):
         with mock.patch.object(ds, "project_render_settings", return_value=(512, 896, 24)), \
                 self.assertRaisesRegex(SystemExit, "up to 10 s"):
             gd.load_workflow_template("fp8_t2v", filename)
-
-    def test_both_folders_are_looked_in(self):
-        (self.dir / "workflow_api_mine_i2v.json").write_text("{}", encoding="utf-8")
-        found = workflow_introspect.categorize_workflow_files()["i2v"]
-        self.assertIn("workflow_api_mine_i2v.json", found)
-        self.assertIn("workflow_api_i2v.json", found)
 
 
 if __name__ == "__main__":

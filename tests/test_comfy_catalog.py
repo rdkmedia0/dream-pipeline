@@ -174,7 +174,7 @@ class LibraryTest(unittest.TestCase):
         found = self.library()["templates"]
         self.assertEqual([(t["name"], t["title"], t["source"]) for t in found[:2]],
                          [("saved/mine/old one", "old one", "Saved in ComfyUI"),
-                          ("addon/My-Pack/First Middle_Last", "First Middle Last", "My-Pack")])
+                          ("addon/My-Pack/First Middle_Last", "First Middle_Last", "My-Pack")])
         self.assertEqual((found[0]["paid"], found[1]["paid"]), (True, False))
         self.assertNotIn("sound", [t["title"] for t in found])
         self.assertEqual(found[2]["name"], "video_free")
@@ -194,6 +194,15 @@ class LibraryTest(unittest.TestCase):
         self.assertEqual(set(prompt), {"1", "2", "3"})
         self.server.pages["/templates/api_paid.json"] = flow
         self.assertEqual(cc.needs(self.base, "api_paid")["missing_nodes"], [])
+
+    def test_the_model_a_template_is_for(self):
+        known = {"LTX-2", "LTX-2.3", "Wan2.2", "MiniMax H3", "Wan"}
+        for files, title, model in (
+                (["ltx-2-3-22b-dev_fp8.safetensors", "gemma_3_12B.safetensors"], "x", "LTX-2.3"),
+                (["ltx-2-19b-dev.safetensors"], "x", "LTX-2"), (["sub\\wan2.2_t2v_14B.gguf"], "x", "Wan2.2"),
+                (["minimax_h3_dit.safetensors"], "x", "MiniMax H3"), ([], "LTX2.3 T2V GGUF", "LTX-2.3"), (["a.safetensors"], "b", "Other")):
+            self.assertEqual(cc.model_of(files, title, known), model)
+        self.assertEqual(cc._model_tag(["Wan", "Wan2.2"]), "Wan2.2")
 
     def test_a_name_can_not_leave_its_place(self):
         for name in ("saved/../../x", "addon/a/b/c", "addon/..\\x/y", "a/b", ""):

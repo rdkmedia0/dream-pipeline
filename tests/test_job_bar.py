@@ -41,22 +41,20 @@ class SubjectTest(unittest.TestCase):
 
     def test_a_render_names_its_video_and_workflow(self):
         self.assertEqual(self.job(current_number=7),
-                         {"number": 7, "title": "Seven", "workflow": "LTX-2.3: First Middle Last Frame"})
+                         {"number": 7, "title": "Seven", "workflow": "workflow_api_fml2v"})
         self.assertEqual(self.job(numbers=[7])["title"], "Seven")
 
     def test_nothing_to_name_is_no_error(self):
         self.assertIsNone(self.job())
         self.assertEqual(self.job(current_number=8), {"number": 8, "title": "", "workflow": ""})
-        self.assertIsNone(self.job(kind="workflow_wiring_test", project=None, numbers=None))
-
-    def test_a_job_that_brings_its_own_keeps_it(self):
-        self.assertEqual(self.job(subject={"filename": "x.json"}), {"filename": "x.json"})
+        self.assertIsNone(self.job(project=None, numbers=None))
 
 
 class PageTest(unittest.TestCase):
     def test_the_bar_opens_its_page(self):
         self.assertIn("if (bar.goTo) openJobPage(bar);", PAGE)
-        self.assertIn("goTo = subject.filename ? { workflow: subject.filename } : null", PAGE)
+        # A render always belongs to a video: nothing is called a test (the user, 23 December 2026).
+        self.assertNotIn("test video", PAGE.lower())
 
 
 if __name__ == "__main__":

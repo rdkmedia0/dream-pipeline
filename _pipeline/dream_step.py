@@ -97,6 +97,7 @@ import argparse
 import base64
 import concurrent.futures
 import hashlib
+import collections
 import json
 import os
 import random
@@ -297,8 +298,12 @@ DEFAULT_CONFIG = {
     # 0 turns the reserve off.
     "reserve_limit": 3,
     # The workflow new videos start with (its file name), for projects that
-    # don't choose their own. Empty: the built-in Text only.
+    # don't choose their own. Empty: made from the script alone, as before.
     "default_workflow_id": "",
+    # The model chosen in Settings ("LTX-2.3"), and its templates that are
+    # installed, by the file each is kept in.
+    "video_model": "",
+    "video_templates": [],
     # Render output size/duration lives in per-project CREATIVE.md
     # (Duration:/Resolution: lines, see project_render_settings())
     # since it's genuinely a per-channel decision, not pipeline-wide.
@@ -398,16 +403,11 @@ def workflow_file(filename):
 
 
 def load_custom_workflows():
-    """Registry of confirmed workflow-file wiring, keyed by filename
-    (e.g. "workflow_api_myname_i2v.json") -- see workflow_introspect.py
-    for how each entry's wiring gets detected, and web_ui.py's Settings
-    "Workflow files" section for how an entry gets confirmed via a real
-    test render before ever landing here. Same defensive
-    exists()/try-except read as load_config() -- a missing or partially
-    written file just means "no custom wiring registered yet", not an
-    error. At most one entry per type should have "active": true (the
-    file currently selected for that type); absence of any active entry
-    for a type means "use the built-in default"."""
+    """The workflows kept from ComfyUI's templates, by file name, each with
+    how its script, pictures, size and length are filled in (comfy_wiring.fit),
+    its model and its template. Missing or half written means none yet.
+    "active" is from before v1.17.0: that file makes the videos of its type
+    that name no workflow of their own."""
     path = CUSTOM_WORKFLOWS_PATH if CUSTOM_WORKFLOWS_PATH.exists() else PIPELINE_DIR / "custom_workflows.json"
     if not path.exists():
         return {}
@@ -445,39 +445,14 @@ FRAME_SLOTS = ("first", "middle", "last")
 BUILTIN_WORKFLOW_FILES = {"t2v": "workflow_api_fp8_t2v.json", "i2v": "workflow_api_i2v.json",
                           "fml": "workflow_api_fml2v.json"}
 _SLOTS_OF_TYPE = {"t2v": (), "i2v": ("image",), "fml": FRAME_SLOTS}
-_SLOT_LABELS = {(): "Text only", ("image",): "First picture", ("first", "last"): "First and last",
-                FRAME_SLOTS: "First, middle, last"}
+_SLOT_LABELS = {(): "Text to Video", ("image",): "Image to Video", ("first", "last"): "First and Last Frame",
+                FRAME_SLOTS: "First, Middle, Last Frame"}
 
 
 def workflow_slots(type_, wiring=None):
     """The picture slots of a workflow, in order."""
     nodes = (wiring or {}).get("image_nodes") if type_ == "fml" else None
     return tuple(r for r in FRAME_SLOTS if r in nodes) if nodes else _SLOTS_OF_TYPE[type_]
-
-
-# The rest of a built-in's name, after its model: as ComfyUI names templates.
-_BUILTIN_NAMES = {"t2v": "Text to Video", "i2v": "Image to Video", "fml": "First Middle Last Frame"}
-_MODEL_NAMES = {}   # (file, changed) -> name
-
-
-def workflow_model_name(filename):
-    """The model a workflow loads, short: "LTX-2.3" from the name of its
-    file. "" when that isn't clear."""
-    path = workflow_file(filename)
-    try:
-        key = (str(path), path.stat().st_mtime)
-        if key not in _MODEL_NAMES:
-            nodes = json.loads(path.read_text(encoding="utf-8")).values()
-            files = [n["inputs"][f] for n in nodes for f in ("unet_name", "ckpt_name", "model_name")
-                     if isinstance(n, dict) and isinstance((n.get("inputs") or {}).get(f), str)
-                     and "Upscale" not in n.get("class_type", "")]
-            # The number after the version is the model's size ("22b"), not part of it.
-            found = next((m for f in files if (m := re.match(
-                r"([a-z]+)[-_ ]?v?(\d+(?:[-_.]\d+(?![\db]))?)", re.split(r"[\\/]", f.lower())[-1]))), None)
-            _MODEL_NAMES[key] = f"{found[1].upper()}-{re.sub('[-_]', '.', found[2])}" if found else ""
-        return _MODEL_NAMES[key]
-    except (OSError, ValueError, AttributeError):
-        return ""
 
 
 def slots_label(slots):
@@ -491,28 +466,37 @@ def _describe_workflow(filename, type_, entry=None):
     builtin = filename in BUILTIN_WORKFLOW_FILES.values()
     weights = entry.get("strengths") if entry.get("fit") else FRAME_SLOTS if builtin and type_ == "fml" \
         else entry.get("strength_nodes")
-    name = re.sub(r"^workflow_api_|\.json$", "", filename).replace("_", " ")
-    if builtin:
-        name = ": ".join(filter(None, (workflow_model_name(filename), _BUILTIN_NAMES[type_])))
-    return {"id": filename, "title": name if builtin else entry.get("title") or name, "builtin": builtin,
+    # The name ComfyUI shows. One that isn't from there has only its file's.
+    return {"id": filename, "title": entry.get("title") or filename.removesuffix(".json"), "builtin": builtin,
             "type": type_, "workflow": TYPE_TO_WORKFLOW[type_], "slots": list(slots), "label": slots_label(slots),
             "weights": [s for s in slots if s in (weights or ())], "max_s": comfy_wiring.longest(entry)}
 
 
 def workflow_choices():
-    """Every workflow a video can be made with: the built-in ones, and the
-    ones that passed their test video. Fewest pictures first."""
+    """Every workflow a video can be made with. "offered" are the ones the
+    menus list: the templates of the model chosen in Settings. The rest
+    still make the videos that already have them. Fewest pictures first."""
     out = [_describe_workflow(f, t) for t, f in BUILTIN_WORKFLOW_FILES.items()]
     out += [_describe_workflow(f, e["type"], e) for f, e in load_custom_workflows().items()
             if e.get("type") in TYPE_TO_WORKFLOW and not e.get("untested") and f not in BUILTIN_WORKFLOW_FILES.values()
             and workflow_file(f).exists()]
-    taken = {w["title"] for w in out if not w["builtin"]}
-    for w in out:       # an added template of the same name
-        if w["builtin"] and w["title"] in taken:
-            w["title"] += " (built-in)"
+    offered = offered_workflows()
+    for w in out:
+        w["offered"] = not offered or w["id"] in offered
+    names = collections.Counter(w["title"] for w in out)
+    for w in out:       # changed in ComfyUI since a video was made with it
+        if names[w["title"]] > 1 and not w["offered"]:
+            w["title"] += " (earlier version)"
     order = list(_SLOT_LABELS.values())
     return sorted(out, key=lambda w: (order.index(w["label"]) if w["label"] in order else 9, not w["builtin"],
                                       w["title"].lower()))
+
+
+def offered_workflows():
+    """The files of the chosen model's templates. Empty before a model is
+    chosen: then everything there is can be picked, as before v1.18.0."""
+    known = load_custom_workflows()
+    return {f for f in load_config().get("video_templates") or [] if f in known and workflow_file(f).exists()}
 
 
 def workflow_choice(workflow_id):
@@ -561,24 +545,11 @@ def _workflow_id_for(existing, workflow, workflow_id=None):
     if existing.get("workflow") == workflow:
         return existing.get("workflow_id") or _family_choice(workflow)["id"]
     default = project_default_choice()
-    return default["id"] if default["workflow"] == workflow else _family_choice(workflow)["id"]
-
-
-def workflow_users(workflow_id):
-    """Where a workflow is still needed, in words: as a default, or by a
-    video that isn't on YouTube yet."""
-    out = ["the default in Settings"] if load_config().get("default_workflow_id") == workflow_id else []
-    root = projects_root()
-    for data in sorted(root.glob("*/_data")) if root.is_dir() else []:
-        project = data.parent.name
-        if load_json(data / "video_defaults.json", {}).get("default_workflow_id") == workflow_id:
-            out.append(f"the default of {project}")
-        done = {e.get("number") for e in load_json(data / "index.json", []) if isinstance(e, dict) and e.get("published")}
-        for path in sorted(data.glob("spec_*.json")):
-            number = path.stem[5:]
-            if number.isdigit() and int(number) not in done and load_json(path, {}).get("workflow_id") == workflow_id:
-                out.append(f"#{int(number)} in {project}")
-    return out
+    if default["workflow"] == workflow:
+        return default["id"]
+    offered = offered_workflows()
+    return next((w["id"] for w in workflow_choices() if w["id"] in offered and w["workflow"] == workflow),
+                None) or _family_choice(workflow)["id"]
 
 
 def list_ollama_models(ollama_url=None):
@@ -6364,6 +6335,8 @@ def _rework_one(number, randomize_seeds, type_arg, verbose, cancel_check, keep_r
         ref_images = [single_picture(number)]   # M and L left from 3 pictures aren't used
     if spec.get("workflow") == "fml2v" and frame_slots(spec) != FRAME_SLOTS:
         ref_images = []     # settled by run_render: whichever are there are used, the rest drawn
+    if spec.get("workflow") == "fp8_t2v":
+        ref_images = []     # made from the script alone: its pictures wait for a switch back
     if (len(ref_images) == 1 and spec.get("workflow") == "fml2v"
             and ref_images[0].stem in ("1", "2", "3")
             and all((spec.get("fml2v_keyframe_prompts") or {}).get(r) for r in ("first", "middle", "last"))):

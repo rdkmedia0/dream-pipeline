@@ -336,15 +336,8 @@ def load_workflow_template(workflow_name, workflow_id=None):
         raise SystemExit(f"[generate_dream] unknown workflow '{workflow_name}', "
                           f"choose from {sorted(WORKFLOWS)}")
     workflow_cfg = WORKFLOWS[workflow_name]
-    # A user can point Settings' "Workflow files" section at their own
-    # workflow_api_*.json for this workflow's type instead of the
-    # built-in default -- custom_workflows.json records which file (if
-    # any) is currently "active" for each type, with wiring that was
-    # already detected via workflow_introspect.py and confirmed with a
-    # real test render before being saved there (see web_ui.py). Falls
-    # through to the hardcoded WORKFLOWS entry above when no custom file
-    # is active for this workflow's type, so nothing changes for anyone
-    # who never touches that Settings section.
+    # The workflow the script names; one that names none uses the file once
+    # made active for its type, or the one that came with the tool.
     workflow_type = dream_step.WORKFLOW_TO_TYPE.get(workflow_name)
     if workflow_type:
         active_filename, active_entry = dream_step.active_custom_workflow_for_type(workflow_type)
@@ -1354,58 +1347,6 @@ def run_once(spec, template, workflow_cfg, comfyui_base, comfyui_output_dir, see
             tmp_video_path.unlink(missing_ok=True)
         raise UnusableVideo(f"the finished video can't be used: {e}")
     return tmp_video_path, duration, used_seeds
-
-
-TEST_RENDER_POSITIVE_PROMPT = "a red apple sitting on a plain white table, soft studio lighting"
-TEST_RENDER_NEGATIVE_PROMPT = "blurry, low quality, distorted"
-
-
-def run_test_render(graph_path, wiring, comfyui_output_dir, test_image_paths=None, script=None):
-    """Settings' "Test this wiring?" step (see workflow_introspect.py) --
-    a real, standalone render through ComfyUI using a candidate wiring
-    config that has NOT been added to WORKFLOWS/custom_workflows.json
-    yet, with a fixed placeholder prompt so a human can visually judge
-    whether the detected positive/negative/image nodes actually do what
-    their names suggest before the wiring is trusted. Deliberately
-    bypasses load_workflow_template()/run_once() (which both expect an
-    already-registered workflow name and a real spec) -- this is a
-    one-off probe, not a real render.
-
-    script: (positive, negative) of a real video to try it with instead.
-
-    test_image_paths: None for t2v, a single Path for i2v, or a dict
-    {"first"/"middle"/"last": Path} for fml -- uploaded to ComfyUI under
-    fixed test filenames before the render, matching however "wiring"
-    says the image node(s) are wired.
-
-    Returns (tmp_video_path, used_seeds). Raises on any ComfyUI-side
-    failure (missing node, execution error, timeout) -- callers should
-    show that exception's message directly as the "why it failed"
-    explanation, not swallow it."""
-    template = json.loads(Path(graph_path).read_text(encoding="utf-8"))
-    comfyui_base = find_comfyui_base_url()
-
-    image_filename = None
-    image_filenames = None
-    if test_image_paths is not None:
-        if isinstance(test_image_paths, dict):
-            image_filenames = {}
-            for role, src in test_image_paths.items():
-                dest_name = f"_test_wiring_{role}{Path(src).suffix}"
-                upload_image_to_comfyui(comfyui_base, src, dest_name)
-                image_filenames[role] = dest_name
-        else:
-            dest_name = f"_test_wiring_image{Path(test_image_paths).suffix}"
-            upload_image_to_comfyui(comfyui_base, test_image_paths, dest_name)
-            image_filename = dest_name
-
-    prompt, used_seeds = build_prompt(
-        template, wiring, *(script or (TEST_RENDER_POSITIVE_PROMPT, TEST_RENDER_NEGATIVE_PROMPT)),
-        randomize_seeds=True, image_filename=image_filename, image_filenames=image_filenames)
-    history_entry = run_job(comfyui_base, prompt)
-    video_item = find_output_video(history_entry)
-    tmp_video_path = download_or_locate(comfyui_base, video_item, comfyui_output_dir)
-    return tmp_video_path, used_seeds
 
 
 def main():
