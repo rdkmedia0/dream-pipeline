@@ -1758,7 +1758,7 @@ def _ask_first_frame_prompt(number, workflow, schema_hint, locked_fields):
     a 3-picture Tale's already asks for its three. Not once the picture is
     there, as for three pictures."""
     if workflow == "i2v" and "i2v_generate_image_prompt" not in locked_fields \
-            and len(find_reference_images(number)) != 1:
+            and single_picture(number) is None:
         schema_hint["i2v_generate_image_prompt"] = I2V_PROMPT_HINT
 
 
@@ -2135,7 +2135,7 @@ def write_row_keyframes(number, workflow, fields, verbose=False, text_only=False
     before = load_json(DATA_DIR / f"spec_{number:03d}.json", {})
     if workflow == "i2v":
         saved = {"image": before.get("i2v_generate_image_prompt")}
-        has_pictures = len(find_reference_images(number)) == 1
+        has_pictures = single_picture(number) is not None
     else:
         saved = before.get("fml2v_keyframe_prompts")
         saved = saved if isinstance(saved, dict) else {}
@@ -2236,8 +2236,7 @@ def resolve_slot_image_lenient(number, workflow, slot):
         staged = staged_upload_path(number, "image")
         if staged is not None:
             return staged
-        images = find_reference_images(number)
-        return images[0] if len(images) == 1 else None
+        return single_picture(number)
     stem = {"first": "1", "middle": "2", "last": "3"}.get(slot)
     if stem is None:
         return None
@@ -2636,8 +2635,7 @@ def get_manage_row(number):
         # list still knows what it was called.
         title, premise = entry.get("title", ""), premise or entry.get("premise", "")
 
-    images = find_reference_images(number)
-    single_ok = len(images) == 1
+    single_ok = single_picture(number) is not None
     triple_ok = fml2v_images_satisfied(number)
     # find_reference_images is all-or-nothing between "real rendered
     # Dream folder" and "uploads staging" -- it only ever falls back to
@@ -4323,6 +4321,19 @@ def fml2v_images_satisfied(number):
     return len(images) == 3 and {p.stem for p in images} == {"1", "2", "3"}
 
 
+def single_picture(number):
+    """The picture a 1-picture video starts from, or None. The only picture
+    there is, or F of a numbered set: switched from 3 pictures to 1, a
+    video showed "No picture yet" and choosing a file failed, because its M
+    and L were still in the folder (#166, 23 Dec 2026). Both workflows call
+    their opening picture 1 (IMAGE_SLOT_STEMS)."""
+    images = find_reference_images(number)
+    if len(images) == 1:
+        return images[0]
+    firsts = [p for p in images if p.stem == "1"]
+    return firsts[0] if len(firsts) == 1 else None
+
+
 def _dream_folder_images(number):
     """Every non-internal image file in this number's Dream folder(s) --
     the "has anything been rendered or dropped in here" test that decides
@@ -5751,8 +5762,8 @@ def check_image_prerequisites(number, spec):
             img_path = DREAMS_ROOT / img_path
         if img_path.name and img_path.exists():
             return
-        existing = find_reference_images(number)
-        if len(existing) == 1:
+        existing = single_picture(number)
+        if existing is not None:
             # Auto-repoint rather than refuse -- same reasoning as
             # do_rework's own stale-image_path handling: a human/pipeline
             # replacing the image, or a folder rename on title change,
@@ -5761,7 +5772,7 @@ def check_image_prerequisites(number, spec):
             # refusing here would just report "clicking render does
             # nothing" a second time despite do_rework's own check
             # already handling this.
-            new_rel = rel_path_str(existing[0], DREAMS_ROOT)
+            new_rel = rel_path_str(existing, DREAMS_ROOT)
             spec["image_path"] = new_rel
             spec_path = DATA_DIR / f"spec_{number:03d}.json"
             spec_path.write_text(json.dumps(spec, indent=2), encoding="utf-8")
@@ -6018,8 +6029,9 @@ def backfill_generated_image_path(number, spec):
     after a successful render -- see run_render's call site for why."""
     images = find_reference_images(number)
     spec_path = DATA_DIR / f"spec_{number:03d}.json"
-    if spec.get("workflow") == "i2v" and len(images) == 1:
-        rel = rel_path_str(images[0], DREAMS_ROOT)
+    single = single_picture(number)
+    if spec.get("workflow") == "i2v" and single is not None:
+        rel = rel_path_str(single, DREAMS_ROOT)
         if spec.get("image_path") != rel:
             spec["image_path"] = rel
             spec_path.write_text(json.dumps(spec, indent=2), encoding="utf-8")
@@ -6110,6 +6122,8 @@ def _rework_one(number, randomize_seeds, type_arg, verbose, cancel_check, keep_r
     # for every branch below, not just the 1-of-3 special case.
     migrate_uploaded_images(number, spec)
     ref_images = find_reference_images(number)
+    if spec.get("workflow") == "i2v" and single_picture(number) is not None:
+        ref_images = [single_picture(number)]   # M and L left from 3 pictures aren't used
     if (len(ref_images) == 1 and spec.get("workflow") == "fml2v"
             and ref_images[0].stem in ("1", "2", "3")
             and all((spec.get("fml2v_keyframe_prompts") or {}).get(r) for r in ("first", "middle", "last"))):
@@ -8214,9 +8228,9 @@ def determine_code_owned_spec_fields(number, workflow):
     migrate_uploaded_images(number, existing_spec)
     code_owned = {"workflow": workflow}
     if workflow == "i2v":
-        ref_images = find_reference_images(number)
-        if len(ref_images) == 1:
-            code_owned["image_path"] = rel_path_str(ref_images[0], DREAMS_ROOT)
+        picture = single_picture(number)
+        if picture is not None:
+            code_owned["image_path"] = rel_path_str(picture, DREAMS_ROOT)
     elif workflow == "fml2v" and fml2v_images_satisfied(number):
         # Three real, correctly-named (1/2/3) images being present is
         # already enough for check_image_prerequisites to greenlight

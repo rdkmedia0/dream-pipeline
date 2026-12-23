@@ -255,5 +255,41 @@ class GeminiFirstFrameTest(_FirstFrameCase):
         self.assertIn("a badger", self.calls[0][1][0])
 
 
+class OnePictureFromThree(SlotImageCase):
+    """A 3-picture video switched to 1 picture starts from its F, with M
+    and L still in the folder."""
+
+    def setUp(self):
+        super().setUp()
+        self.rendered_folder()
+
+    def write_spec(self, **fields):
+        self.spec_path.write_text(json.dumps({"number": NUMBER, "title": "The Badger's Yoga", "workflow": "i2v",
+                                              **fields}), encoding="utf-8")
+
+    def test_f_is_the_picture(self):
+        self.write_spec()
+        self.assertEqual(ds.resolve_slot_image_lenient(NUMBER, "i2v", "image"), self.folder / "1.png")
+        row = web_ui.h_manage_rows({"project": [PROJECT], "numbers": [str(NUMBER)]}, None)["rows"][0]
+        self.assertTrue(row["image_status"]["single"])
+
+    def test_a_chosen_file_replaces_f_only(self):
+        self.write_spec()
+        data = self.choose("image")
+        self.assertEqual((self.folder / "1.png").read_bytes(), data)
+        self.assertEqual((self.folder / "2.png").read_bytes(), b"rendered middle")
+
+    def test_a_render_starts_from_f(self):
+        self.write_spec()
+        ds.check_image_prerequisites(NUMBER, json.loads(self.spec_path.read_text(encoding="utf-8")))
+        saved = json.loads(self.spec_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["image_path"], f"{FOLDER}/1.png")
+
+    def test_without_f_there_is_no_picture(self):
+        self.write_spec()
+        (self.folder / "1.png").unlink()
+        self.assertIsNone(ds.single_picture(NUMBER))
+
+
 if __name__ == "__main__":
     unittest.main()
