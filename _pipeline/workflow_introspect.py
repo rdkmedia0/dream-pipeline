@@ -37,9 +37,13 @@ def categorize_workflow_files(pipeline_dir=None):
     of the three substrings lands in "unrecognized" (needs a rename to be
     usable at all); a file matching more than one lands in "ambiguous"
     (its filename doesn't unambiguously declare a single category)."""
-    pipeline_dir = Path(pipeline_dir) if pipeline_dir else PIPELINE_DIR
+    if pipeline_dir:
+        folders = [Path(pipeline_dir)]
+    else:       # the ones that came with the tool, and the added ones
+        import dream_step
+        folders = [PIPELINE_DIR, dream_step.WORKFLOWS_DIR]
     buckets = {"t2v": [], "i2v": [], "fml": [], "unrecognized": [], "ambiguous": []}
-    for path in sorted(pipeline_dir.glob("workflow_api_*.json")):
+    for path in sorted({p.name: p for f in folders for p in f.glob("workflow_api_*.json")}.values()):
         name_lower = path.name.lower()
         matches = [t for t in TYPE_SUBSTRINGS if t in name_lower]
         if len(matches) == 1:

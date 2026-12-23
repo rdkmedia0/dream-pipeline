@@ -645,7 +645,7 @@ def workflow_model_family(workflow_name):
         if workflow_type:
             active_filename, active_entry = dream_step.active_custom_workflow_for_type(workflow_type)
             if active_entry:
-                path = dream_step.PIPELINE_DIR / active_filename
+                path = dream_step.workflow_file(active_filename)
         if not path or not Path(path).exists():
             return None
         graph = json.loads(Path(path).read_text(encoding="utf-8"))

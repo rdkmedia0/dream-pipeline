@@ -11,12 +11,17 @@ ComfyUI on another machine. Nothing here changes anything there.
   GET /models, /models/<folder> the model files it can see
   GET /templates/index.json     the templates, by category
   GET /templates/<name>.json    one template, in the editor's format
+  GET /workflow_templates       the ones that came with an add-on
+  GET /api/workflow_templates/<add-on>/<name>.json
+  GET /userdata?dir=workflows   the workflows saved in ComfyUI
+  GET /userdata/workflows%2F<file>
 
 A template is in the editor's format; a job needs the API format. ComfyUI's
 server has no converter (its web page does it), so to_api() does it here,
 with the node types' own declarations as the guide, and refuses when the
 result would not be complete.
 """
+import concurrent.futures
 import json
 import re
 import threading
@@ -92,35 +97,102 @@ def node_types(base, force=False):
 
 
 def templates(base, force=False):
-    """Every video and picture template, in ComfyUI's own order. A template
-    listed in two categories is given once."""
+    """Every template that makes a video from text or pictures, in ComfyUI's
+    own order. A template listed in two categories is given once."""
     version = version_tuple(about(base, force)["version"])
     out, seen = [], set()
     for category in _cached(base, "/templates/index.json", force):
         for t in category.get("templates") or []:
-            name, kind = t.get("name"), t.get("mediaType")
+            name = t.get("name")
             if not name or name in seen:
                 continue
-            kind = _kind(t, category)
-            if kind is None:
+            if not _is_ours(t, category):
                 continue
             seen.add(name)
             needs = t.get("minComfyUIVersion")
             out.append({"name": name, "title": t.get("title") or name, "description": t.get("description") or "",
-                        "kind": kind, "paid": is_paid(t), "models": t.get("models") or [],
+                        "paid": is_paid(t), "models": t.get("models") or [],
                         "size_gb": round((t.get("size") or 0) / 1024 ** 3, 1),
+                        "source": "",
                         "needs_version": needs if needs and version and version_tuple(needs) > version else None})
+    return _others(base, force) + out
+
+
+# The Templates window also shows what add-ons bring, and people keep
+# workflows of their own. Neither is in the index, so each file is read to
+# see what it makes. Their names here say where they are:
+# "addon/<add-on>/<name>" and "saved/<path>".
+
+def _others(base, force):
+    found = []
+    try:
+        for pack, names in _cached(base, "/workflow_templates", force).items():
+            found += [(f"addon/{pack}/{n}", n, pack) for n in names]
+    except (ComfyError, AttributeError):
+        pass        # an older ComfyUI: it still has its own templates
+    try:
+        for file in _cached(base, "/userdata?dir=workflows&recurse=true", force):
+            if isinstance(file, str) and file.endswith(".json"):
+                file = file.replace("\\", "/")
+                found.append((f"saved/{file[:-5]}", file[:-5].rsplit("/", 1)[-1], "Saved in ComfyUI"))
+    except ComfyError:
+        pass        # none saved yet
+    if not found:
+        return []
+    types = node_types(base, force)
+
+    def read(item):
+        try:
+            workflow = _cached(base, _path(item[0]), force)
+            return item, workflow if isinstance(workflow, dict) and isinstance(workflow.get("nodes"), list) else None
+        except ComfyError:
+            return item, None
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        read_all = list(pool.map(read, sorted(set(found), key=lambda f: (f[2] != "Saved in ComfyUI", f[2].lower(), f[1].lower()))))
+    out = []
+    for (name, title, source), workflow in read_all:
+        nodes = list(_all_nodes(workflow)) if workflow else []
+        if _makes_our_video(nodes, types):
+            out.append({"name": name, "title": title.replace("_", " "), "description": "", "models": [], "size_gb": 0,
+                        "paid": any((types.get(n.get("type")) or {}).get("api_node") for n in nodes),
+                        "source": source, "needs_version": None})
     return out
 
 
-def _kind(t, category):
-    """"video", "image" or None. mediaType is only the thumbnail's (a video
-    template can have a picture there), so the category and outputs go first."""
-    outputs = {o.get("mediaType") for o in (t.get("io") or {}).get("outputs") or []}
-    for kind in ("video", "image"):
-        if category.get("type") == kind or kind in outputs:
-            return kind
-    return None
+def _makes_our_video(nodes, types):
+    """The same choice as _is_ours, from the nodes themselves."""
+    makes = False
+    for n in nodes:
+        info = types.get(n.get("type")) or {}
+        fields = _fields(info)
+        if any(_options(s).get(k) for s in fields.values() if isinstance(s, (list, tuple))
+               for k in ("video_upload", "audio_upload")):
+            return False
+        makes = makes or bool(info.get("output_node")) and (
+            "video" in str(n.get("type")).lower() or any(_kind_of(s) == "VIDEO" for s in fields.values()))
+    return makes
+
+
+def _path(name):
+    where, _, rest = name.partition("/")
+    if ".." in name or "\\" in name:
+        raise ComfyError("No such template.")
+    if where == "addon" and rest.count("/") == 1:
+        return "/api/workflow_templates/" + urllib.parse.quote(rest) + ".json"
+    if where == "saved" and rest:
+        return "/userdata/" + urllib.parse.quote(f"workflows/{rest}.json", safe="")
+    if not re.fullmatch(r"[\w.\-]+", name):
+        raise ComfyError("No such template.")
+    return f"/templates/{urllib.parse.quote(name)}.json"
+
+
+def _is_ours(t, category):
+    """Makes a video, and doesn't start from a video or a sound, which this
+    tool has none of. mediaType on the template is only the thumbnail's, so
+    the category and what goes in and out are what count."""
+    def media(side):
+        return {o.get("mediaType") for o in (t.get("io") or {}).get(side) or []}
+    return (category.get("type") == "video" or "video" in media("outputs")) and not media("inputs") & {"video", "audio"}
 
 
 def is_paid(t):
@@ -130,9 +202,7 @@ def is_paid(t):
 
 
 def template(base, name, force=False):
-    if not re.fullmatch(r"[\w.\-]+", name or ""):
-        raise ComfyError("No such template.")
-    return _cached(base, f"/templates/{urllib.parse.quote(name)}.json", force)
+    return _cached(base, _path(name or ""), force)
 
 
 def models(base, force=False):
@@ -165,6 +235,26 @@ def _all_nodes(workflow):
     yield from walk(workflow.get("nodes"), frozenset())
 
 
+def _page_only(node, types):
+    """A node that only ComfyUI's page knows, so its server never runs it: a
+    note, a primitive, a reroute, a value put down under a name in one place
+    and picked up in another, or a panel that is wired to nothing."""
+    kind = node.get("type") or ""
+    if kind in NOTE_TYPES or kind in ("Reroute", "PrimitiveNode"):
+        return True
+    if kind in types:
+        return False
+    wired = any(i.get("link") is not None for i in node.get("inputs") or []) \
+        or any(o.get("links") for o in node.get("outputs") or [])
+    return not wired or bool(_named_value(node)) or kind.startswith("Reroute")
+
+
+def _named_value(node):
+    """"set" or "get" for the two halves of a value kept under a name."""
+    found = re.search(r"(set|get)node$", (node.get("type") or "").lower())
+    return found.group(1) if found else None
+
+
 def _same_file(a, b):
     return a.replace("\\", "/").rsplit("/", 1)[-1].lower() == b.replace("\\", "/").rsplit("/", 1)[-1].lower()
 
@@ -176,7 +266,7 @@ def needs(base, name, force=False):
     missing_nodes, files, paid, pictures = set(), {}, False, 0
     for n in _all_nodes(workflow):
         kind = n.get("type")
-        if kind in NOTE_TYPES or kind in ("Reroute", "PrimitiveNode"):
+        if _page_only(n, types):
             continue
         if kind not in types:
             missing_nodes.add(kind)
@@ -227,6 +317,8 @@ def _is_widget(spec, made):
     kind = _kind_of(spec)
     if _options(spec).get("forceInput"):
         return False
+    if _options(spec).get("socketless"):
+        return True
     if isinstance(kind, list) or kind in WIDGET_TYPES or _is_dynamic(spec, "DYNAMICCOMBO"):
         return True
     if not isinstance(kind, str) or kind == "*" or kind.startswith("COMFY_"):
@@ -282,10 +374,11 @@ def _flat(fields, values, prefix=""):
 
 
 def _take_control(values, name, spec=()):
-    """A seed is followed by what happens to it after a run: no input."""
-    if values and values[0] in CONTROL_VALUES and (
-            name.rsplit(".", 1)[-1] in SEED_FIELDS or _options(spec).get("control_after_generate")):
-        values.pop(0)
+    """A seed is followed by what happens to it after a run: no input. One
+    that came with a choice has it saved twice."""
+    if name.rsplit(".", 1)[-1] in SEED_FIELDS or _options(spec).get("control_after_generate"):
+        while values and isinstance(values[0], str) and values[0] in CONTROL_VALUES:
+            values.pop(0)
 
 
 def _by_type(fields, values, made, sockets, prefix=""):
@@ -372,12 +465,13 @@ class _Graph:
     """One level: the top, or one use of a subgraph. Node ids inside a
     subgraph get its id in front ("57:28"), as ComfyUI's own export does."""
 
-    def __init__(self, data, graphs, prefix="", parent=None, instance=None):
+    def __init__(self, data, graphs, types, made, prefix="", parent=None, instance=None):
         self.data, self.graphs, self.prefix = data, graphs, prefix
+        self.types, self.made = types, made
         self.parent, self.instance = parent, instance
         self.nodes = {n["id"]: n for n in data.get("nodes") or []}
         self.links = _links(data)
-        self.inner = {n["id"]: _Graph(graphs[n["type"]], graphs, f"{prefix}{n['id']}:", self, n)
+        self.inner = {n["id"]: _Graph(graphs[n["type"]], graphs, types, made, f"{prefix}{n['id']}:", self, n)
                       for n in self.nodes.values() if n.get("type") in graphs}
 
     def source(self, link_id):
@@ -398,28 +492,52 @@ class _Graph:
             return self.source((node.get("inputs") or [{}])[0].get("link"))
         if node.get("mode") == BYPASSED:
             return self._through(node, slot)
+        if node["type"] not in self.types and origin not in self.inner and _page_only(node, self.types):
+            if _named_value(node) == "get":
+                return self._put_down((node.get("widgets_values") or [None])[0])
+            return self.source((node.get("inputs") or [{}])[0].get("link"))
         if origin in self.inner:
             return self.inner[origin].result(slot)
         return ("node", f"{self.prefix}{origin}", slot)
+
+    def _put_down(self, name):
+        """The value kept under this name, here or further out."""
+        for node in self.nodes.values():
+            if _named_value(node) == "set" and (node.get("widgets_values") or [None])[0] == name \
+                    and node.get("mode") != MUTED:
+                return self.source((node.get("inputs") or [{}])[0].get("link"))
+        return self.parent._put_down(name) if self.parent else None
 
     def _outside(self, slot):
         port = (self.data.get("inputs") or [])[slot]
         given = next((i for i in self.instance.get("inputs") or [] if i.get("name") == port.get("name")), None)
         if given is None:
-            return None
+            return self._neighbour(port)
         if given.get("link") is not None:
             return self.parent.source(given["link"])
         if given.get("widget"):
             values = _instance_values(self.instance)
             if given["name"] in values:
                 return ("value", values[given["name"]])
+        return self._neighbour(port)
+
+    def _neighbour(self, port):
+        """Nothing came from outside: the value is the one saved on the first
+        node in here that this input feeds, and holds for the others too."""
+        for node in self.nodes.values():
+            for given in node.get("inputs") or []:
+                if given.get("link") in (port.get("linkIds") or []) and given.get("widget") and node["type"] in self.types:
+                    values = _widget_values(node, self.types[node["type"]], self.made)
+                    if given["name"] in values:
+                        return ("value", values[given["name"]])
         return None
 
     def _through(self, node, slot):
         """A bypassed node hands on its input of the same type."""
         outputs, inputs = node.get("outputs") or [], node.get("inputs") or []
         kind = outputs[slot].get("type") if slot < len(outputs) else None
-        same = [i for i in inputs if i.get("type") == kind and i.get("link") is not None]
+        same = [i for i in inputs if i.get("link") is not None
+                and set(str(i.get("type")).split(",")) & set(str(kind).split(","))]
         if slot < len(inputs) and inputs[slot] in same:
             return self.source(inputs[slot]["link"])
         return self.source(same[0]["link"]) if same else None
@@ -432,13 +550,16 @@ class _Graph:
                 return found
         return None
 
-    def write(self, types, made, out):
+    def write(self, out):
+        types, made = self.types, self.made
         for node in self.nodes.values():
             kind = node["type"]
-            if node.get("mode") in (MUTED, BYPASSED) or kind in NOTE_TYPES or kind in ("Reroute", "PrimitiveNode"):
+            if node.get("mode") in (MUTED, BYPASSED):
                 continue
             if node["id"] in self.inner:
-                self.inner[node["id"]].write(types, made, out)
+                self.inner[node["id"]].write(out)
+                continue
+            if _page_only(node, types):
                 continue
             if kind not in types:
                 raise ComfyError(f"ComfyUI doesn't have {kind}, which this template uses.")
@@ -474,36 +595,77 @@ def _gaps(node, info):
     return gone
 
 
-def to_api(workflow, types):
-    """A template as ComfyUI's API takes it. Raises ComfyError, naming the
-    node, when it would be incomplete or a value can't be right."""
-    graphs = {g["id"]: g for g in (workflow.get("definitions") or {}).get("subgraphs") or []}
-    out, made = {}, made_types(types)
-    _Graph(workflow, graphs).write(types, made, out)
-    for node_id, node in list(out.items()):
-        info, name = types[node["class_type"]], f"{node['_meta']['title']} ({node_id})"
-        gone = _gaps(node, info)
-        # A viewer (compare two pictures) only shows things on ComfyUI's own
-        # page, and what is set in it is never saved.
-        if gone and info.get("output_node") and not info.get("output") and all(
-                _is_widget(spec, made) and _kind_of(spec) not in WIDGET_TYPES for spec in gone.values()):
-            del out[node_id]
+def _is_link(value, nodes):
+    return isinstance(value, list) and len(value) == 2 and str(value[0]) in nodes
+
+
+def _fault(node_id, node, info, nodes):
+    """Why a node can't run, or None. Puts in the file's own name where this
+    ComfyUI has it in another folder."""
+    name, gone = f"{node['_meta']['title']} ({node_id})", _gaps(node, info)
+    if gone:
+        return f"{name} would miss {', '.join(gone)}."
+    for key, spec in _flat(_fields(info), node["inputs"]).items():
+        value = node["inputs"].get(key)
+        if value is None or _is_link(value, nodes):
             continue
-        if gone:
-            raise ComfyError(f"{name} would miss {', '.join(gone)}.")
-        for key, spec in _flat(_fields(info), node["inputs"]).items():
-            value = node["inputs"].get(key)
-            if value is None or (isinstance(value, list) and len(value) == 2 and str(value[0]) in out):
-                continue
-            choices = _choices(spec)
-            if _is_file(value) and value not in choices:
-                # The same file, in a folder of its own on this ComfyUI.
-                node["inputs"][key] = next((c for c in choices if isinstance(c, str) and _same_file(c, value)), value)
-            elif _wrong(spec, value):
-                raise ComfyError(f"{name} can't have {str(value)[:60]!r} as its {key}.")
-    if not any(types[n["class_type"]].get("output_node") for n in out.values()):
+        choices = _choices(spec)
+        if _is_file(value) and value not in choices:
+            node["inputs"][key] = next((c for c in choices if isinstance(c, str) and _same_file(c, value)), value)
+        elif _wrong(spec, value):
+            return f"{name} can't have {str(value)[:60]!r} as its {key}."
+    return None
+
+
+def convert(workflow, types):
+    """(prompt, left out): a template as ComfyUI's API takes it. As ComfyUI
+    does, only what an output needs is run, and an output that can't be
+    complete is left out when another can; those are named in the second.
+    Raises ComfyError when none can, or when only previews would be left."""
+    graphs = {g["id"]: g for g in (workflow.get("definitions") or {}).get("subgraphs") or []}
+    nodes = {}
+    _Graph(workflow, graphs, types, made_types(types)).write(nodes)
+    faults = {i: _fault(i, n, types[n["class_type"]], nodes) for i, n in nodes.items()}
+    keep, left_out, first = set(), [], None
+    outputs = [i for i, n in nodes.items() if types[n["class_type"]].get("output_node")]
+    for output in outputs:
+        needed, todo = set(), [output]
+        while todo:
+            node_id = todo.pop()
+            if node_id not in needed:
+                needed.add(node_id)
+                todo += [str(v[0]) for v in nodes[node_id]["inputs"].values() if _is_link(v, nodes)]
+        # In the file's order, so the same fault is named each time.
+        fault = next((faults[i] for i in nodes if i in needed and faults[i]), None)
+        if fault:
+            saves = _saves(nodes[output]["class_type"])
+            first = fault if first is None or saves else first
+            left_out.append((nodes[output]["_meta"]["title"], saves))
+        else:
+            keep |= needed
+    if not outputs:
         raise ComfyError("This template saves nothing.")
-    return out
+    saved = any(_saves(nodes[i]["class_type"]) for i in outputs if i in keep)
+    if not keep or (not saved and any(saves for _, saves in left_out)):
+        raise ComfyError(first)
+    prompt = {i: n for i, n in nodes.items() if i in keep}
+    for node in prompt.values():
+        for key, value in node["inputs"].items():
+            if isinstance(value, list) and not _is_link(value, nodes):
+                node["inputs"][key] = {"__value__": value}      # or it would be read as a link
+    return prompt, [title for title, _ in left_out]
+
+
+def _saves(kind):
+    return "save" in kind.lower() or "combine" in kind.lower()
+
+
+def copy_prompt(prompt):
+    return json.loads(json.dumps(prompt))
+
+
+def to_api(workflow, types):
+    return convert(workflow, types)[0]
 
 
 def absent_files(api, types):

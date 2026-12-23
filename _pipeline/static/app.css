@@ -2211,6 +2211,15 @@ a.st-file-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 
 .cl-files { list-style: none; margin: 0; padding: 0 0 10px; display: flex; flex-direction: column; gap: 6px; font-size: 13px; }
 .cl-files a { display: inline-block; padding: 4px 6px; }
 .cl-file { overflow-wrap: anywhere; }
+.cl-body button { min-height: 44px; align-self: flex-start; }
+[data-cl-needs] { display: flex; flex-direction: column; gap: 8px; }
+[data-cl-said]:empty { display: none; }
+.cl-install { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px; }
+.cl-install ol { margin: 0; padding-left: 20px; font-size: 14px; display: flex; flex-direction: column; gap: 4px; }
+.cl-install p { margin: 0; }
+.cl-texts { border: 0; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
+.cl-texts label { display: flex; gap: 8px; align-items: flex-start; min-height: 44px; padding: 6px 0; font-size: 14px; overflow-wrap: anywhere; }
+.cl-texts input { flex: none; margin-top: 3px; }
 .cl-files li[data-there="false"] .cl-where { color: color-mix(in srgb, var(--danger) 75%, var(--fg)); }
 .st-themes { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
 .st-themes > button { min-height: 44px; display: flex; align-items: center; justify-content: center; gap: 8px; border-radius: 10px; background: var(--field-bg); }

@@ -1,0 +1,410 @@
+"""
+Finds where a ComfyUI template takes its script, pictures, size, length and
+seed, so that any template can make this tool's videos (F59).
+
+Works on the API format (comfy_catalog.convert) and the node types ComfyUI
+declares, by following the links. No template and no model is named here:
+what can't be found is said, and the human picks the text or tries another.
+"""
+import re
+
+import comfy_catalog as cc
+
+LENGTHS = {"length", "num_frames", "frames", "frames_number", "frame_count", "video_length", "video_frames",
+           "duration", "duration_seconds", "seconds", "video_duration"}
+RATES = {"fps", "frame_rate", "framerate"}
+RATIOS = {"aspect_ratio", "ratio"}
+NUMBERS = {"INT", "FLOAT"}
+MAKES = {"LATENT", "VIDEO", "IMAGE", "CONDITIONING"}
+ROLE_WORDS = (("last", ("last", "end")), ("middle", ("middle", "mid")), ("first", ("first", "start")))
+
+
+def _last(name):
+    return name.rsplit(".", 1)[-1].lower()
+
+
+class _View:
+    """A prompt with its types, and who uses what."""
+
+    def __init__(self, prompt, types):
+        self.prompt, self.types = prompt, types
+        self.users = {}
+        for node_id, node in prompt.items():
+            for field, value in node["inputs"].items():
+                if self.link(value):
+                    self.users.setdefault(str(value[0]), []).append((node_id, field, value[1]))
+
+    def link(self, value):
+        return cc._is_link(value, self.prompt)
+
+    def info(self, node_id):
+        return self.types[self.prompt[node_id]["class_type"]]
+
+    def specs(self, node_id):
+        return cc._flat(cc._fields(self.info(node_id)), self.prompt[node_id]["inputs"])
+
+    def title(self, node_id):
+        return self.prompt[node_id]["_meta"]["title"]
+
+    def makes(self, node_id):
+        return {o for o in self.info(node_id).get("output") or [] if isinstance(o, str)}
+
+
+# --- Choices that are fixed in the template ---------------------------------
+
+def _constant(view, value):
+    """A switch's setting, also when a node of its own holds it."""
+    while view.link(value):
+        inputs = view.prompt[str(value[0])]["inputs"]
+        if set(inputs) != {"value"}:
+            return None
+        value = inputs["value"]
+    return value if isinstance(value, bool) else None
+
+
+def _switches(view):
+    return [i for i, n in view.prompt.items() if {"switch", "on_true", "on_false"} <= set(n["inputs"])]
+
+
+def _distance(view, value, target, seen=frozenset()):
+    """Steps from an input back to a node, or None."""
+    if not view.link(value):
+        return None
+    node_id = str(value[0])
+    if node_id == target:
+        return 0
+    if node_id in seen:
+        return None
+    ways = [_distance(view, v, target, seen | {node_id}) for v in view.prompt[node_id]["inputs"].values()]
+    ways = [w for w in ways if w is not None]
+    return min(ways) + 1 if ways else None
+
+
+def _fold(prompt, types, script=None):
+    """Takes switches out, as ComfyUI would only run the side they point to.
+    Where the script can go straight on or through a step that rewrites it,
+    it goes straight on: this tool's scripts are used word for word."""
+    while True:
+        view = _View(prompt, types)
+        for node_id in _switches(view):
+            inputs = prompt[node_id]["inputs"]
+            side = _constant(view, inputs["switch"])
+            sources = [str(inputs[k][0]) for k in ("on_true", "on_false") if view.link(inputs[k])]
+            if not script and any("STRING" in view.makes(s) for s in sources):
+                continue        # settled once it is known which text is the script
+            if script:
+                yes, no = (_distance(view, inputs[k], script) for k in ("on_true", "on_false"))
+                if yes is not None and no is not None and yes != no:
+                    side = yes < no
+            if side is None:
+                continue
+            value = inputs["on_true" if side else "on_false"]
+            for user, field, _ in view.users.get(node_id, []):
+                prompt[user]["inputs"][field] = value
+            del prompt[node_id]
+            break
+        else:
+            return _used(prompt, types)
+
+
+def _used(prompt, types):
+    keep = set()
+    todo = [i for i, n in prompt.items() if types[n["class_type"]].get("output_node")]
+    while todo:
+        node_id = todo.pop()
+        if node_id not in keep:
+            keep.add(node_id)
+            todo += [str(v[0]) for v in prompt[node_id]["inputs"].values() if cc._is_link(v, prompt)]
+    return {i: n for i, n in prompt.items() if i in keep}
+
+
+# --- The script -------------------------------------------------------------
+
+def _roles(view, node_id):
+    """The names of the inputs a node's value ends up in, up to the step
+    that makes the picture."""
+    names, todo, seen = set(), [node_id], set()
+    while todo:
+        current = todo.pop()
+        for user, field, _ in view.users.get(current, []):
+            if (user, field) in seen:
+                continue
+            seen.add((user, field))
+            names.add(_last(field))
+            if _last(field) not in ("positive", "negative") and view.makes(user) <= {"STRING", "CONDITIONING", "*"}:
+                todo.append(user)
+    return names
+
+
+def _texts(view):
+    """Every text typed into the template that could be the script, each
+    with whether it is what to avoid."""
+    out = []
+    for node_id, node in view.prompt.items():
+        for field, spec in view.specs(node_id).items():
+            value = node["inputs"].get(field)
+            if cc._kind_of(spec) != "STRING" or not isinstance(value, str) or view.link(value):
+                continue
+            name, own_text = _last(field), bool(cc._options(spec).get("multiline"))
+            holder = set(node["inputs"]) == {"value"} and view.makes(node_id) == {"STRING"}
+            if not own_text and not holder and name not in ("prompt", "text"):
+                continue
+            if "system" in name or "expression" in name or cc._is_file(value):
+                continue
+            roles = _roles(view, node_id)
+            label = f"{view.title(node_id)} {name}".lower()
+            avoid = "negative" in label or "negative" in roles and "positive" not in roles \
+                or any(r.startswith("negative") for r in roles) and "positive" not in roles and "prompt" not in roles
+            strong = ("positive" in roles) + ("prompt" in label) + (name == "prompt" or "prompt" in roles)
+            out.append({"node": node_id, "field": field, "title": view.title(node_id), "text": value,
+                        "avoid": bool(avoid), "strong": strong})
+    return out
+
+
+def _pick(texts):
+    if len(texts) == 1:
+        return texts[0]
+    best = max((t["strong"] for t in texts), default=0)
+    top = [t for t in texts if t["strong"] == best]
+    return top[0] if len(top) == 1 and best else None
+
+
+# --- Numbers ----------------------------------------------------------------
+
+def _knobs(view, node_id, field, seen=None):
+    """The places where a number is set, followed back through nodes that
+    only calculate. "picture" when it is read from a picture. Where another
+    kind of node works it out (from a list of shapes), the number is set
+    where that comes in, and the node is no longer used."""
+    seen = set() if seen is None else seen
+    value = view.prompt[node_id]["inputs"].get(field)
+    if (node_id, field) in seen or value is None:
+        return []
+    seen.add((node_id, field))
+    if not view.link(value):
+        return [(node_id, field)] if isinstance(value, (int, float)) and not isinstance(value, bool) else []
+    source = str(value[0])
+    specs = view.specs(source)
+    kinds = {cc._kind_of(s) if isinstance(cc._kind_of(s), str) else "COMBO" for k, s in specs.items()
+             if k in view.prompt[source]["inputs"]}
+    if kinds & {"IMAGE", "VIDEO", "LATENT", "MASK"}:
+        return ["picture"]
+    if "COMBO" in kinds:
+        return [(node_id, field)]
+    out = []
+    for name, inner in view.prompt[source]["inputs"].items():
+        kind = cc._kind_of(specs.get(name))
+        number = isinstance(inner, (int, float)) and not isinstance(inner, bool)
+        if view.link(inner) or number or kind in NUMBERS:
+            out += [k for k in _knobs(view, source, name, seen) if k not in out]
+    return out
+
+
+def _limits(view, node_id, field):
+    spec = view.specs(node_id).get(field) or []
+    options, choices = cc._options(spec) if spec else {}, cc._choices(spec) if spec else []
+    out = {"node": node_id, "field": field, "whole": cc._kind_of(spec) != "FLOAT"}
+    if choices:
+        out["choices"] = choices
+    else:
+        out.update({k: options[k] for k in ("min", "max", "step") if isinstance(options.get(k), (int, float))
+                    and abs(options[k]) < 10 ** 12})      # a plain number's limit is no limit
+    return out
+
+
+def _named(view, names, makers=True):
+    return [(i, f) for i, n in view.prompt.items() for f in n["inputs"]
+            if _last(f) in names and (not makers or view.makes(i) & MAKES)]
+
+
+def _size(view, notes):
+    found = {}
+    for name in ("width", "height"):
+        knobs = []
+        for node_id, field in _named(view, {name}, makers=False):
+            # A step that resizes a picture counts too: the video follows it.
+            if not any(o in MAKES or o.startswith("COMFY_MATCHTYPE") for o in view.makes(node_id)):
+                continue
+            knobs += [k for k in _knobs(view, node_id, field) if k not in knobs]
+        found[name] = knobs
+    size = {name: [_limits(view, *k) for k in knobs if k != "picture"] for name, knobs in found.items()}
+    if not all(size.values()):
+        if "picture" in found["width"] + found["height"]:
+            notes.append("The video takes the shape of the picture.")
+        return {}
+    return size
+
+
+def _length(view, notes):
+    rates = []
+    for node_id, field in _named(view, RATES, makers=False):
+        rates += [k for k in _knobs(view, node_id, field) if k != "picture" and k not in rates]
+    fps = next((view.prompt[n]["inputs"][f] for n, f in rates
+                if isinstance(view.prompt[n]["inputs"][f], (int, float))), None)
+    out = []
+    for node_id, field in _named(view, LENGTHS):
+        if view.makes(node_id) <= {"IMAGE"} and not view.info(node_id).get("api_node"):
+            continue
+        knobs = [k for k in _knobs(view, node_id, field) if k != "picture" and k not in rates]
+        spec = view.specs(node_id).get(field)
+        if not knobs and spec and cc._choices(spec):        # "5", "10": a list to choose from
+            knobs = [(node_id, field)]
+        # Calculated from several numbers: the one called a length, else unknown.
+        if len(knobs) > 1:
+            knobs = [k for k in knobs if any(w in f"{view.title(k[0])} {k[1]}".lower() for w in ("duration", "second", "length", "frames"))]
+        if len(knobs) != 1:
+            continue
+        knob = knobs[0]
+        label = f"{view.title(knob[0])} {_last(knob[1])}".lower()
+        own = view.prompt[knob[0]]["inputs"][knob[1]]
+        seconds = "duration" in label or "second" in label or _last(field) in ("duration", "seconds", "duration_seconds") \
+            or (knob != (node_id, field) and isinstance(own, (int, float)) and own <= 60)
+        if "frame" in _last(knob[1]):
+            seconds = False
+        entry = {**_limits(view, *knob), "unit": "seconds" if seconds else "frames"}
+        if not seconds:
+            # The model's own steps (8n+1) are declared where the number is used.
+            entry.update({k: v for k, v in _limits(view, node_id, field).items() if k in ("min", "max", "step")})
+            entry["fps"] = fps or 24
+        if entry not in out:
+            out.append(entry)
+    return out
+
+
+def longest(wiring):
+    """The most seconds a template can make, or None when it sets no limit."""
+    most = []
+    for knob in wiring.get("lengths") or []:
+        top = max((_number(c) for c in knob["choices"] if _number(c) is not None), default=None) \
+            if knob.get("choices") else knob.get("max")
+        if top is not None:
+            most.append(top if knob["unit"] == "seconds" else top / knob["fps"])
+    return min(most) if most else None
+
+
+# --- Everything together ----------------------------------------------------
+
+def _pictures(view, notes):
+    loads = []
+    for node_id in view.prompt:
+        for field, spec in view.specs(node_id).items():
+            options = cc._options(spec) if isinstance(spec, (list, tuple)) else {}
+            if options.get("video_upload") or options.get("audio_upload") or options.get("file_upload"):
+                what = "a sound" if options.get("audio_upload") else "a video"
+                raise cc.ComfyError(f"It works from {what}, which this tool doesn't have.")
+            if options.get("image_upload") and view.makes(node_id) & {"IMAGE"}:
+                loads.append((node_id, field))
+    if len(loads) > 3:
+        raise cc.ComfyError(f"It takes {len(loads)} pictures. This tool has up to 3.")
+    if len(loads) < 2:
+        return loads, None
+    roles = {}
+    for node_id, field in loads:
+        near = {view.title(node_id).lower()} | {_last(f) for _, f, _ in view.users.get(node_id, [])}
+        words = set(re.findall(r"[a-z]+", " ".join(near)))
+        role = next((r for r, names in ROLE_WORDS if words & set(names)), None)
+        if role and role not in roles:
+            roles[role] = (node_id, field)
+    if len(roles) == len(loads) and "middle" not in roles or set(roles) == {"first", "middle", "last"}:
+        return loads, roles
+    notes.append("It doesn't say which picture is which. They are used in its own order: check the test video.")
+    order = ("first", "last") if len(loads) == 2 else ("first", "middle", "last")
+    return loads, dict(zip(order, loads))
+
+
+def fit(prompt, types, script=None):
+    """(prompt, result): the prompt with its switches settled, and how to
+    fill it in. result: kind (t2v, i2v or fml), wiring, notes for the human,
+    and texts to choose from when it isn't clear which is the script; wiring
+    is None then. script is that choice, as "node|field"."""
+    prompt = _fold(_used(cc.copy_prompt(prompt), types), types)
+    view, notes = _View(prompt, types), []
+    if not any(view.makes(i) & {"VIDEO"} or "video" in n["class_type"].lower() or "video" in " ".join(n["inputs"]).lower()
+               for i, n in prompt.items()):
+        raise cc.ComfyError("It doesn't make a video.")
+    loads, roles = _pictures(view, notes)
+    texts = _texts(view)
+    wanted = [t for t in texts if not t["avoid"]]
+    chosen = next((t for t in texts if f"{t['node']}|{t['field']}" == script), None) if script else _pick(wanted)
+    kind = {0: "t2v", 1: "i2v"}.get(len(loads), "fml")
+    if not wanted:
+        raise cc.ComfyError("It takes no script.")
+    if chosen is None:
+        return prompt, {"kind": kind, "wiring": None, "notes": notes, "texts": [
+            {"id": f"{t['node']}|{t['field']}", "title": t["title"], "text": t["text"][:160]} for t in wanted]}
+
+    prompt = _fold(prompt, types, chosen["node"])
+    view = _View(prompt, types)
+    if any(_rewrites(view, i, chosen["node"]) for i in prompt):
+        notes.append("It rewrites the script before using it.")
+    avoid = [t for t in texts if t["avoid"] and t is not chosen and t["node"] in prompt]
+    wiring = {"positive": chosen["node"], "positive_field": chosen["field"],
+              "negative": avoid[0]["node"] if len(avoid) == 1 else None,
+              "negative_field": avoid[0]["field"] if len(avoid) == 1 else None,
+              "seeds": [], "seed_fields": {}, "fit": True}
+    for node_id, node in prompt.items():
+        for field, value in node["inputs"].items():
+            if _last(field) in cc.SEED_FIELDS and isinstance(value, int) and not isinstance(value, bool) \
+                    and node_id not in wiring["seed_fields"]:
+                wiring["seeds"].append(node_id)
+                wiring["seed_fields"][node_id] = {**_limits(view, node_id, field)}
+    if roles:
+        wiring["image_nodes"] = {role: n for role, (n, _) in roles.items()}
+        wiring["image_field"] = loads[0][1]
+        if "middle" not in roles:
+            notes.append("It takes the first and last picture. The middle one isn't used.")
+    elif loads:
+        wiring["image_node"], wiring["image_field"] = loads[0]
+    wiring["size"] = _size(view, notes)
+    wiring["ratios"] = [_limits(view, i, f) for i, f in _named(view, RATIOS, makers=False)
+                        if cc._choices(view.specs(i).get(f) or [])]
+    if not wiring["size"] and not wiring["ratios"] and not loads:
+        notes.append("Its size can't be set from here.")
+    wiring["lengths"] = _length(view, notes)
+    if not wiring["lengths"]:
+        notes.append("Its length can't be set from here.")
+    return prompt, {"kind": kind, "wiring": wiring, "notes": notes, "texts": []}
+
+
+def _rewrites(view, node_id, script):
+    inputs = view.prompt[node_id]["inputs"]
+    return "STRING" in view.makes(node_id) and any(_last(f) in ("max_length", "max_tokens", "max_new_tokens") for f in inputs) \
+        and any(_distance(view, v, script) is not None for v in inputs.values())
+
+
+# --- Filling it in ----------------------------------------------------------
+
+def _number(text):
+    found = re.match(r"\s*(\d+(?:\.\d+)?)\s*(s|sec|seconds)?\s*$", str(text))
+    return float(found.group(1)) if found else None
+
+
+def _set(prompt, knob, value):
+    """The nearest value an input accepts."""
+    if knob.get("choices"):
+        known = [(abs(_number(c) - value), i, c) for i, c in enumerate(knob["choices"]) if _number(c) is not None]
+        if known:
+            prompt[knob["node"]]["inputs"][knob["field"]] = min(known)[2]
+        return
+    low, step = knob.get("min", 0), knob.get("step") or (1 if knob.get("whole") else 0)
+    if step:
+        value = low + round((value - low) / step) * step
+    value = max(low, min(value, knob.get("max", value)))
+    prompt[knob["node"]]["inputs"][knob["field"]] = int(round(value)) if knob.get("whole") else float(value)
+
+
+def apply(prompt, wiring, width, height, seconds):
+    """Writes this project's size and length into a template."""
+    for name, value in (("width", width), ("height", height)):
+        for knob in (wiring.get("size") or {}).get(name) or []:
+            _set(prompt, knob, value)
+    for knob in wiring.get("ratios") or []:
+        shapes = []
+        for choice in knob["choices"]:
+            found = re.match(r"\s*(\d+)\s*[:x]\s*(\d+)", str(choice))
+            if found and int(found.group(2)):
+                shapes.append((abs(int(found.group(1)) / int(found.group(2)) - width / height), str(choice), choice))
+        if shapes:
+            prompt[knob["node"]]["inputs"][knob["field"]] = min(shapes)[2]
+    for knob in wiring.get("lengths") or []:
+        _set(prompt, knob, seconds if knob["unit"] == "seconds" else seconds * knob["fps"])

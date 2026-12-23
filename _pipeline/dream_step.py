@@ -381,7 +381,17 @@ def reset_config_to_defaults():
     return dict(DEFAULT_CONFIG)
 
 
-CUSTOM_WORKFLOWS_PATH = PIPELINE_DIR / "custom_workflows.json"
+# Beside config.json, so they outlive an update: in the Docker image the
+# pipeline's own folder is replaced each time. Files added before v1.16.0
+# are still found there.
+WORKFLOWS_DIR = CONFIG_PATH.parent
+CUSTOM_WORKFLOWS_PATH = WORKFLOWS_DIR / "custom_workflows.json"
+
+
+def workflow_file(filename):
+    """Where a workflow file is: an added one, or one that came with the tool."""
+    added = WORKFLOWS_DIR / filename
+    return added if added.exists() else PIPELINE_DIR / filename
 
 
 def load_custom_workflows():
@@ -395,10 +405,11 @@ def load_custom_workflows():
     error. At most one entry per type should have "active": true (the
     file currently selected for that type); absence of any active entry
     for a type means "use the built-in default"."""
-    if not CUSTOM_WORKFLOWS_PATH.exists():
+    path = CUSTOM_WORKFLOWS_PATH if CUSTOM_WORKFLOWS_PATH.exists() else PIPELINE_DIR / "custom_workflows.json"
+    if not path.exists():
         return {}
     try:
-        return json.loads(CUSTOM_WORKFLOWS_PATH.read_text(encoding="utf-8"))
+        return json.loads(path.read_text(encoding="utf-8"))
     except Exception:
         return {}
 
@@ -1314,6 +1325,8 @@ def creative_guidance_pointer():
     truncation point, now that the file is creative-style-only and much
     smaller -- hard-truncating to a low number would silently drop most
     of a channel's own guidance once its CREATIVE.md grows past that."""
+    if DATA_DIR is None:        # Settings, opened before any project
+        return None
     path = DATA_DIR / "CREATIVE.md"
     if not path.exists():
         return None

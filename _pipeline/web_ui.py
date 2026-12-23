@@ -2459,8 +2459,9 @@ def h_workflow_files_list(qs, body):
     buckets = workflow_introspect.categorize_workflow_files()
     registry = ds.load_custom_workflows()
     active = {t: ds.active_custom_workflow_for_type(t)[0] for t in ("t2v", "i2v", "fml")}
-    confirmed = {fn: entry.get("type") for fn, entry in registry.items()}
-    return {"buckets": buckets, "active": active, "confirmed": confirmed,
+    confirmed = {fn: entry.get("type") for fn, entry in registry.items() if not entry.get("untested")}
+    titles = {fn: entry["title"] for fn, entry in registry.items() if entry.get("title")}
+    return {"buckets": buckets, "active": active, "confirmed": confirmed, "titles": titles,
             "builtin": BUILTIN_WORKFLOW_FILES, "system": sorted(SYSTEM_WORKFLOW_FILES)}
 
 
@@ -2470,7 +2471,7 @@ def _workflow_file_path(filename):
     # directly inside _pipeline/, never an arbitrary path from the client.
     if not filename or "/" in filename or "\\" in filename or ".." in filename:
         raise ValueError(f"invalid workflow filename: {filename!r}")
-    path = ds.PIPELINE_DIR / filename
+    path = ds.workflow_file(filename)
     if not path.exists():
         raise ValueError(f"{filename} not found in the pipeline folder")
     return path
@@ -2507,7 +2508,7 @@ def h_workflow_files_upload(qs, body):
         json.loads(content)
     except Exception as e:
         raise ValueError(f"not valid JSON: {e}")
-    (ds.PIPELINE_DIR / filename).write_text(content, encoding="utf-8")
+    (ds.WORKFLOWS_DIR / filename).write_text(content, encoding="utf-8")
     return {"ok": True, "filename": filename}
 
 
@@ -2537,6 +2538,10 @@ def h_workflow_files_detect(qs, body):
     if type_ not in ("t2v", "i2v", "fml"):
         raise ValueError("type must be t2v/i2v/fml")
     path = _workflow_file_path(body.get("filename"))
+    entry = ds.load_custom_workflows().get(body.get("filename")) or {}
+    if entry.get("fit"):        # a ComfyUI template: worked out when it was picked
+        return {"confident": True, "wiring": {k: v for k, v in entry.items() if k not in ("type", "active", "untested")},
+                "explanation": ""}
     comfyui_url = ds.load_config()["comfyui_url"]
     return workflow_introspect.detect_workflow_wiring(path, type_, comfyui_url)
 
@@ -2558,9 +2563,41 @@ def h_comfy_library(qs, body):
     return out
 
 
-def h_comfy_template(qs, body):
-    """What one template still needs, and whether this tool can run it."""
+def _template_state(base, name, script=None, fresh=False):
+    """(what a template needs, its prompt, how it is filled in). The last
+    two are None when it can't be used, with the reason in "problem"."""
     import comfy_catalog as cc
+    import comfy_wiring as cw
+    out = {**cc.needs(base, name, fresh), "problem": None, "left_out": []}
+    if out["missing_nodes"]:
+        return out, None, None
+    types, found = cc.node_types(base), None
+    try:
+        prompt, out["left_out"] = cc.convert(cc.template(base, name), types)
+        try:
+            prompt, found = cw.fit(prompt, types, script)
+        except cc.ComfyError as e:
+            out["problem"] = str(e)
+    except cc.ComfyError as e:
+        out["problem"] = str(e)
+        return out, None, None
+    # Only what is used counts: a template can name a model for a step that
+    # is switched off, and can use one it doesn't name.
+    used = {str(v).replace("\\", "/").rsplit("/", 1)[-1].lower() for n in prompt.values() for v in n["inputs"].values()}
+    if found:
+        out["models"] = [m for m in out["models"] if m["there"] or m["name"].lower() in used]
+    named = {m["name"].lower() for m in out["models"]}
+    out["models"] += [{"name": f, "folder": "", "url": None, "there": False} for f in cc.absent_files(prompt, types)
+                      if f.replace("\\", "/").rsplit("/", 1)[-1].lower() not in named]
+    out["ready"] = all(m["there"] for m in out["models"])
+    return out, prompt, found
+
+
+def h_comfy_template(qs, body):
+    """What one template still needs, and whether this tool can use it.
+    fresh=1 looks at ComfyUI's models again, after installing some."""
+    import comfy_catalog as cc
+    import comfy_wiring as cw
     base, name = ds.load_config()["comfyui_url"], qs.get("name", [""])[0]
     if qs.get("raw", [""])[0] == "1":
         # What ComfyUI gave, to see why a template is refused.
@@ -2568,19 +2605,54 @@ def h_comfy_template(qs, body):
         graphs = [workflow] + ((workflow.get("definitions") or {}).get("subgraphs") or [])
         used = {n.get("type") for g in graphs for n in g.get("nodes") or []}
         return {"template": workflow, "types": {k: v for k, v in types.items() if k in used}}
-    out = cc.needs(base, name)
-    out["problem"] = None
-    if not out["missing_nodes"]:
-        try:
-            types = cc.node_types(base)
-            named = {m["name"].lower() for m in out["models"]}
-            for file in cc.absent_files(cc.to_api(cc.template(base, name), types), types):
-                if file.replace("\\", "/").rsplit("/", 1)[-1].lower() not in named:
-                    out["models"].append({"name": file, "folder": "", "url": None, "there": False})
-                    out["ready"] = False
-        except cc.ComfyError as e:
-            out["problem"] = str(e)
+    out, _, found = _template_state(base, name, fresh=qs.get("fresh", [""])[0] == "1")
+    if found:
+        most = cw.longest(found["wiring"]) if found["wiring"] else None
+        out.update(kind=found["kind"], notes=found["notes"], texts=found["texts"],
+                   longest=most if most is not None and most < 60 else None)
     return out
+
+
+def h_comfy_template_use(qs, body):
+    """Picks a template for this tool's videos: looks again whether all it
+    needs is there, then keeps it as a workflow that still needs its test
+    video. Body: {name, script} - script only when it had to be asked."""
+    import comfy_catalog as cc
+    base, name = ds.load_config()["comfyui_url"], (body.get("name") or "").strip()
+    out, prompt, found = _template_state(base, name, body.get("script") or None, fresh=True)
+    if out["missing_nodes"] or not out["ready"]:
+        return {"ok": False, "needs": out}
+    if out["problem"]:
+        raise ValueError(out["problem"])
+    if out["paid"]:
+        raise ValueError("Paid templates need a Comfy key, and this tool can't send one yet.")
+    if found["wiring"] is None:
+        raise ValueError("Choose which text is the script.")
+    title = next((t["title"] for t in cc.templates(base) if t["name"] == name), name)
+    kind, wiring = found["kind"], {**found["wiring"], "title": title, "notes": found["notes"]}
+    # Not the template's own name alone: it can hold another kind's letters.
+    stem = f"workflow_api_template_{re.sub('(?i)t2v|i2v|fml', '', re.sub(r'[^A-Za-z0-9.-]+', '_', name)).replace('..', '.')}_{kind}"
+    registry, filename = ds.load_custom_workflows(), f"{stem}.json"
+    # Picked again: the one in use stays as it is until this one's test
+    # video is confirmed.
+    if (registry.get(filename) or {}).get("active"):
+        filename = f"{stem}_2.json"
+    (ds.WORKFLOWS_DIR / filename).write_text(json.dumps(prompt, indent=1), encoding="utf-8")
+    registry[filename] = {"type": kind, "active": False, "untested": True, **wiring}
+    ds.save_custom_workflows(registry)
+    return {"ok": True, "type": kind, "filename": filename, "wiring": wiring}
+
+
+def _check_template_files(filename, title):
+    """A confirmed template is picked again: its models can be gone since."""
+    import comfy_catalog as cc
+    base = ds.load_config()["comfyui_url"]
+    cc.forget()
+    types = cc.node_types(base)
+    prompt = json.loads(_workflow_file_path(filename).read_text(encoding="utf-8"))
+    gone = sorted({n["class_type"] for n in prompt.values()} - set(types)) or cc.absent_files(prompt, types)
+    if gone:
+        raise ValueError(f"{title} can't be used: ComfyUI no longer has {', '.join(gone)}.")
 
 
 def _decode_test_image(data_base64, suffix=".png"):
@@ -2632,6 +2704,8 @@ def h_workflow_files_test(qs, body):
     type_ = body.get("type")
     if type_ not in ("t2v", "i2v", "fml"):
         raise ValueError("type must be t2v/i2v/fml")
+    if body.get("project"):     # tested at this project's size and length
+        _project_from_body(body)
     graph_path = _workflow_file_path(body.get("filename"))
     wiring = body.get("wiring")
     if not isinstance(wiring, dict):
@@ -2645,10 +2719,11 @@ def h_workflow_files_test(qs, body):
         test_image_paths = _decode_test_image(data)
     elif type_ == "fml":
         images = body.get("test_images_base64") or {}
-        missing = [r for r in ("first", "middle", "last") if not images.get(r)]
+        roles = [r for r in ("first", "middle", "last") if r in (wiring.get("image_nodes") or {})]
+        missing = [r for r in roles if not images.get(r)]
         if missing:
             raise ValueError(f"fml test render needs test images for: {missing}")
-        test_image_paths = {r: _decode_test_image(images[r]) for r in ("first", "middle", "last")}
+        test_image_paths = {r: _decode_test_image(images[r]) for r in roles}
 
     test_id = uuid.uuid4().hex[:12]
     job_id = _start_job(None, "workflow_wiring_test", None,
@@ -2693,6 +2768,10 @@ def h_workflow_files_select(qs, body):
     registry = ds.load_custom_workflows()
     if filename and filename not in registry:
         raise ValueError(f"{filename} has not been confirmed yet -- run Detect + Test render first")
+    if filename and registry[filename].get("fit"):
+        if registry[filename].get("untested"):
+            raise ValueError(f"{registry[filename]['title']} needs a test video first.")
+        _check_template_files(filename, registry[filename]["title"])
     for entry in registry.values():
         if entry.get("type") == type_:
             entry["active"] = False
@@ -2927,6 +3006,7 @@ ROUTES = {
     ("GET", "/api/workflow-files"): h_workflow_files_list,
     ("GET", "/api/comfy/library"): h_comfy_library,
     ("GET", "/api/comfy/template"): h_comfy_template,
+    ("POST", "/api/comfy/template/use"): h_comfy_template_use,
     ("POST", "/api/workflow-files/upload"): h_workflow_files_upload,
     ("POST", "/api/workflow-files/delete"): h_workflow_files_delete,
     ("POST", "/api/workflow-files/detect"): h_workflow_files_detect,
@@ -3250,7 +3330,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.15.1</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.16.0</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
@@ -4702,7 +4782,7 @@ function stInit() {
 // --- What the connected ComfyUI has: its templates and model files ---
 // Read when one of the two rows is opened: the list of node types is
 // several MB on a ComfyUI with many node packs.
-const cl = { data: null, error: '', loading: false, kind: 'video', price: 'all', find: '', needs: {} };
+const cl = { data: null, error: '', loading: false, price: 'all', find: '', needs: {} };
 
 function clSummary(which) {
   if (cl.loading) return 'Asking ComfyUI...';
@@ -4712,14 +4792,14 @@ function clSummary(which) {
     const n = Object.values(cl.data.models).reduce((sum, files) => sum + files.length, 0);
     return `${n} ${n === 1 ? 'file' : 'files'}`;
   }
-  const of = kind => cl.data.templates.filter(t => t.kind === kind).length;
-  return `${of('video')} for video, ${of('image')} for pictures`;
+  const all = cl.data.templates, free = all.filter(t => !t.paid).length;
+  return `${free} free, ${all.length - free} paid`;
 }
 
 function clShown() {
   const words = cl.find.toLowerCase().split(/\s+/).filter(Boolean);
-  return cl.data.templates.filter(t => t.kind === cl.kind && (cl.price === 'all' || t.paid === (cl.price === 'paid'))
-    && words.every(w => `${t.title} ${t.models.join(' ')} ${t.description}`.toLowerCase().includes(w)));
+  return cl.data.templates.filter(t => (cl.price === 'all' || t.paid === (cl.price === 'paid'))
+    && words.every(w => `${t.title} ${t.source || ''} ${t.models.join(' ')} ${t.description}`.toLowerCase().includes(w)));
 }
 
 async function clOpen(fresh) {
@@ -4744,22 +4824,70 @@ function clHeadHtml() {
     ${cl.data.problems.map(p => `<p class="cp-help">${esc(p)}</p>`).join('')}`;
 }
 
+const CL_KINDS = { t2v: 'Text to video', i2v: 'Picture to video', fml: '3 pictures to video' };
+
+// Installing is done in ComfyUI itself, on its own machine: over the
+// network it doesn't allow it.
+function clInstallHtml(t, missing, addons) {
+  const steps = ['On the machine that runs ComfyUI, open ComfyUI.'];
+  if (addons.length) steps.push(`In its Manager, install the missing add-ons: ${addons.map(esc).join(', ')}. Then restart ComfyUI.`);
+  if (missing.length || addons.length) steps.push(`Open ${t.name.startsWith('saved/') ? 'Workflows' : 'Templates'} and pick <b>${esc(t.title)}</b>.`);
+  if (missing.length) {
+    steps.push('ComfyUI lists the missing models. Download each one. If a site asks you to sign in or accept terms, do that first.');
+    steps.push('If a file lands in your Downloads folder, move it to the folder shown here, inside ComfyUI\'s models folder.');
+  }
+  steps.push('Come back here and press Check again.');
+  return `<div class="cl-install"><p class="cp-label">To install</p><ol>${steps.map(s => `<li>${s}</li>`).join('')}</ol>
+    <button type="button" data-cl-again>Check again</button></div>`;
+}
+
 function clNeedsHtml(t) {
   const n = cl.needs[t.name];
-  if (!n) return '<p class="cp-help">Checking what it needs...</p>';
-  if (n.error) return `<p class="cp-help">${esc(n.error)}</p>`;
-  const missing = n.models.filter(m => !m.there);
-  const verdict = t.needs_version ? `Needs ComfyUI ${esc(t.needs_version)} or newer.`
-    : n.missing_nodes.length ? 'Needs add-ons this ComfyUI doesn\'t have.'
-    : missing.length ? `Needs ${missing.length} more ${missing.length === 1 ? 'model' : 'models'}.`
-    : n.problem ? 'Everything is there, but this tool can\'t run it yet.'
-    : n.paid ? 'Nothing to install. Each run uses Comfy credits.' : 'Everything it needs is there.';
+  if (!n) return '<p class="cp-help">Checking your ComfyUI...</p>';
+  if (n.error) return `<p class="cp-help">${esc(n.error)}</p><button type="button" data-cl-again>Try again</button>`;
+  const missing = n.models.filter(m => !m.there), addons = n.missing_nodes;
+  const usable = !n.problem && !addons.length;
+  const verdict = t.needs_version ? `Needs ComfyUI ${esc(t.needs_version)} or newer. Update ComfyUI first.`
+    : n.problem ? `This tool can't use it. ${esc(n.problem)}`
+    : addons.length ? 'Not installed: add-ons are missing.'
+    : missing.length ? `Not installed: ${missing.length} ${missing.length === 1 ? 'model is' : 'models are'} missing.`
+    : n.paid ? 'Nothing to install. Each run uses Comfy credits.' : 'Installed.';
   const file = m => `<li data-there="${m.there}"><span class="cl-file">${esc(m.name)}</span>
     <span class="cl-where">${m.there ? 'there' : 'missing'}${m.folder ? ` · ${esc(m.folder)}` : ''}</span>${!m.there && m.url ? ` <a href="${esc(m.url)}" target="_blank" rel="noopener">Source</a>` : ''}</li>`;
-  return `<p class="st-line">${verdict}</p>
-    ${n.problem ? `<p class="cp-help">${esc(n.problem)}</p>` : ''}
-    ${n.missing_nodes.length ? `<p class="cp-help">Missing: ${n.missing_nodes.map(esc).join(', ')}</p>` : ''}
-    ${n.models.length ? `<ul class="cl-files">${n.models.map(file).join('')}</ul>` : ''}`;
+  const facts = usable ? [`For: ${CL_KINDS[n.kind]}.`, n.longest ? `Makes up to ${Math.floor(n.longest)} seconds.` : '', ...(n.notes || []).map(esc)].filter(Boolean) : [];
+  const installed = !missing.length && !addons.length && !t.needs_version;
+  const ask = usable && installed && !n.paid && n.texts.length ? `<fieldset class="cl-texts"><legend class="cp-label">Which text is the script?</legend>
+    ${n.texts.map((x, i) => `<label><input type="radio" name="cl-text" value="${esc(x.id)}"${i ? '' : ' checked'}><span><b>${esc(x.title)}</b> ${esc(x.text || '(empty)')}</span></label>`).join('')}</fieldset>` : '';
+  return `<p class="st-line" data-cl-verdict="${installed && !n.problem ? 'ok' : 'no'}">${verdict}</p>
+    ${facts.length ? `<p class="cp-help">${facts.join(' ')}</p>` : ''}
+    ${n.models.length && !n.problem ? `<ul class="cl-files">${n.models.map(file).join('')}</ul>` : ''}
+    ${!installed && !n.problem && !t.needs_version ? clInstallHtml(t, missing, addons) : ''}
+    ${ask}
+    ${usable && installed ? (n.paid ? '<p class="cp-help">Paid templates need a Comfy key, and this tool can\'t send one yet.</p>'
+      : '<button type="button" class="btn-primary" data-cl-use>Use for videos</button>') : ''}
+    <p class="cp-help" data-cl-said role="status"></p>`;
+}
+
+// Looks again at ComfyUI, then hands the template to the same test and
+// confirm steps an added workflow file goes through.
+async function clUse(item) {
+  const name = item.dataset.clName, said = item.querySelector('[data-cl-said]'), btn = item.querySelector('[data-cl-use]');
+  const picked = item.querySelector('input[name="cl-text"]:checked');
+  btn.disabled = true;
+  said.textContent = 'Checking your ComfyUI...';
+  try {
+    const r = await api('POST', '/api/comfy/template/use', { name, script: picked ? picked.value : '' });
+    if (!r.ok) {
+      cl.needs[name] = { ...cl.needs[name], ...r.needs };
+      item.querySelector('[data-cl-needs]').innerHTML = clNeedsHtml(cl.data.templates.find(x => x.name === name));
+      return;
+    }
+    workflowFilesData = await api('GET', '/api/workflow-files');
+    workflowFilesPending[r.type] = { stage: 'confirm-test', filename: r.filename, wiring: r.wiring, explanation: '' };
+    renderWorkflowFilesSection();
+    document.getElementById('st-row-workflows').open = true;
+    document.getElementById(`workflow-file-flow-${r.type}`).scrollIntoView({ block: 'center' });
+  } catch (e) { said.textContent = e.message; btn.disabled = false; }
 }
 
 function clListHtml() {
@@ -4767,7 +4895,7 @@ function clListHtml() {
   if (!list.length) return '<p class="cp-help">No template matches.</p>';
   return list.map(t => `<details class="cl-item" data-cl-name="${esc(t.name)}">
     <summary><span class="cl-title">${esc(t.title)}</span>
-      <span class="cl-meta">${[t.paid ? 'Paid' : 'Free', t.models.map(esc).join(', '), t.size_gb ? `${t.size_gb} GB of models` : '', t.needs_version ? `needs ${esc(t.needs_version)}` : ''].filter(Boolean).join(' · ')}</span></summary>
+      <span class="cl-meta">${[t.paid ? 'Paid' : 'Free', esc(t.source || ''), t.models.map(esc).join(', '), t.size_gb ? `${t.size_gb} GB of models` : '', t.needs_version ? `needs ${esc(t.needs_version)}` : ''].filter(Boolean).join(' · ')}</span></summary>
     <div class="cl-body">${t.description ? `<p class="cp-help">${esc(t.description)}</p>` : ''}<div data-cl-needs></div></div></details>`).join('');
 }
 
@@ -4781,7 +4909,6 @@ function clRender() {
     return;
   }
   templates.innerHTML = `${clHeadHtml()}
-    ${clSegHtml('kind', 'Kind', [['video', 'Video'], ['image', 'Pictures']])}
     ${clSegHtml('price', 'Price', [['all', 'All'], ['free', 'Free'], ['paid', 'Paid']])}
     <input type="search" id="cl-find" aria-label="Find a template" placeholder="Find a template" value="${esc(cl.find)}">
     <div id="cl-list">${clListHtml()}</div>`;
@@ -4791,12 +4918,13 @@ function clRender() {
     <ul class="cl-files">${files.map(f => `<li><span class="cl-file">${esc(f)}</span></li>`).join('')}</ul></details>`).join('') : '<p class="cp-help">No model files.</p>');
 }
 
-async function clOpenTemplate(item) {
+async function clOpenTemplate(item, again) {
   const name = item.dataset.clName, t = cl.data.templates.find(x => x.name === name);
   const show = () => { const el = item.querySelector('[data-cl-needs]'); if (el) el.innerHTML = clNeedsHtml(t); };
+  if (again) delete cl.needs[name];
   show();
   if (cl.needs[name] && !cl.needs[name].error) return;
-  try { cl.needs[name] = await api('GET', `/api/comfy/template?name=${encodeURIComponent(name)}`); }
+  try { cl.needs[name] = await api('GET', `/api/comfy/template?name=${encodeURIComponent(name)}${again ? '&fresh=1' : ''}`); }
   catch (e) { cl.needs[name] = { error: e.message }; }
   show();
 }
@@ -4804,6 +4932,8 @@ async function clOpenTemplate(item) {
 function clInit(body) {
   body.addEventListener('click', (ev) => {
     if (ev.target.closest('[data-cl-fresh]')) { clOpen(true); return; }
+    if (ev.target.closest('[data-cl-again]')) { clOpenTemplate(ev.target.closest('.cl-item'), true); return; }
+    if (ev.target.closest('[data-cl-use]')) { clUse(ev.target.closest('.cl-item')); return; }
     const seg = ev.target.closest('[data-cl-set]');
     if (!seg) return;
     cl[seg.dataset.clSet] = seg.dataset.clTo;
@@ -4956,7 +5086,7 @@ function workflowFilesTypeRowHtml(type, label) {
     .concat(files.map(f => {
       const isConfirmed = f in data.confirmed;
       const tag = isConfirmed ? '' : ' (needs test)';
-      return `<option value="${esc(f)}" ${active === f ? 'selected' : ''}>${esc(f)}${tag}</option>`;
+      return `<option value="${esc(f)}" ${active === f || (pending && pending.filename === f) ? 'selected' : ''}>${esc((data.titles || {})[f] || f)}${tag}</option>`;
     }));
   // Files silently excluded from the dropdowns (unclear/ambiguous
   // filename) are explained once, generically, in the section's own
@@ -5038,6 +5168,17 @@ function workflowFilesFlowHtml(type) {
   if (p.stage === 'failed') {
     return `<div class="text-sm field-status"><span class="badge badge-danger">COULDN'T DETECT</span> ${esc(p.explanation)}</div>`;
   }
+  if (p.stage === 'confirm-test' && p.wiring.fit) {
+    return `
+      <div class="text-sm mt-3">
+        <p class="cp-help">${esc(p.wiring.title)} needs a test video before it is used.${(p.wiring.notes || []).map(n => ' ' + esc(n)).join('')}</p>
+        ${type === 't2v' ? '' : workflowTestImagesInputHtml(type, p.wiring)}
+        <div class="row">
+          <button type="button" class="btn-primary" onclick="runWorkflowFileTest('${type}')">Make a test video</button>
+          <button type="button" onclick="discardWorkflowFilePending('${type}')">Cancel</button>
+        </div>
+      </div>`;
+  }
   if (p.stage === 'confirm-test') {
     const needsImages = type === 'i2v' || type === 'fml';
     return `
@@ -5072,12 +5213,12 @@ function workflowFilesFlowHtml(type) {
   return '';
 }
 
-function workflowTestImagesInputHtml(type) {
+function workflowTestImagesInputHtml(type, wiring) {
   if (type === 'i2v') {
     return `<label class="block my-3">Test image
       <input type="file" accept="image/*" onchange="loadWorkflowTestImage('i2v', null, this)"></label>`;
   }
-  return ['first', 'middle', 'last'].map(role => `
+  return ['first', 'middle', 'last'].filter(r => !wiring || !wiring.image_nodes || wiring.image_nodes[r]).map(role => `
     <label class="block my-3">Test image (${role})
       <input type="file" accept="image/*" onchange="loadWorkflowTestImage('fml', '${role}', this)"></label>`).join('');
 }
@@ -5108,12 +5249,12 @@ function discardWorkflowFilePending(type) {
 async function runWorkflowFileTest(type) {
   const p = workflowFilesPending[type];
   if (!p) return;
-  const payload = {type, filename: p.filename, wiring: p.wiring};
+  const payload = {type, filename: p.filename, wiring: p.wiring, project: state.project || undefined};
   if (type === 'i2v') {
     if (!p.testImage) { alert('Pick a test image first.'); return; }
     payload.test_image_base64 = p.testImage;
   } else if (type === 'fml') {
-    const missing = ['first', 'middle', 'last'].filter(r => !p.testImages || !p.testImages[r]);
+    const missing = ['first', 'middle', 'last'].filter(r => (!p.wiring.image_nodes || p.wiring.image_nodes[r]) && (!p.testImages || !p.testImages[r]));
     if (missing.length) { alert(`Pick test images for: ${missing.join(', ')}`); return; }
     payload.test_images_base64 = p.testImages;
   }

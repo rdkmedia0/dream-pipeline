@@ -350,7 +350,7 @@ def load_workflow_template(workflow_name):
         active_filename, active_entry = dream_step.active_custom_workflow_for_type(workflow_type)
         if active_entry:
             workflow_cfg = {k: v for k, v in active_entry.items() if k not in ("type", "active")}
-            workflow_cfg["path"] = PIPELINE_DIR / active_filename
+            workflow_cfg["path"] = dream_step.workflow_file(active_filename)
     path = workflow_cfg["path"]
     if not path.exists():
         raise SystemExit(
@@ -376,6 +376,12 @@ def load_workflow_template(workflow_name):
             f"its node IDs shifted -- re-run convert_workflow_to_api.py on a fresh "
             f"export and update the matching WORKFLOWS entry's node IDs in "
             f"generate_dream.py, or restore the previously-working {path.name}.")
+    if workflow_cfg.get("fit"):
+        import comfy_wiring
+        seconds, most = dream_step.project_render_settings()[2], comfy_wiring.longest(workflow_cfg)
+        if most is not None and most < duration_band(seconds)[0]:
+            raise SystemExit(f"[generate_dream] {workflow_cfg.get('title') or path.name} makes videos of up to "
+                             f"{most:g} s, and this project's are {seconds} s. Pick another workflow in Settings.")
     return workflow_cfg, template
 
 # NOTE: there is deliberately no auto-appended negative prompt. The spec's
@@ -632,6 +638,12 @@ def apply_render_settings(prompt, workflow_cfg):
     reaches this branch at all (returns before computing anything)."""
     width, height, duration_s_int = dream_step.project_render_settings()
     duration_s = float(duration_s_int)
+    if workflow_cfg.get("fit"):
+        # A ComfyUI template: made for another size and length than ours,
+        # so these are always written.
+        import comfy_wiring
+        comfy_wiring.apply(prompt, workflow_cfg, width, height, duration_s)
+        return
 
     width_node = workflow_cfg.get("width_node")
     if width_node and width != _DEFAULT_RENDER_WIDTH:
@@ -704,10 +716,12 @@ def build_prompt(template, workflow_cfg, positive_prompt, negative_prompt,
         if image_nodes is None:
             raise RuntimeError("image_filenames given but this workflow has no image_nodes configured")
         for role, filename in image_filenames.items():
+            if role not in image_nodes and workflow_cfg.get("fit"):
+                continue        # a template for the first and last picture
             if role not in image_nodes:
                 raise RuntimeError(f"image_filenames has unknown role '{role}', expected one of {list(image_nodes)}")
             prompt[image_nodes[role]]["inputs"][workflow_cfg["image_field"]] = filename
-    if guide_strengths is not None:
+    if guide_strengths is not None and not workflow_cfg.get("fit"):
         strength_nodes = workflow_cfg.get("strength_nodes")
         if strength_nodes is None:
             raise RuntimeError("guide_strengths given but this workflow has no strength_nodes configured")
@@ -719,12 +733,14 @@ def build_prompt(template, workflow_cfg, positive_prompt, negative_prompt,
     apply_render_settings(prompt, workflow_cfg)
     used = []
     for i, nid in enumerate(workflow_cfg["seeds"]):
+        knob = (workflow_cfg.get("seed_fields") or {}).get(nid) or {}
+        field = knob.get("field", "noise_seed")
         if seeds and i < len(seeds):
-            prompt[nid]["inputs"]["noise_seed"] = int(seeds[i])
+            prompt[nid]["inputs"][field] = int(seeds[i])
         elif randomize_seeds:
-            prompt[nid]["inputs"]["noise_seed"] = random.randint(0, 2**48)
+            prompt[nid]["inputs"][field] = random.randint(0, min(2**48, int(knob.get("max", 2**48))))
         # else: leave the graph's own value untouched
-        used.append(prompt[nid]["inputs"]["noise_seed"])
+        used.append(prompt[nid]["inputs"][field])
     return prompt, used
 
 

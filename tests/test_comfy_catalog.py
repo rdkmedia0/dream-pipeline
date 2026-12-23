@@ -14,7 +14,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _test_root import ROOT as _ROOT  # noqa: E402,F401  (before dream_step, see there)
+__import__("_test_root")  # its own folders, before dream_step: see there
 
 import comfy_catalog as cc  # noqa: E402
 import dream_step as ds  # noqa: E402
@@ -103,7 +103,14 @@ INDEX = [
          "minComfyUIVersion": "0.60.0"}]},
     {"title": "More", "type": "audio", "templates": [
         {"name": "video_free", "title": "Free one", "mediaType": "image"},
-        {"name": "audio_song", "title": "A song", "mediaType": "audio"}]},
+        {"name": "audio_song", "title": "A song", "mediaType": "audio"},
+        {"name": "speaker", "title": "Picture that talks", "mediaType": "image",
+         "io": {"inputs": [{"mediaType": "image"}], "outputs": [{"mediaType": "video"}]}, "tags": ["API"],
+         "minComfyUIVersion": "0.1.0"}]},
+    {"title": "Tools", "type": "video", "templates": [
+        {"name": "edit", "title": "Changes a video", "io": {"inputs": [{"mediaType": "video"}]}},
+        {"name": "lips", "title": "Follows a sound", "io": {"inputs": [{"mediaType": "image"}, {"mediaType": "audio"}]}}]},
+    {"title": "Pictures", "type": "image", "templates": [{"name": "photo", "title": "A picture", "mediaType": "image"}]},
 ]
 STATS = {"system": {"comfyui_version": "0.49.3"},
          "devices": [{"name": "cuda:0 NVIDIA GeForce RTX 5070 Ti : cudaMallocAsync", "vram_total": 17094475776}]}
@@ -145,12 +152,53 @@ class LibraryTest(unittest.TestCase):
     def test_version_and_card(self):
         self.assertEqual(cc.about(self.base), {"version": "0.49.3", "card": "NVIDIA GeForce RTX 5070 Ti", "vram_gb": 16})
 
+    def test_only_what_makes_a_video_from_text_or_pictures_is_listed(self):
+        self.assertEqual([t["name"] for t in self.library()["templates"]], ["video_free", "api_paid", "speaker"])
+
     def test_templates_are_listed_once_with_price_and_version(self):
         found = {t["name"]: t for t in self.library()["templates"]}
-        self.assertEqual(list(found), ["video_free", "api_paid"])
+        self.assertEqual(len(found), len(self.library()["templates"]))
         self.assertEqual((found["video_free"]["paid"], found["video_free"]["size_gb"]), (False, 31.0))
         self.assertIsNone(found["video_free"]["needs_version"])
         self.assertEqual((found["api_paid"]["paid"], found["api_paid"]["needs_version"]), (True, "0.60.0"))
+
+    def test_add_ons_and_saved_workflows_are_listed_too(self):
+        sound = {"nodes": [{"id": 1, "type": "LoadAudio"}, *FREE["nodes"]], "links": FREE["links"]}
+        self.server.pages.update({
+            "/workflow_templates": {"My-Pack": ["First Middle_Last", "sound"]},
+            "/api/workflow_templates/My-Pack/First%20Middle_Last.json": FREE,
+            "/api/workflow_templates/My-Pack/sound.json": sound,
+            "/userdata?dir=workflows&recurse=true": ["mine/old one.json", "broken.json"],
+            "/userdata/workflows%2Fmine%2Fold%20one.json": PAID,
+            "/object_info": {**TYPES, "LoadAudio": {"input": {"required": {"audio": [["a.mp3"], {"audio_upload": True}]}}}}})
+        found = self.library()["templates"]
+        self.assertEqual([(t["name"], t["title"], t["source"]) for t in found[:2]],
+                         [("saved/mine/old one", "old one", "Saved in ComfyUI"),
+                          ("addon/My-Pack/First Middle_Last", "First Middle Last", "My-Pack")])
+        self.assertEqual((found[0]["paid"], found[1]["paid"]), (True, False))
+        self.assertNotIn("sound", [t["title"] for t in found])
+        self.assertEqual(found[2]["name"], "video_free")
+        opened = web_ui.h_comfy_template({"name": ["addon/My-Pack/First Middle_Last"]}, None)
+        self.assertEqual(opened["models"], web_ui.h_comfy_template({"name": ["video_free"]}, None)["models"])
+
+    def test_nodes_only_the_page_knows_are_followed_not_missing(self):
+        flow = json.loads(json.dumps(PAID))
+        flow["nodes"] += [
+            {"id": 10, "type": "SetNode", "widgets_values": ["clip"], "inputs": [{"name": "VIDEO", "link": 50}]},
+            {"id": 11, "type": "GetNode", "widgets_values": ["clip"], "outputs": [{"name": "VIDEO", "links": [51]}]},
+            {"id": 12, "type": "Fast Groups Bypasser (rgthree)", "outputs": [{"name": "OPT", "links": None}]}]
+        flow["links"] += [[50, 2, 0, 10, 0, "VIDEO"], [51, 11, 0, 3, 0, "VIDEO"]]
+        next(n for n in flow["nodes"] if n["id"] == 3)["inputs"][0]["link"] = 51
+        prompt, _ = cc.convert(flow, TYPES)
+        self.assertEqual(prompt["3"]["inputs"]["video"], ["2", 0])
+        self.assertEqual(set(prompt), {"1", "2", "3"})
+        self.server.pages["/templates/api_paid.json"] = flow
+        self.assertEqual(cc.needs(self.base, "api_paid")["missing_nodes"], [])
+
+    def test_a_name_can_not_leave_its_place(self):
+        for name in ("saved/../../x", "addon/a/b/c", "addon/..\\x/y", "a/b", ""):
+            with self.assertRaisesRegex(cc.ComfyError, "No such template"):
+                cc.template(self.base, name)
 
     def test_models_without_empty_folders(self):
         self.assertEqual(self.library()["models"],
@@ -273,6 +321,43 @@ class ToApiTest(unittest.TestCase):
 
     def test_a_colour_is_set_on_the_node(self):
         self.assertEqual(self.one({"color": ["COLOR", {}]}, {"widgets_values": ["#fff"]}), {"color": "#fff"})
+
+    def test_a_seed_in_a_choice_has_its_control_twice(self):
+        choice = {"model": ["COMFY_DYNAMICCOMBO_V3", {"options": [{"key": "Pro", "inputs": {
+            "required": {"seed": ["INT", {}]}, "optional": {"audio": [["native", "off"], {}]}}}]}]}
+        self.assertEqual(self.one(choice, {"widgets_values": ["Pro", 42, "fixed", "randomize", "off"]}),
+                         {"model": "Pro", "model.seed": 42, "model.audio": "off"})
+
+    def test_a_list_is_not_taken_for_a_link(self):
+        self.assertEqual(self.one({"seed": ["INT", {}], "boxes": ["BOXES", {}]}, {"widgets_values": [1, ["1", 0]]})["boxes"][0], "1")
+        self.assertEqual(self.one({"seed": ["INT", {}], "boxes": ["BOXES", {}]}, {"widgets_values": [1, [{"x": 1}]]}),
+                         {"seed": 1, "boxes": {"__value__": [{"x": 1}]}})
+
+    def test_a_bypassed_node_that_takes_two_types(self):
+        both = json.loads(json.dumps(FREE))
+        both["definitions"]["subgraphs"][0]["nodes"][4]["inputs"][0]["type"] = "MODEL,CLIP"
+        self.assertEqual(cc.to_api(both, TYPES)["5:4"]["inputs"]["model"], ["5:1", 0])
+
+    def test_a_value_shared_in_a_subgraph(self):
+        types = {**TYPES, "PreviewAny": {"output_node": True, "input": {"required": {"source": ["*", {}]}}}}
+        shared = json.loads(json.dumps(FREE))
+        shared["nodes"][1]["widgets_values"] = []
+        inside = shared["definitions"]["subgraphs"][0]
+        inside["inputs"][0]["linkIds"].append(30)
+        inside["nodes"].append({"id": 9, "type": "PreviewAny", "inputs": [{"name": "source", "link": 30}]})
+        inside["links"].append({"id": 30, "origin_id": -10, "origin_slot": 0, "target_id": 9, "target_slot": 0})
+        self.assertEqual(cc.to_api(shared, types)["5:9"]["inputs"], {"source": "inside text"})
+        shared["nodes"][1]["inputs"].pop(0)      # not even named outside
+        self.assertEqual(cc.to_api(shared, types)["5:9"]["inputs"], {"source": "inside text"})
+
+    def test_what_no_output_needs_is_not_run(self):
+        loose = {**PAID, "nodes": PAID["nodes"] + [{"id": 9, "type": "KSampler", "widgets_values": []}]}
+        self.assertNotIn("9", cc.to_api(loose, TYPES))
+
+    def test_an_unfinished_output_is_left_out_and_named(self):
+        more = {**PAID, "nodes": PAID["nodes"] + [{"id": 9, "type": "SaveVideo", "title": "Second", "widgets_values": ["b"]}]}
+        prompt, left_out = cc.convert(more, TYPES)
+        self.assertEqual((sorted(prompt), left_out), (["1", "2", "3"], ["Second"]))
 
     def test_a_viewer_is_left_out(self):
         types = {**TYPES, "Compare": {"output_node": True, "input": {"required": {"view": ["IMAGECOMPARE", {}]}}}}
