@@ -32,6 +32,7 @@ import urllib.request
 
 CACHE_S = 600
 CONTROL_VALUES = {"fixed", "increment", "decrement", "randomize"}
+CLIP_FILES = (".mp4", ".webm", ".mov", ".mkv", ".avi", ".gif", ".mp3", ".wav", ".flac", ".ogg", ".m4a")
 NOTE_TYPES = {"Note", "MarkdownNote"}
 MODEL_FILES = (".safetensors", ".ckpt", ".pt", ".pt2", ".pth", ".bin", ".gguf", ".sft", ".onnx", ".pkl")
 WIDGET_TYPES = {"INT", "FLOAT", "STRING", "BOOLEAN", "COMBO"}
@@ -168,6 +169,9 @@ def _makes_our_video(nodes, types):
         if any(_options(s).get(k) for s in fields.values() if isinstance(s, (list, tuple))
                for k in ("video_upload", "audio_upload")):
             return False
+        saved = n.get("widgets_values")
+        if any(is_clip(v) for v in (saved.values() if isinstance(saved, dict) else saved or [])):
+            return False
         makes = makes or bool(info.get("output_node")) and (
             "video" in str(n.get("type")).lower() or any(_kind_of(s) == "VIDEO" for s in fields.values()))
     return makes
@@ -253,6 +257,11 @@ def _named_value(node):
     """"set" or "get" for the two halves of a value kept under a name."""
     found = re.search(r"(set|get)node$", (node.get("type") or "").lower())
     return found.group(1) if found else None
+
+
+def is_clip(value):
+    """The name of a video or sound file: what an add-on's own loader takes."""
+    return isinstance(value, str) and "\n" not in value and value.lower().endswith(CLIP_FILES)
 
 
 def _same_file(a, b):
@@ -417,7 +426,9 @@ def _widget_values(node, info, made):
     was never saved gets the editor's own default."""
     fields, saved = _fields(info), node.get("widgets_values")
     if isinstance(saved, dict):
-        out = {k: v for k, v in saved.items() if k in fields}
+        # Saved by name: also settings a choice brings that the server
+        # doesn't list, such as a video format's quality.
+        out = {k: v for k, v in saved.items() if k in fields or isinstance(v, (str, int, float))}
     else:
         sockets = {i["name"] for i in node.get("inputs") or [] if not i.get("widget")}
         typed = _by_type(fields, list(saved or []), made, sockets)
@@ -584,7 +595,10 @@ def _gaps(node, info):
             full = prefix + name
             if _is_dynamic(spec, "AUTOGROW"):
                 have = sum(k.startswith(full + ".") for k in inputs)
-                if have < ((_options(spec).get("template") or {}).get("min") or 0):
+                template = _options(spec).get("template") or {}
+                # Its minimum is how many it shows; what it repeats can still be optional.
+                shape = template.get("input") or {}
+                if (shape.get("required") or not shape.get("optional")) and have < (template.get("min") or 0):
                     gone[full] = spec
             elif full not in inputs:
                 gone[full] = spec

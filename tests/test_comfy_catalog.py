@@ -310,6 +310,8 @@ class ToApiTest(unittest.TestCase):
 
     def test_a_group_that_grows_needs_only_its_minimum(self):
         grow = {"images": ["COMFY_AUTOGROW_V3", {"template": {"min": 1}}]}
+        shown = {"values": ["COMFY_AUTOGROW_V3", {"template": {"min": 2, "input": {"required": {}, "optional": {"v": ["INT", {}]}}}}]}
+        self.assertEqual(self.one(shown, {}), {})  # two are shown, none is needed
         with self.assertRaisesRegex(cc.ComfyError, "images"):
             self.one(grow, {})
         grow["images"][1]["template"]["min"] = 0

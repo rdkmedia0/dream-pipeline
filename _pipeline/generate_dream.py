@@ -613,7 +613,7 @@ _DEFAULT_RENDER_HEIGHT = 896
 _DEFAULT_RENDER_DURATION_S = 24
 
 
-def apply_render_settings(prompt, workflow_cfg):
+def apply_render_settings(prompt, workflow_cfg, guide_strengths=None):
     """Overrides a workflow graph's own width/height/length nodes to match
     the current PROJECT's own Duration:/Resolution: settings (see
     dream_step.project_render_settings(); this lives in per-project
@@ -642,7 +642,7 @@ def apply_render_settings(prompt, workflow_cfg):
         # A ComfyUI template: made for another size and length than ours,
         # so these are always written.
         import comfy_wiring
-        comfy_wiring.apply(prompt, workflow_cfg, width, height, duration_s)
+        comfy_wiring.apply(prompt, workflow_cfg, width, height, duration_s, guide_strengths)
         return
 
     width_node = workflow_cfg.get("width_node")
@@ -730,7 +730,7 @@ def build_prompt(template, workflow_cfg, positive_prompt, negative_prompt,
             if role not in strength_nodes:
                 raise RuntimeError(f"guide_strengths has unknown role '{role}', expected one of {list(strength_nodes)}")
             prompt[strength_nodes[role]]["inputs"][strength_field] = float(value)
-    apply_render_settings(prompt, workflow_cfg)
+    apply_render_settings(prompt, workflow_cfg, guide_strengths)
     used = []
     for i, nid in enumerate(workflow_cfg["seeds"]):
         knob = (workflow_cfg.get("seed_fields") or {}).get(nid) or {}

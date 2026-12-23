@@ -107,9 +107,16 @@ def _fold(prompt, types, script=None):
             return _used(prompt, types)
 
 
+def _makes_video(view, node_id):
+    kind = view.prompt[node_id]["class_type"].lower()
+    return "video" in kind or any(cc._kind_of(s) == "VIDEO" for s in view.specs(node_id).values())
+
+
 def _used(prompt, types):
-    keep = set()
-    todo = [i for i, n in prompt.items() if types[n["class_type"]].get("output_node")]
+    """What the video needs. Steps that only show something are left out."""
+    view, keep = _View(prompt, types), set()
+    outputs = [i for i in prompt if view.info(i).get("output_node")]
+    todo = [i for i in outputs if _makes_video(view, i)] or outputs
     while todo:
         node_id = todo.pop()
         if node_id not in keep:
@@ -120,9 +127,15 @@ def _used(prompt, types):
 
 # --- The script -------------------------------------------------------------
 
-def _roles(view, node_id):
+def _writes(view, node_id):
+    """A step that writes text of its own from what it is given."""
+    return "STRING" in view.makes(node_id) and any(
+        _last(f) in ("max_length", "max_tokens", "max_new_tokens") for f in view.prompt[node_id]["inputs"])
+
+
+def _roles(view, node_id, through=False):
     """The names of the inputs a node's value ends up in, up to the step
-    that makes the picture."""
+    that makes the picture. through: also past a step that writes text."""
     names, todo, seen = set(), [node_id], set()
     while todo:
         current = todo.pop()
@@ -130,8 +143,11 @@ def _roles(view, node_id):
             if (user, field) in seen:
                 continue
             seen.add((user, field))
+            if _writes(view, user) and not through:
+                continue
             names.add(_last(field))
-            if _last(field) not in ("positive", "negative") and view.makes(user) <= {"STRING", "CONDITIONING", "*"}:
+            if _last(field) not in ("positive", "negative") and all(
+                    o in ("STRING", "CONDITIONING", "*") or o.startswith("COMFY_MATCHTYPE") for o in view.makes(user)):
                 todo.append(user)
     return names
 
@@ -149,19 +165,23 @@ def _texts(view):
             holder = set(node["inputs"]) == {"value"} and view.makes(node_id) == {"STRING"}
             if not own_text and not holder and name not in ("prompt", "text"):
                 continue
-            if "system" in name or "expression" in name or cc._is_file(value):
+            if any(w in name for w in ("system", "expression", "regex", "pattern", "delimiter")) or cc._is_file(value):
                 continue
             roles = _roles(view, node_id)
+            # Instructions for a step that rewrites the script look like one.
+            direct = bool(roles) or not view.makes(node_id) <= {"STRING"}
+            roles = roles or _roles(view, node_id, through=True)
             label = f"{view.title(node_id)} {name}".lower()
             avoid = "negative" in label or "negative" in roles and "positive" not in roles \
                 or any(r.startswith("negative") for r in roles) and "positive" not in roles and "prompt" not in roles
             strong = ("positive" in roles) + ("prompt" in label) + (name == "prompt" or "prompt" in roles)
             out.append({"node": node_id, "field": field, "title": view.title(node_id), "text": value,
-                        "avoid": bool(avoid), "strong": strong})
+                        "avoid": bool(avoid), "strong": strong, "direct": direct})
     return out
 
 
 def _pick(texts):
+    texts = [t for t in texts if t["direct"]] or texts
     if len(texts) == 1:
         return texts[0]
     best = max((t["strong"] for t in texts), default=0)
@@ -294,6 +314,9 @@ def _pictures(view, notes):
                 raise cc.ComfyError(f"It works from {what}, which this tool doesn't have.")
             if options.get("image_upload") and view.makes(node_id) & {"IMAGE"}:
                 loads.append((node_id, field))
+    clip = next((v for n in view.prompt.values() for v in n["inputs"].values() if cc.is_clip(v)), None)
+    if clip:
+        raise cc.ComfyError(f"It works from a video or sound ({clip}), which this tool doesn't have.")
     if len(loads) > 3:
         raise cc.ComfyError(f"It takes {len(loads)} pictures. This tool has up to 3.")
     if len(loads) < 2:
@@ -351,6 +374,7 @@ def fit(prompt, types, script=None):
     if roles:
         wiring["image_nodes"] = {role: n for role, (n, _) in roles.items()}
         wiring["image_field"] = loads[0][1]
+        wiring["strengths"] = _strengths(view, {r: at for r, at in roles.items() if at[0] in prompt})
         if "middle" not in roles:
             notes.append("It takes the first and last picture. The middle one isn't used.")
     elif loads:
@@ -367,9 +391,35 @@ def fit(prompt, types, script=None):
 
 
 def _rewrites(view, node_id, script):
-    inputs = view.prompt[node_id]["inputs"]
-    return "STRING" in view.makes(node_id) and any(_last(f) in ("max_length", "max_tokens", "max_new_tokens") for f in inputs) \
-        and any(_distance(view, v, script) is not None for v in inputs.values())
+    return _writes(view, node_id) and any(
+        _distance(view, v, script) is not None for v in view.prompt[node_id]["inputs"].values())
+
+
+def _strengths(view, loads):
+    """{role: where its strength is set}: a step that places a picture in
+    the video often takes a strength beside it ("image_2", "strength_2")."""
+    out = {}
+    for role, (load, _) in loads.items():
+        todo, seen, found = [load], set(), []
+        while todo:
+            current = todo.pop()
+            made = view.info(current).get("output") or []
+            for user, field, slot in view.users.get(current, []):
+                # Only the picture itself, not the size a step also gives.
+                if (user, field) in seen or slot >= len(made) or made[slot] in NUMBERS:
+                    continue
+                seen.add((user, field))
+                beside = re.sub("image|frame", "strength", field)
+                if beside != field and beside in view.prompt[user]["inputs"]:
+                    found += [k for k in _knobs(view, user, beside) if k != "picture" and k not in found]
+                elif "IMAGE" in view.makes(user):
+                    todo.append(user)
+        if len(found) == 1:
+            out[role] = _limits(view, *found[0])
+            out[role].pop("step", None)      # the page's arrows only: 0.25 is fine
+    # One number for two pictures can't be set for each.
+    places = [(k["node"], k["field"]) for k in out.values()]
+    return out if len(set(places)) == len(places) else {}
 
 
 # --- Filling it in ----------------------------------------------------------
@@ -393,8 +443,12 @@ def _set(prompt, knob, value):
     prompt[knob["node"]]["inputs"][knob["field"]] = int(round(value)) if knob.get("whole") else float(value)
 
 
-def apply(prompt, wiring, width, height, seconds):
-    """Writes this project's size and length into a template."""
+def apply(prompt, wiring, width, height, seconds, strengths=None):
+    """Writes this project's size and length into a template, and the
+    weights of the pictures where it has a place for them."""
+    for role, value in (strengths or {}).items():
+        if role in (wiring.get("strengths") or {}):
+            _set(prompt, wiring["strengths"][role], float(value))
     for name, value in (("width", width), ("height", height)):
         for knob in (wiring.get("size") or {}).get(name) or []:
             _set(prompt, knob, value)

@@ -47,6 +47,9 @@ TYPES = {
     "Paid": kind({"prompt": TEXT, "duration": [["5", "10"], {}], "ratio": [["1:1", "9:16"], {}], "seed": INT},
                  ["VIDEO"], api_node=True),
     "Frames": kind({"prompt": TEXT, "first_frame": ["IMAGE"], "last_frame": ["IMAGE"], "length": INT}, ["VIDEO"]),
+    "Resize": kind({"image": ["IMAGE"], "width": INT}, ["IMAGE", "INT"]),
+    "Guides": kind({"prompt": TEXT, "g": ["COMFY_AUTOGROW_V3", {}]}, ["VIDEO"]),
+    "Show": kind({"text": TEXT}, ["STRING"], output_node=True),
     "Two": kind({"prompt": TEXT, "a": ["IMAGE"], "b": ["IMAGE"]}, ["VIDEO"]),
 }
 
@@ -124,6 +127,34 @@ class FitTest(unittest.TestCase):
         found = cw.fit(self.pictures("Two", "a", "b"), TYPES)[1]
         self.assertEqual(found["wiring"]["image_nodes"], {"first": "0", "last": "1"})
         self.assertIn("check the test video", " ".join(found["notes"]))
+
+    def test_each_picture_s_weight_is_found(self):
+        prompt = {"1": node("LoadImage", "FIRST FRAME", image="a.png"), "2": node("LoadImage", "LAST FRAME", image="a.png"),
+                  "3": node("Resize", image=["1", 0], width=512), "4": node("Resize", image=["2", 0], width=["3", 1]),
+                  "5": node("Int", "Strong", value=1), "6": node("Int", "Weak", value=1),
+                  "7": node("Guides", prompt="x", **{"g.image_1": ["3", 0], "g.strength_1": ["5", 0],
+                                                     "g.image_2": ["4", 0], "g.strength_2": ["6", 0]}),
+                  "8": node("Save", video=["7", 0])}
+        found = cw.fit(prompt, TYPES)[1]["wiring"]
+        self.assertEqual({r: k["node"] for r, k in found["strengths"].items()}, {"first": "5", "last": "6"})
+        cw.apply(prompt, found, 512, 896, 24, {"first": 1, "middle": 0.5})
+        self.assertEqual(prompt["5"]["inputs"]["value"], 1)     # and M, which it lacks, is no fault
+
+    def test_what_a_rewriter_is_told_is_not_the_script(self):
+        prompt = json.loads(json.dumps(LONG))
+        prompt["20"] = node("Text", "PROMPT INSTRUCT", value="You write prompts.")
+        prompt["21"] = node("Rewrite", prompt=["20", 0], max_length=9, model="writer.safetensors")
+        prompt["4"]["inputs"]["on_true"], prompt["2"]["inputs"]["value"] = ["21", 0], False
+        self.assertEqual(self.filled(prompt)[1]["wiring"]["positive"], "1")
+
+    def test_steps_that_only_show_something_are_left_out(self):
+        prompt = {**json.loads(json.dumps(LONG)), "30": node("Show", text=["3", 0])}
+        self.assertNotIn("30", self.filled(prompt)[0])
+
+    def test_an_add_on_s_own_video_loader_is_seen_by_its_file(self):
+        prompt = {**json.loads(json.dumps(LONG)), "6": node("Encode", text="gad.mp4")}
+        with self.assertRaisesRegex(cc.ComfyError, "gad.mp4"):
+            cw.fit(prompt, TYPES)
 
     def test_one_that_starts_from_a_video_is_refused(self):
         with self.assertRaisesRegex(cc.ComfyError, "a video"):
