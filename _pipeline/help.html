@@ -132,9 +132,10 @@
       <p>After you change a workflow in ComfyUI, press Check again. Videos that already use it keep the earlier version.</p>
       <p><strong>Advanced</strong>, under the default workflow in Creative, lists the settings this tool found in the workflow: memory,
          LoRAs, model file and look. They count for every video of the project made with that workflow. A video's page has the same list
-         for that video only. ComfyUI's own file isn't changed.</p>
-      <p>If the GPU runs out of memory while the finished video is decoded, the tool decodes it again in smaller pieces and keeps
-         that setting for the next videos.</p>
+         for that video only. Press ? next to a setting to read what it does. ComfyUI's own file isn't changed.</p>
+      <p>ComfyUI unpacks a finished video into frames. The tool has it do that at most 64 frames at a time, even when the workflow asks for more,
+         so a long video fits on the GPU. It stays one video. If the GPU still runs out of memory there, the render stops, and a lower
+         Frames at a time or Tile size under Advanced may help.</p>
       <p><strong>Use for all unapproved</strong> gives the default workflow to every video in this project that isn't approved or uploaded.
          It then opens the ones that already have a video, so you can render them again together. Scripts and pictures stay.</p>
       <h3>Columns</h3>

@@ -419,7 +419,7 @@ def fit(prompt, types, script=None):
     wiring["lengths"] = _length(view, notes)
     if not wiring["lengths"]:
         notes.append("Its length can't be set from here.")
-    wiring["controls"] = controls(prompt, types, wiring)
+    wiring.update(controls=controls(prompt, types, wiring), controls_version=CONTROLS_VERSION)
     return prompt, {"kind": kind, "wiring": wiring, "notes": notes, "texts": []}
 
 
@@ -479,7 +479,7 @@ def _strengths(view, loads):
 # any workflow. What has none of them simply offers none.
 
 SETTINGS = {
-    "temporal_size": ("memory", "Frames per piece"), "temporal_overlap": ("memory", "Frames shared by two pieces"),
+    "temporal_size": ("memory", "Frames at a time"), "temporal_overlap": ("memory", "Frames shared with the next"),
     "tile_size": ("memory", "Tile size"), "overlap": ("memory", "Tile overlap"),
     "unet_name": ("model", "Model file"), "ckpt_name": ("model", "Model file"),
     "steps": ("look", "Steps"), "cfg": ("look", "Guidance"), "guidance": ("look", "Guidance"),
@@ -488,7 +488,11 @@ SETTINGS = {
     "img_compression": ("look", "Picture compression"), "crf": ("look", "File compression (CRF)"),
 }
 GROUPS = ("memory", "lora", "model", "look")
-PIECE_FRAMES, PIECE_OVERLAP, SMALL_TILE = 64, 16, 256
+# Frames decoded at a time. A workflow made for short videos can ask for all
+# of them at once, which doesn't fit a 16 GB card at 24 s (#147). It stays one
+# video: the decoder blends the shared frames itself.
+PIECE_FRAMES, PIECE_OVERLAP = 64, 16
+CONTROLS_VERSION = 2        # raise it when controls() changes: kept ones are then read again
 
 
 def _run_order(view):
@@ -585,6 +589,12 @@ def controls(prompt, types, wiring):
     if len(same) > 1:
         first["also"] = [[c["node"], c["field"]] for c in same[1:]]
         out = [c for c in out if c not in same[1:]]
+    # "default" is what this tool uses instead of the workflow's own value.
+    for c in [c for c in out if c["name"] == "temporal_size" and c["value"] > PIECE_FRAMES]:
+        c["default"] = PIECE_FRAMES
+        for other in out:
+            if other["name"] == "temporal_overlap" and other["step_of"] == c["step_of"]:
+                other["default"] = PIECE_OVERLAP
     names = [c["label"] for c in out]
     for i, c in enumerate(out):
         if names.count(c["label"]) > 1:
@@ -594,6 +604,10 @@ def controls(prompt, types, wiring):
 
 def _is_number(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def default_of(control):
+    return control.get("default", control["value"])
 
 
 def clean_setting(control, value):
@@ -643,18 +657,12 @@ def apply_controls(prompt, wiring, values):
     return changed
 
 
-def smaller_pieces(wiring, values, step):
-    """The next smaller way to decode, after the GPU ran out of memory in
-    that step: {key: value}, or None when it can't be made smaller."""
-    mine = {c["name"]: c for c in wiring.get("controls") or [] if c["group"] == "memory" and c["step_of"] == step}
-    now = {name: (values or {}).get(c["key"], c["value"]) for name, c in mine.items()}
-    if now.get("temporal_size", 0) > PIECE_FRAMES:
-        new = {"temporal_size": PIECE_FRAMES, "temporal_overlap": PIECE_OVERLAP}
-    elif now.get("tile_size", 0) > SMALL_TILE:
-        new = {"tile_size": SMALL_TILE, "overlap": min(now.get("overlap", 0), SMALL_TILE // 4)}
-    else:
-        return None
-    return {mine[name]["key"]: value for name, value in new.items() if name in mine}
+def memory_advice(wiring, values, step):
+    """Which Advanced settings may help after the GPU ran out of memory in
+    that step, with their values now. "" when that step has none."""
+    mine = [c for c in wiring.get("controls") or [] if c["step_of"] == step and c["name"] in ("temporal_size", "tile_size")]
+    mine.sort(key=lambda c: c["name"] != "temporal_size")
+    return " or ".join(f"{c['label']} (now {(values or {}).get(c['key'], c['value'])})" for c in mine)
 
 
 # --- Filling it in ----------------------------------------------------------

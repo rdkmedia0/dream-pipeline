@@ -2571,7 +2571,7 @@ def _find_workflow_settings():
     a ComfyUI that is off is asked again at the next look."""
     import comfy_catalog as cc
     import comfy_wiring as cw
-    waiting = [f for f, e in ds.load_custom_workflows().items() if e.get("fit") and "controls" not in e]
+    waiting = [f for f, e in ds.load_custom_workflows().items() if e.get("fit") and e.get("controls_version") != cw.CONTROLS_VERSION]
     if not waiting or not _FINDING.acquire(blocking=False):
         return
     try:
@@ -2586,7 +2586,7 @@ def _find_workflow_settings():
         registry = ds.load_custom_workflows()
         for filename, controls in found.items():
             if filename in registry:
-                registry[filename].setdefault("controls", controls)
+                registry[filename].update(controls=controls, controls_version=cw.CONTROLS_VERSION)
         ds.save_custom_workflows(registry)
     except cc.ComfyError:
         pass
@@ -3256,7 +3256,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.22.0</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.22.1</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
@@ -7813,10 +7813,11 @@ function setRowWorkflow(tr, id) {
 app.addEventListener('change', ev => {
   const pick = ev.target.closest('#tale-page .mf-wf-pick');
   if (pick) setRowWorkflow(pick.closest('tr'), pick.value);
-  const el = ev.target.closest('.wfs-video [data-wfs]');
+  const el = ev.target.closest('.wfs-video [data-wfs], .wfs-video [data-wfs-switch]');
   if (el) {
-    const wf = rowWorkflow(el.closest('tr'));
-    saveVideoSetting(el, el.dataset.wfs, wfsTyped(wf, el, wfsOwn(wf, state.projectWorkflowSettings)));
+    const wf = rowWorkflow(el.closest('tr')), project = wfsOwn(wf, state.projectWorkflowSettings);
+    if (el.dataset.wfs) saveVideoSetting(el, el.dataset.wfs, wfsTyped(wf, el, project));
+    else saveVideoSetting(el, el.dataset.wfsSwitch, wfsSwitched(wf, el, project));
   }
 });
 app.addEventListener('toggle', ev => {
@@ -9846,32 +9847,97 @@ const WORKFLOW_HOW = {
 // workflow (comfy_wiring.controls), each with the value in use. base is what
 // holds without a value of its own here.
 const WFS_GROUPS = [
-  ['memory', 'Memory', 'The finished video is decoded in pieces. Smaller pieces need less GPU memory.'],
-  ['lora', 'LoRAs', 'How strongly each one counts. 0 turns it off.'],
-  ['model', 'Model', ''],
-  ['look', 'Look', ''],
+  ['memory', 'Memory', 'Unpacks the video a few frames at a time to save GPU memory. It stays one video.'],
+  ['lora', 'LoRAs', 'Add-ons to the model. Switch one off, or set how much it counts.'],
+  ['model', 'Model', 'What draws the video.'],
+  ['look', 'Look', 'How the video is drawn. Change one at a time, so you can see what it does.'],
 ];
 const wfsShort = v => typeof v === 'number' ? String(Math.round(v * 10000) / 10000) : String(v);
 const wfsOwn = (wf, kept) => (kept || {})[wf.settings_key] || {};
-const wfsBase = (c, project) => (c.key in project ? project[c.key] : c.value);
-function wfsCount(wf, own, project = {}) {
-  return (wf.controls || []).filter(c => c.key in own && own[c.key] !== wfsBase(c, project)).length;
-}
-function wfSettingsHtml(wf, own, project, id) {
-  const back = project ? "Use the project's" : "Use the workflow's";
-  const row = (c, i) => {
-    const base = wfsBase(c, project || {}), value = c.key in own ? own[c.key] : base, changed = value !== base;
-    const attrs = `id="${id}-${i}" data-wfs="${esc(c.key)}"`;
-    const field = c.choices
-      ? `<select ${attrs}>${c.choices.map(v => `<option value="${esc(v)}"${v === value ? ' selected' : ''}>${esc(v)}</option>`).join('')}</select>`
-      : `<input type="number" inputmode="decimal" ${attrs} value="${esc(wfsShort(value))}" step="${c.step && !(c.whole && c.step > 1) ? c.step : c.whole ? 1 : 0.05}"${c.min !== undefined ? ` min="${c.min}"` : ''}${c.max !== undefined ? ` max="${c.max}"` : ''}>`;
-    return `<div class="wfs-row${c.choices ? ' is-wide' : ''}${changed ? ' is-changed' : ''}"><label for="${id}-${i}">${esc(c.label)}</label>${field}
-      ${changed ? `<button type="button" class="wfs-back" data-wfs-back="${esc(c.key)}">${back}: ${esc(wfsShort(base))}</button>` : ''}</div>`;
+const wfsBase = (c, project) => (c.key in project ? project[c.key] : c.default ?? c.value);
+// Rarely changed: folded under More.
+const WFS_RARE = new Set(['temporal_overlap', 'overlap', 'audio_cfg', 'shift', 'img_compression', 'crf']);
+// What each one does, by the name ComfyUI's steps give it (comfy_wiring.SETTINGS).
+const WFS_TIPS = {
+  temporal_size: 'How many frames are unpacked at once. Lower needs less GPU memory and takes a little longer.',
+  temporal_overlap: 'How many frames one group shares with the next, so they blend. Raise it if brightness or detail jumps every few seconds.',
+  tile_size: 'Each frame is unpacked in squares of this many pixels. Lower needs less GPU memory. Too low can show seams.',
+  overlap: 'How many pixels neighbouring squares share. Raise it if you see seams.',
+  unet_name: 'The file of the model that draws the video. A smaller one needs less GPU memory and can lose detail.',
+  ckpt_name: 'The file of the model that draws the video. A smaller one needs less GPU memory and can lose detail.',
+  steps: 'How many rounds of drawing the video gets. More takes longer and can add detail. Models called distilled are made for few.',
+  cfg: 'How strictly the video follows the script. Too high looks harsh. At 1 the negative prompt does nothing. Models called distilled are made for 1.',
+  video_cfg: 'How strictly the picture follows the script. Too high looks harsh. At 1 the negative prompt does nothing. Models called distilled are made for 1.',
+  audio_cfg: 'How strictly voices and sounds follow the script. Models called distilled are made for 1.',
+  guidance: 'How strictly the video follows the script. Too high looks harsh.',
+  sampler_name: 'The method used to draw. Another one changes movement and detail, and not always for the better.',
+  scheduler: 'How the steps are divided between rough shapes and fine detail.',
+  shift: 'Higher spends more steps on overall shapes and movement, lower on fine detail.',
+  img_compression: 'Roughens your pictures a little before they are used. Higher often gives more movement and follows the picture less.',
+  crf: 'How much the finished file is compressed. Lower looks better and makes a bigger file.',
+  strength: 'How closely the video keeps to your picture. Higher is closer, lower leaves more room to move.',
+  lora: "A small add-on file that changes how the model draws. The slider sets how much it counts. The workflow doesn't say what each one does; look up its name to find out.",
+};
+const wfsQ = (id, label) => `<button type="button" class="cp-q wfs-q" data-wfs-q aria-expanded="false" aria-controls="${id}-tip" aria-label="What ${esc(label)} does"><span aria-hidden="true">?</span></button>`;
+const wfsTip = (id, text) => `<p class="cp-tip wfs-tip" id="${id}-tip" hidden>${esc(text)}</p>`;
+document.addEventListener('click', ev => {
+  const q = ev.target.closest('[data-wfs-q]');
+  if (!q) return;
+  const tip = document.getElementById(q.getAttribute('aria-controls')), show = tip.hidden, box = q.closest('.wfs');
+  box.querySelectorAll('.wfs-tip').forEach(t => { t.hidden = true; });
+  box.querySelectorAll('[data-wfs-q]').forEach(b => b.setAttribute('aria-expanded', 'false'));
+  tip.hidden = !show;
+  q.setAttribute('aria-expanded', String(show));
+});
+const wfsPlain = c => c.label.replace(/ \d+$/, '');
+const WFS_UNDO = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>';
+
+function wfSettingsHtml(wf, own, project, id, moreOpen) {
+  const all = (wf.controls || []).map((c, i) => {
+    const base = wfsBase(c, project || {}), value = c.key in own ? own[c.key] : base;
+    return { ...c, id: `${id}-${i}`, base, now: value, changed: value !== base };
+  });
+  const back = c => c.changed
+    ? `<button type="button" class="wfs-back" data-wfs-back="${esc(c.key)}" title="${project ? "Use the project's" : 'Use the default'}: ${esc(wfsShort(c.base))}" aria-label="${esc(c.label)}: back to ${esc(wfsShort(c.base))}">${WFS_UNDO}<span>${esc(wfsShort(c.base))}</span></button>` : '';
+  const input = (c, label) => {
+    const attrs = `id="${c.id}" data-wfs="${esc(c.key)}" class="wfs-in${c.changed ? ' is-changed' : ''}"${label ? ` aria-label="${esc(c.label)}"` : ''}`;
+    if (c.choices) return `<select ${attrs} title="${esc(c.now)}">${c.choices.map(v => `<option value="${esc(v)}"${v === c.now ? ' selected' : ''}>${esc(v)}</option>`).join('')}</select>`;
+    const step = c.step && !(c.whole && c.step > 1) ? c.step : c.whole ? 1 : 0.05;
+    return `<input type="number" inputmode="decimal" ${attrs} value="${esc(wfsShort(c.now))}" step="${step}"${c.min !== undefined ? ` min="${c.min}"` : ''}${c.max !== undefined ? ` max="${c.max}"` : ''}>`;
   };
+  const about = list => `${WFS_TIPS[list[0].name] || ''} In the workflow: ${list.map(c => wfsShort(c.value)).join(' and ')}.`;
+  const field = c => `<div class="wfs-field${c.group === 'model' ? ' is-full' : ''}"><div class="wfs-name"><label for="${c.id}">${esc(c.label)}</label>${back(c)}${wfsQ(c.id, c.label)}</div>${input(c)}${wfsTip(c.id, about([c]))}</div>`;
+  // A LoRA: a switch, its file's name, and how strong it is.
+  const lora = c => `<div class="wfs-lora${c.now === 0 ? ' is-off' : ''}">
+      <div class="wfs-name"><input type="checkbox" role="switch" class="wfs-switch" id="${c.id}-on" data-wfs-switch="${esc(c.key)}"${c.now === 0 ? '' : ' checked'}><label for="${c.id}-on">${esc(c.label)}</label>${back(c)}</div>
+      <div class="wfs-slide"><input type="range" data-wfs="${esc(c.key)}" id="${c.id}" min="${Math.min(0, c.min)}" max="${c.max}" step="0.05" value="${c.now}" aria-label="${esc(c.label)} strength"><output>${c.now === 0 ? 'Off' : Number(c.now).toFixed(2)}</output></div></div>`;
+  // Two passes side by side: the same setting of each on one line.
+  const look = list => {
+    const names = [...new Set(list.map(wfsPlain))];
+    const of = n => list.filter(c => wfsPlain(c) === n);
+    if (!names.some(n => of(n).length === 2) || names.some(n => of(n).length > 2)) return `<div class="wfs-fields">${list.map(field).join('')}</div>`;
+    return `<p class="wfs-help">This workflow draws in two passes, one after the other.</p><div class="wfs-passes"><span></span><span class="wfs-pass">Pass 1</span><span class="wfs-pass">Pass 2</span>${names.map(n =>
+      `<div class="wfs-line"><span>${esc(n)}</span>${wfsQ(of(n)[0].id, n)}</div>${of(n).map(c => `<div class="wfs-cell${of(n).length === 1 ? ' is-both' : ''}">${input(c, true)}${back(c)}</div>`).join('')}${wfsTip(of(n)[0].id, about(of(n)))}`).join('')}</div>`;
+  };
+  const main = all.filter(c => !WFS_RARE.has(c.name)), rare = all.filter(c => WFS_RARE.has(c.name));
+  const rareChanged = rare.filter(c => c.changed).length;
   return WFS_GROUPS.map(([key, name, help]) => {
-    const rows = (wf.controls || []).map((c, i) => c.group === key ? row(c, i) : '').join('');
-    return rows ? `<div class="wfs-group" role="group" aria-label="${name}"><h4>${name}</h4>${help ? `<p class="wfs-help">${help}</p>` : ''}${rows}</div>` : '';
-  }).join('');
+    const list = main.filter(c => c.group === key).sort((a, b) => (b.name === 'temporal_size') - (a.name === 'temporal_size'));
+    if (!list.length) return '';
+    const body = key === 'lora' ? list.map(lora).join('') : key === 'look' ? look(list) : `<div class="wfs-fields">${list.map(field).join('')}</div>`;
+    return `<section class="wfs-group" aria-label="${name}"><h4>${name}${key === 'lora' ? wfsQ(`${id}-lora`, 'a LoRA') : ''}</h4>${key === 'lora' ? wfsTip(`${id}-lora`, WFS_TIPS.lora) : ''}${help ? `<p class="wfs-help">${help}</p>` : ''}${body}</section>`;
+  }).join('') + (rare.length ? `<details class="wfs-more"${moreOpen || rareChanged ? ' open' : ''}><summary>More${rareChanged ? ` · ${rareChanged} changed` : ''}${CP_CHEVRON}</summary>
+    <div class="wfs-fields">${rare.map(field).join('')}</div></details>` : '');
+}
+document.addEventListener('input', ev => {
+  if (!ev.target.matches('.wfs-slide input')) return;
+  const v = Number(ev.target.value);
+  ev.target.nextElementSibling.textContent = v === 0 ? 'Off' : v.toFixed(2);
+});
+// Switched on again, a LoRA gets the strength it has without a change here.
+function wfsSwitched(wf, el, project = {}) {
+  const c = wf.controls.find(x => x.key === el.dataset.wfsSwitch), base = wfsBase(c, project);
+  return el.checked ? (base === 0 ? c.value || 1 : undefined) : base === 0 ? undefined : 0;
 }
 // What was typed, or undefined when it says no more than what holds anyway.
 function wfsTyped(wf, el, project = {}) {
@@ -9879,16 +9945,20 @@ function wfsTyped(wf, el, project = {}) {
   const value = c.choices ? el.value : el.value.trim() === '' ? wfsBase(c, project) : Number(el.value);
   return value === wfsBase(c, project) ? undefined : value;
 }
-function wfsDetailsHtml(inner, count, cls, open) {
-  return `<details class="wfs ${cls}"${open ? ' open' : ''}><summary><span>Advanced</span><span class="wfs-count">${count ? `${count} changed` : ''}</span>${CP_CHEVRON}</summary>
+function wfsDetailsHtml(inner, wf, own, project, cls, open) {
+  const changed = (wf.controls || []).filter(c => c.key in own && own[c.key] !== wfsBase(c, project || {}));
+  const said = changed.map(c => `${c.label} ${c.group === 'lora' && own[c.key] === 0 ? 'off' : wfsShort(own[c.key])}`).join(', ');
+  return `<details class="wfs ${cls}"${open ? ' open' : ''}><summary><span class="wfs-title"><b>Advanced</b>
+    <span class="wfs-said">${changed.length ? esc(said) : project ? "Same as the project" : 'Defaults'}</span></span>
+    ${changed.length ? `<span class="wfs-count">${changed.length} changed</span>` : ''}${CP_CHEVRON}</summary>
     <div class="wfs-body">${inner}</div></details>`;
 }
-function videoSettingsHtml(row, wf) {
+function videoSettingsHtml(row, wf, moreOpen) {
   if (row.uploaded || !(row.positive_prompt || '').trim() || !(wf.controls || []).length) return '';
   const own = wfsOwn(wf, row.workflow_settings), project = wfsOwn(wf, state.projectWorkflowSettings);
   return wfsDetailsHtml(`<p class="wfs-help">For this video only. Saved as you change it, used by the next render.</p>
-    <p class="wfs-error" role="alert" hidden></p>${wfSettingsHtml(wf, own, project, `wfs-${row.number}`)}`,
-    wfsCount(wf, own, project), 'wfs-video', (state.wfsOpen || {})[row.number]);
+    <p class="wfs-error" role="alert" hidden></p>${wfSettingsHtml(wf, own, project, `wfs-${row.number}`, moreOpen)}`,
+    wf, own, project, 'wfs-video', (state.wfsOpen || {})[row.number]);
 }
 async function saveVideoSetting(el, key, value) {
   const box = el.closest('.wfs-video'), tr = el.closest('tr'), number = parseInt(tr.dataset.number, 10);
@@ -9906,7 +9976,7 @@ async function saveVideoSetting(el, key, value) {
   // Only the list is drawn again: a prompt being typed beside it stays.
   if (!box.isConnected) return;
   const focus = document.activeElement && document.activeElement.id;
-  box.outerHTML = videoSettingsHtml(row, wf);
+  box.outerHTML = videoSettingsHtml(row, wf, !!box.querySelector('.wfs-more[open]'));
   const again = focus && document.getElementById(focus);
   if (again) again.focus();
 }
@@ -13055,6 +13125,7 @@ function wireCreativePage(container) {
       }
     }
     if (t.dataset.wfs) cpSetSetting(t.dataset.wfs, wfsTyped(cpWorkflow(document.getElementById('cp-workflow').value), t));
+    if (t.dataset.wfsSwitch) cpSetSetting(t.dataset.wfsSwitch, wfsSwitched(cpWorkflow(document.getElementById('cp-workflow').value), t));
     if (t.id === 'cp-size') {
       const wrap = document.getElementById('cp-size-custom-wrap');
       wrap.hidden = t.value !== 'custom';
@@ -13143,11 +13214,11 @@ function cpDrawAdvanced(force) {
   const box = document.getElementById('cp-advanced'), wf = cpWorkflow(document.getElementById('cp-workflow').value);
   if (!force && creativePage.advancedFor === wf.id) return;
   creativePage.advancedFor = wf.id;
-  const open = !!box.querySelector('details[open]'), focus = document.activeElement && document.activeElement.id;
+  const open = !!box.querySelector('.wfs-project[open]'), more = !!box.querySelector('.wfs-more[open]'), focus = document.activeElement && document.activeElement.id;
   const own = wfsOwn(wf, creativePage.settings);
   box.innerHTML = !(wf.controls || []).length ? '' : wfsDetailsHtml(
-    `<p class="wfs-help">For every video of this project made with ${esc(wfName(wf))}. A video can have its own on its page.</p>${wfSettingsHtml(wf, own, null, 'cp-wfs')}`,
-    wfsCount(wf, own), 'wfs-project', open);
+    `<p class="wfs-help">For every video of this project made with ${esc(wfName(wf))}. A video can have its own on its page.</p>${wfSettingsHtml(wf, own, null, 'cp-wfs', more)}`,
+    wf, own, null, 'wfs-project', open);
   const again = focus && box.querySelector(`#${CSS.escape(focus)}`);
   if (again) again.focus();
 }

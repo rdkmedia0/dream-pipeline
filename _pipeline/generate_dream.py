@@ -433,7 +433,6 @@ class WorkflowFailed(RuntimeError):
         super().__init__(_comfyui_error_text(status))
         self.out_of_memory = _ran_out_of_memory(status)
         self.step = str((_execution_error(status) or {}).get("node_id") or "")
-        self.seeds = None       # those it was sent with (run_once)
 
 
 class _JobLost(RuntimeError):
@@ -1369,11 +1368,7 @@ def run_once(spec, template, workflow_cfg, comfyui_base, comfyui_output_dir, see
         seeds, randomize_seeds, image_filename=image_filename, image_filenames=image_filenames,
         guide_strengths=guide_strengths, settings=settings)
     print(f"[generate_dream] seeds: {', '.join(map(str, used_seeds))}", flush=True)
-    try:
-        history_entry = run_job(comfyui_base, prompt)
-    except WorkflowFailed as e:
-        e.seeds = used_seeds
-        raise
+    history_entry = run_job(comfyui_base, prompt)
     video_item = find_output_video(history_entry)
     tmp_video_path = download_or_locate(comfyui_base, video_item, comfyui_output_dir)
     try:
@@ -1615,8 +1610,7 @@ def _render(args, result):
         print(f"[generate_dream] workflow settings: {', '.join(f'{k} {v}' for k, v in changed().items())}", flush=True)
     reroll = False
     failures = []
-    attempt = 1
-    while attempt <= MAX_ATTEMPTS:
+    for attempt in range(1, MAX_ATTEMPTS + 1):
         started = time.monotonic()
         try:
             set_stage(f"{workflow_name} (video)")
@@ -1642,17 +1636,12 @@ def _render(args, result):
         except (ComfyUINotAnswering, JobStopped):
             raise  # waited long enough already / the human's own choice
         except WorkflowFailed as e:
-            # It would fail the same way again, unless the finished drawing
-            # only has to be decoded in smaller pieces. ComfyUI still has the
-            # drawing: with the same seeds it goes on from there.
-            smaller = comfy_wiring.smaller_pieces(workflow_cfg, settings, e.step) if e.out_of_memory else None
-            if not smaller:
-                raise
-            settings = {**settings, **smaller}
-            dream_step.remember_workflow_settings(spec, workflow_id, smaller)
-            print(f"[generate_dream] >>> the GPU ran out of memory while decoding the video. Decoding it in smaller "
-                  f"pieces ({', '.join(f'{k} {v}' for k, v in changed().items())}), and keeping that for the next videos.", flush=True)
-            seeds, args.randomize_seeds, reroll = e.seeds or seeds, False, False
+            # It would fail the same way again. What to change is the human's choice.
+            advice = comfy_wiring.memory_advice(workflow_cfg, settings, e.step) if e.out_of_memory else ""
+            if advice:
+                e.args = (f"The GPU ran out of memory while unpacking the finished video. Under Advanced on the video's "
+                          f"page, a lower {advice} may help.",)
+            raise
         except Exception as e:
             # Every try's reason goes in the log the moment it fails: the
             # next try may work, and then nobody would ever learn why the
@@ -1665,7 +1654,6 @@ def _render(args, result):
             reroll = isinstance(e, UnusableVideo)
             if attempt < MAX_ATTEMPTS:
                 print(f"[generate_dream] trying again with {'new' if reroll else 'the same'} seeds...", flush=True)
-            attempt += 1
     result["error"] = (f"both tries failed: {failures[0]}" if len(set(failures)) == 1 else
                        "; ".join(f"try {i} failed: {why}" for i, why in enumerate(failures, 1)))
 

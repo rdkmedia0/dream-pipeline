@@ -246,11 +246,9 @@ class TriesTest(_Case):
     def main(self, *outcomes):
         tries = []
 
-        self.settings = []
 
-        def run_once(spec, template, cfg, base, out, seeds, randomize, settings=None, **_kwargs):
+        def run_once(spec, template, cfg, base, out, seeds, randomize, **_kwargs):
             tries.append((seeds, randomize))
-            self.settings.append(settings)
             outcome = outcomes[len(tries) - 1]
             if isinstance(outcome, Exception):
                 raise outcome
@@ -291,20 +289,16 @@ class TriesTest(_Case):
             self.assertEqual((len(tries), code, result["ok"], result["out_of_memory"]), (1, 1, False, memory))
             self.assertIn("Decode step", result["error"])
 
-    def test_out_of_memory_while_decoding_goes_on_in_smaller_pieces(self):
-        controls = [{"key": f"9|{name}", "group": "memory", "label": name, "step_of": "9", "name": name, "value": value,
-                     "node": "9", "field": name, "whole": True} for name, value in (("temporal_size", 2048), ("temporal_overlap", 8))]
-        graph = {"9": {"class_type": "Decode", "inputs": {"temporal_size": 2048, "temporal_overlap": 8}}}
+    def test_out_of_memory_while_decoding_stops_and_says_what_may_help(self):
+        controls = [{"key": "9|temporal_size", "group": "memory", "label": "Frames at a time", "step_of": "9", "name": "temporal_size",
+                     "value": 2048, "node": "9", "field": "temporal_size", "whole": True}]
+        graph = {"9": {"class_type": "Decode", "inputs": {"temporal_size": 2048}}}
         self.patch(gd, "load_workflow_template", lambda *a, **k: ({"controls": controls, "seeds": []}, graph))
-        failed = gd.WorkflowFailed({"messages": [["execution_error", {
-            "node_id": "9", "node_type": "Decode", "exception_message": "out of memory"}]]})
-        failed.seeds = [7, 8]
-        tries, log, result, _ = self.main(failed, None)
-        smaller = {"9|temporal_size": 64, "9|temporal_overlap": 16}
-        self.assertTrue(result["ok"], result)
-        self.assertEqual((tries[1], self.settings), (([7, 8], False), [{}, smaller]))    # the drawing it still has
-        self.assertIn("smaller pieces", log)
-        self.assertEqual(list(ds.project_workflow_settings().values()), [smaller])       # the next video starts with it
+        tries, _, result, _ = self.main(gd.WorkflowFailed({"messages": [["execution_error", {
+            "node_id": "9", "node_type": "Decode", "exception_message": "out of memory"}]]}))
+        self.assertEqual((len(tries), result["ok"], result["out_of_memory"]), (1, False, True))
+        self.assertIn("a lower Frames at a time (now 2048) may help", result["error"])
+        self.assertEqual(ds.project_workflow_settings(), {})       # nothing is changed by itself
 
     def test_no_second_try_after_waiting_for_comfyui_in_vain(self):
         tries, _, result, _ = self.main(gd.ComfyUINotAnswering("no answer for 10 min"))

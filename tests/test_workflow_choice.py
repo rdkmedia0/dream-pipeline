@@ -189,20 +189,21 @@ class SettingsTest(_Case):
         self.assertEqual(ds.render_workflow_settings(self.spec(), TEXT), {"1|steps": 30})
         self.assertEqual(ds.render_workflow_settings(self.spec(), TWO), {})
 
+    def test_the_tool_s_default_holds_until_another_value_is_chosen(self):
+        self.spec(workflow="fp8_t2v", workflow_id=TEXT)
+        registry = ds.load_custom_workflows()
+        registry[TEXT]["controls"][0]["default"] = 8        # the workflow's own is 20
+        ds.save_custom_workflows(registry)
+        self.assertEqual(ds.render_workflow_settings(self.spec(), TEXT), {"1|steps": 8})
+        self.assertEqual(self.save(**{"1|steps": 8})["workflow_settings"], {})
+        self.assertEqual(self.save(**{"1|steps": 20})["workflow_settings"], {"saved/words": {"1|steps": 20}})
+        self.assertEqual(ds.render_workflow_settings(self.spec(), TEXT), {"1|steps": 20})
+
     def test_a_wrong_value_saves_nothing(self):
         self.save(**{"1|steps": 30})
         with self.assertRaisesRegex(ValueError, "Steps must be between 1 and 50"):
             self.save(**{"1|steps": 90})
         self.assertEqual(ds.project_workflow_settings(), {"saved/words": {"1|steps": 30}})
-
-    def test_what_a_render_found_is_kept_where_the_value_came_from(self):
-        spec = self.spec(workflow="fp8_t2v", workflow_id=TEXT) and {**self.spec(), "number": N}
-        ds.remember_workflow_settings(spec, TEXT, {"1|steps": 5})
-        self.assertEqual((ds.project_workflow_settings(), self.spec().get("workflow_settings")), ({"saved/words": {"1|steps": 5}}, None))
-        self.video(**{"1|steps": 40})
-        ds.remember_workflow_settings(spec, TEXT, {"1|steps": 4})
-        self.assertEqual(self.spec()["workflow_settings"], {"saved/words": {"1|steps": 4}})
-        self.assertEqual(ds.project_workflow_settings(), {"saved/words": {"1|steps": 5}})
 
 
 class FirstAndLastTest(_Case):

@@ -13,7 +13,7 @@ PAGE = (PIPELINE / "web_ui.py").read_text(encoding="utf-8")
 class PhoneLayoutTest(unittest.TestCase):
     def test_script_and_styles_switch_at_the_same_width(self):
         script = re.search(r"phoneLayout = window\.matchMedia\('\(max-width: (\d+)px\)'\)", PAGE).group(1)
-        self.assertEqual({script}, set(re.findall(r"max-width: (\d+)px\) \{", CSS)))
+        self.assertEqual({script}, set(re.findall(r"@media[^{]*max-width: (\d+)px\) \{", CSS)))
 
     def test_every_hover_style_is_for_a_mouse_only(self):
         """On a touch screen a hover style sticks after the tap."""

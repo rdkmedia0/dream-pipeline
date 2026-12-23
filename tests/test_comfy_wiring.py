@@ -245,10 +245,16 @@ class SettingsTest(unittest.TestCase):
 
     def test_what_is_offered(self):
         self.assertEqual({k: c["value"] for k, c in self.by.items()}, {
-            "Tile size": 512, "Tile overlap": 64, "Frames per piece": 2048, "Frames shared by two pieces": 8,
+            "Tile size": 512, "Tile overlap": 64, "Frames at a time": 2048, "Frames shared with the next": 8,
             "x": 0.3, "flow": 0.8, "Model file": "ltx-2.5-a.gguf", "Steps 1": 20, "Steps 2": 4, "Guidance 1": 1.0, "Guidance 2": 2.0,
             "Sampler 1": "euler", "Sampler 2": "dpm", "Picture compression": 18})
         self.assertEqual(self.by["Model file"]["choices"], ["ltx-2.5-a.gguf", "ltx-2.5-b.gguf"])    # never another model
+
+    def test_no_more_than_64_frames_are_decoded_at_a_time(self):
+        self.assertEqual({k: c["default"] for k, c in self.by.items() if "default" in c},
+                         {"Frames at a time": 64, "Frames shared with the next": 16})
+        self.prompt["6"]["inputs"].update(temporal_size=32)        # already less: left alone
+        self.assertFalse([c for c in cw.controls(self.prompt, self.TYPES, {}) if "default" in c])
 
     def test_values_go_where_they_belong(self):
         prompt, said = self.applied(Steps_1=30, flow=0, x=0, Model_file="ltx-2.5-b.gguf", Picture_compression=30, Guidance_2=2.0)
@@ -269,14 +275,10 @@ class SettingsTest(unittest.TestCase):
         found = cw.controls(self.prompt, self.TYPES, {"lengths": [{"node": "8", "field": "value"}]})
         self.assertNotIn("Steps 1", [c["label"] for c in found])
 
-    def test_smaller_pieces_until_there_is_nothing_smaller(self):
-        values = {}
-        for tile, frames in ((512, 64), (256, 64)):
-            values.update(cw.smaller_pieces(self.wiring, values, "6"))
-            now = {**{c["key"]: c["value"] for c in self.wiring["controls"]}, **values}
-            self.assertEqual((now["6|tile_size"], now["6|temporal_size"]), (tile, frames))
-        self.assertIsNone(cw.smaller_pieces(self.wiring, values, "6"))
-        self.assertIsNone(cw.smaller_pieces(self.wiring, {}, "5"))      # not the step that decodes
+    def test_out_of_memory_names_the_settings_that_may_help(self):
+        key = self.by["Frames at a time"]["key"]
+        self.assertEqual(cw.memory_advice(self.wiring, {key: 64}, "6"), "Frames at a time (now 64) or Tile size (now 512)")
+        self.assertEqual(cw.memory_advice(self.wiring, {}, "5"), "")      # not the step that decodes
 
 
 class RenderTest(unittest.TestCase):

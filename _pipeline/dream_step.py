@@ -469,7 +469,7 @@ def _describe_workflow(filename, type_, entry=None):
     return {"id": filename, "title": entry.get("title") or filename.removesuffix(".json"), "builtin": builtin,
             "type": type_, "workflow": TYPE_TO_WORKFLOW[type_], "slots": list(slots), "label": slots_label(slots),
             "settings_key": entry.get("template") or filename,
-            "controls": [{k: c[k] for k in ("key", "group", "label", "value", "min", "max", "step", "choices", "whole") if k in c}
+            "controls": [{k: c[k] for k in ("key", "group", "name", "label", "value", "default", "min", "max", "step", "choices", "whole") if k in c}
                          for c in entry.get("controls") or []],
             "weights": [s for s in slots if s in (weights or ())], "max_s": comfy_wiring.longest(entry)}
 
@@ -1420,14 +1420,15 @@ def project_workflow_settings():
 
 
 def render_workflow_settings(spec, workflow_id):
-    """{key: value} a render sends: the video's own over the project's."""
+    """{key: value} a render sends: the video's own over the project's, over
+    this tool's defaults."""
     key = workflow_settings_key(workflow_id)
-    return {**project_workflow_settings().get(key, {}), **_settings_in(spec).get(key, {})}
+    return {**{c["key"]: c["default"] for c in workflow_controls(workflow_id) if "default" in c}, **project_workflow_settings().get(key, {}), **_settings_in(spec).get(key, {})}
 
 
 def clean_workflow_settings(sent):
     """What the Creative tab sends, {workflow: {key: value}}, over what is
-    kept. A value that is the workflow's own isn't kept: it stays its own."""
+    kept. A value that is the default isn't kept: it follows the default."""
     import comfy_wiring
     out = dict(project_workflow_settings())
     known = {e["template"]: e.get("controls") or [] for e in load_custom_workflows().values() if e.get("template")}
@@ -1436,7 +1437,7 @@ def clean_workflow_settings(sent):
             continue
         found = {c["key"]: c for c in known[name]}
         out[name] = {k: v for k, v in ((k, comfy_wiring.clean_setting(found[k], v)) for k, v in values.items() if k in found)
-                     if v != found[k]["value"]}
+                     if v != comfy_wiring.default_of(found[k])}
     return {k: v for k, v in out.items() if v}
 
 
@@ -1458,19 +1459,6 @@ def save_video_workflow_settings(number, workflow_id, values):
             mine[name] = comfy_wiring.clean_setting(found[name], value)
     merge_and_write_spec(number, {"workflow_settings": {k: v for k, v in {**kept, key: mine}.items() if v}})
     return mine
-
-
-def remember_workflow_settings(spec, workflow_id, values):
-    """Keeps what a render found to work, where the value in use came from:
-    the video's own settings, else the project's."""
-    key, number = workflow_settings_key(workflow_id), spec["number"]
-    own = _settings_in(load_json(DATA_DIR / f"spec_{number:03d}.json", {})).get(key, {})
-    if set(own) & set(values):
-        save_video_workflow_settings(number, workflow_id, values)
-        return
-    kept = project_workflow_settings()
-    _video_defaults_path().write_text(json.dumps({**_video_defaults(), "workflow_settings": {
-        **kept, key: {**kept.get(key, {}), **values}}}, indent=2) + "\n", encoding="utf-8")
 
 
 def project_concept_directive():
