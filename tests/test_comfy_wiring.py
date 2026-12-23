@@ -6,6 +6,8 @@ Run from the repo root:  python -m unittest discover -s tests
 import json
 import sys
 import tempfile
+import time
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -236,6 +238,27 @@ class PickTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "test video"):
             web_ui.h_workflow_files_select({}, {"type": "t2v", "filename": out["filename"]})
         self.assertTrue(web_ui.h_workflow_files_detect({}, {"type": "t2v", "filename": out["filename"]})["confident"])
+
+    def test_a_test_video_shows_in_every_project_until_it_is_answered(self):
+        out, go = self.use(), threading.Event()
+        body = {"type": "t2v", "filename": out["filename"], "wiring": out["wiring"]}
+        def render(test_id, *args):
+            go.wait(5)
+            web_ui._TEST_RENDER_RESULTS[test_id] = {"ok": True}
+        waiting = lambda: web_ui.h_workflow_files_list({}, None)["tests"].get("t2v")
+        with mock.patch.object(web_ui, "_run_workflow_test_render", render), \
+                mock.patch.object(web_ui, "_project_from_qs", return_value="Any"):
+            job = web_ui.h_workflow_files_test({}, body)["job_id"]
+            self.assertIn(job, [j["job_id"] for j in web_ui.h_active_jobs({}, None)["jobs"]])
+            self.assertIsNone(waiting()["ok"])
+            go.set()
+            for _ in range(100):
+                if waiting()["ok"]:
+                    break
+                time.sleep(0.02)
+            self.assertEqual((waiting()["ok"], waiting()["filename"]), (True, out["filename"]))
+        web_ui.h_workflow_files_confirm({}, {**body, "accept": False})
+        self.assertIsNone(waiting())
 
     def confirmed(self):
         out = self.use()

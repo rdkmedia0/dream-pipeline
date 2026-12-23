@@ -2427,6 +2427,9 @@ def h_youtube_analytics_ai_review(qs, body):
 # discover -> detect wiring -> real test render -> human confirms ->
 # persisted to custom_workflows.json.
 _TEST_RENDER_RESULTS = {}
+# {type: the test that waits for a yes or no}, so any open page can show it,
+# not only the one that started it.
+_WORKFLOW_TESTS = {}
 
 
 def _test_render_dir():
@@ -2461,7 +2464,11 @@ def h_workflow_files_list(qs, body):
     active = {t: ds.active_custom_workflow_for_type(t)[0] for t in ("t2v", "i2v", "fml")}
     confirmed = {fn: entry.get("type") for fn, entry in registry.items() if not entry.get("untested")}
     titles = {fn: entry["title"] for fn, entry in registry.items() if entry.get("title")}
-    return {"buckets": buckets, "active": active, "confirmed": confirmed, "titles": titles,
+    tests = {}
+    for t, test in list(_WORKFLOW_TESTS.items()):
+        result = _TEST_RENDER_RESULTS.get(test["test_id"])
+        tests[t] = {**test, "ok": result and result["ok"], "error": (result or {}).get("error")}
+    return {"tests": tests, "buckets": buckets, "active": active, "confirmed": confirmed, "titles": titles,
             "builtin": BUILTIN_WORKFLOW_FILES, "system": sorted(SYSTEM_WORKFLOW_FILES)}
 
 
@@ -2728,6 +2735,7 @@ def h_workflow_files_test(qs, body):
     test_id = uuid.uuid4().hex[:12]
     job_id = _start_job(None, "workflow_wiring_test", None,
                          _run_workflow_test_render, test_id, graph_path, wiring, test_image_paths)
+    _WORKFLOW_TESTS[type_] = {"filename": body["filename"], "wiring": wiring, "job_id": job_id, "test_id": test_id}
     return {"job_id": job_id, "test_id": test_id}
 
 
@@ -2737,6 +2745,9 @@ def h_workflow_files_confirm(qs, body):
     whatever was active before); no is a pure no-op, since nothing was
     ever written until this call."""
     accept = bool(body.get("accept"))
+    test = _WORKFLOW_TESTS.get(body.get("type"))
+    if test and test["filename"] == body.get("filename"):
+        del _WORKFLOW_TESTS[body["type"]]
     if not accept:
         return {"ok": True, "saved": False}
     type_ = body.get("type")
@@ -2819,12 +2830,13 @@ def h_active_jobs(qs, body):
     there was just no UI for "a job is already running, reconnect to
     it." kind is included so the frontend only auto-resumes the ones it
     knows how to render a progress panel for (video-gen jobs --
-    "generate"/"rework"/"feedback-rework"), not e.g. a spec-write job."""
+    "generate"/"rework"/"feedback-rework"), not e.g. a spec-write job.
+    A workflow's test video belongs to no project, so it is in every list."""
     project = _project_from_qs(qs)
     with JOBS_LOCK:
         jobs = [{"job_id": jid, "kind": j["kind"], "numbers": j["numbers"]}
                 for jid, j in JOBS.items()
-                if j["project"] == project and j["status"] in ("queued", "running")]
+                if (j["project"] == project or j["kind"] == "workflow_wiring_test") and j["status"] in ("queued", "running")]
     return {"jobs": jobs}
 
 
@@ -3330,7 +3342,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.16.1</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.16.2</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
@@ -4990,6 +5002,13 @@ async function loadWorkflowFilesSection() {
   el.innerHTML = 'loading...';
   try {
     workflowFilesData = await api('GET', '/api/workflow-files');
+    // A test video started before this page opened, or on another device.
+    for (const [type, t] of Object.entries(workflowFilesData.tests || {})) {
+      if (workflowFilesPending[type]) continue;
+      workflowFilesPending[type] = { filename: t.filename, wiring: t.wiring, jobId: t.job_id, testId: t.test_id,
+        stage: t.ok ? 'review' : t.ok === false ? 'test-failed' : 'testing', explanation: t.error || '' };
+      if (t.ok === null) pollWorkflowTestJob(type);
+    }
     renderWorkflowFilesSection();
   } catch (e) {
     el.innerHTML = `<pre>ERROR: ${e.message}</pre>`;
@@ -5242,7 +5261,10 @@ function loadWorkflowTestImage(type, role, inputEl) {
 }
 
 function discardWorkflowFilePending(type) {
+  const p = workflowFilesPending[type];
   delete workflowFilesPending[type];
+  // The server forgets the test too, or it would be back on the next visit.
+  if (p && p.testId) api('POST', '/api/workflow-files/confirm', {type, filename: p.filename, accept: false}).catch(() => {});
   renderWorkflowFilesSection();
 }
 
@@ -5307,6 +5329,7 @@ async function confirmWorkflowFile(type, accept) {
       // WORKFLOWS already has, just confirm the built-in default stays
       // active (a no-op if it already was).
       await api('POST', '/api/workflow-files/select', {type, filename: ''});
+      await api('POST', '/api/workflow-files/confirm', {type, filename: p.filename, accept: false});
     } else {
       await api('POST', '/api/workflow-files/confirm', {type, filename: p.filename, wiring: p.wiring, accept});
     }
@@ -11256,6 +11279,8 @@ async function resumeWriteJobs() {
     active.filter(j => j.kind === 'write').forEach(j => trackWriteJob(j.job_id, j.numbers, state.project));
     const renders = active.filter(j => j.kind === 'generate' || j.kind === 'rework').map(j => j.job_id);
     if (renders.length) followRenderJobs(renders);
+    const tests = active.filter(j => j.kind === 'workflow_wiring_test').map(j => j.job_id);
+    if (tests.length) followRenderJobs(tests, testBarFrom);
   } catch (e) { /* tried again on the next load */ }
 }
 
@@ -11287,17 +11312,30 @@ function renderBarFrom(jobs) {
   }
 }
 
-// After a reload: follows renders started earlier, for the bar only.
+// The same bar for a workflow's test video, which has no number.
+function testBarFrom([job]) {
+  const running = job.status === 'queued' || job.status === 'running';
+  const s = job.elapsed_s || 0;
+  if (running) {
+    showJobBar({ id: 'test-bar', state: 'running', title: `Making a test video, ${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`,
+      detail: `${job.comfyui === 'rendering' && job.percent != null ? `This stage ${job.percent}% done. ` : 'Starting. '}Runs on the server, so you can leave this page.` });
+  } else if (job.status === 'failed') {
+    showJobBar({ id: 'test-bar', state: 'failed', title: 'The test video failed', detail: String(job.error || '').split('\n')[0] });
+  } else {
+    showJobBar({ id: 'test-bar', state: 'done', title: 'Test video ready', detail: 'Watch it in Settings, under Workflows.' });
+  }
+}
+
+// Follows renders started earlier or somewhere else, for the bar only.
 const followedRenders = new Set();
-async function followRenderJobs(ids) {
-  const key = ids.join(',');
-  if (followedRenders.has(key)) return;
-  followedRenders.add(key);
+async function followRenderJobs(ids, show = renderBarFrom) {
+  if (ids.every(id => followedRenders.has(id))) return;
+  ids.forEach(id => followedRenders.add(id));
   for (;;) {
     let jobs;
     try { jobs = await Promise.all(ids.map(id => api('GET', `/api/job/${id}`))); }
     catch (e) { await new Promise(r => setTimeout(r, 4000)); continue; }
-    renderBarFrom(jobs);
+    show(jobs);
     if (!jobs.some(j => j.status === 'queued' || j.status === 'running')) break;
     await new Promise(r => setTimeout(r, 3000));
   }
@@ -14175,6 +14213,8 @@ async function comfyuiReady(whatHappens, btn) {
     [{ label: 'Start anyway', value: true, primary: true }]);
 }
 
+// Work started on another device or by another program shows up by itself.
+setInterval(() => { if (!document.hidden) resumeWriteJobs(); }, 10000);
 setInterval(() => { if (!document.hidden && Date.now() - healthAt >= HEALTH_EVERY_MS - 1000) checkHealth(); }, 10000);
 document.addEventListener('visibilitychange', () => { if (!document.hidden && Date.now() - healthAt > 15000) checkHealth(); });
 
