@@ -319,15 +319,27 @@ def _pictures(view, notes):
         raise cc.ComfyError(f"It works from a video or sound ({clip}), which this tool doesn't have.")
     if len(loads) > 3:
         raise cc.ComfyError(f"It takes {len(loads)} pictures. This tool has up to 3.")
-    if len(loads) < 2:
+    if not loads:
         return loads, None
-    roles = {}
+    roles, shown = {}, []
     for node_id, field in loads:
         near = {view.title(node_id).lower()} | {_last(f) for _, f, _ in view.users.get(node_id, [])}
         words = set(re.findall(r"[a-z]+", " ".join(near)))
         role = next((r for r, names in ROLE_WORDS if words & set(names)), None)
         if role and role not in roles:
             roles[role] = (node_id, field)
+            continue
+        # The whole name of the input, and of the node it goes to: a list of
+        # reference pictures calls each one only "image_1".
+        for user, f, _ in view.users.get(node_id, []):
+            words |= set(re.findall(r"[a-z]+", f.lower()))
+            words |= {w.lower() for w in re.findall(r"[A-Z][a-z]+", view.prompt[user]["class_type"])}
+        if words & {"reference", "ref", "references", "refs", "subject", "subjects", "character", "characters"}:
+            shown.append(node_id)
+    if shown:
+        raise cc.ComfyError("It uses reference pictures: who or what appears, not when. This tool can't send those yet.")
+    if len(loads) == 1:
+        return loads, None
     if len(roles) == len(loads) and "middle" not in roles or set(roles) == {"first", "middle", "last"}:
         return loads, roles
     notes.append("It doesn't say which picture is which. They are used in its own order: check the test video.")
@@ -375,8 +387,6 @@ def fit(prompt, types, script=None):
         wiring["image_nodes"] = {role: n for role, (n, _) in roles.items()}
         wiring["image_field"] = loads[0][1]
         wiring["strengths"] = _strengths(view, {r: at for r, at in roles.items() if at[0] in prompt})
-        if "middle" not in roles:
-            notes.append("It takes the first and last picture. The middle one isn't used.")
     elif loads:
         wiring["image_node"], wiring["image_field"] = loads[0]
     wiring["size"] = _size(view, notes)

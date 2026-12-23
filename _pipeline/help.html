@@ -60,7 +60,7 @@
       <p>The same tool, laid out for one hand. The bar at the bottom switches between
          <b>Project</b> (Creative, Manage, Upload, Analytics), <b>Videos</b> and <b>Chat</b>. In Manage
          every Tale is a card: tap it to open its fields and pictures. Render and Save text stay in
-         reach above the bar. Tap any <b>?</b> or status pill to read its note. Setting the graph type
+         reach above the bar. Tap any <b>?</b> or status pill to read its note. Setting the workflow
          for many rows at once, and filtering by anything but the title, need a wider window.</p>
     </section>
 
@@ -164,7 +164,7 @@
         <dt>Positive prompt</dt><dd>The actual animation prompt. Must contain a <code>[Scene Setup]:</code> section and a <code>[Timeline & Audio Sync]:</code> section with at least 2 timestamped beats, each with its own <code>Video:</code> and <code>Audio:</code> lines.</dd>
         <dt>Negative prompt / Tags</dt><dd>Comma-separated, shown as removable pills — type a term and press Enter or comma to add it.</dd>
         <dt>Description</dt><dd>The public-facing YouTube description text.</dd>
-        <dt>Graph type</dt><dd>t2v / i2v / fml — see workflow types above.</dd>
+        <dt>Workflow</dt><dd>What makes the video. It decides which pictures the video takes, and the page shows those. New ones start with the project's default (Creative), or the tool's (Settings). Add more from ComfyUI in Settings, under Video workflows.</dd>
         <dt>AI direction</dt><dd>Free-text creative guidance for the AI, used only for fields still blank. Does nothing to fields you've already filled in — see the field-locking rule.</dd>
         <dt>Image(s)</dt><dd>Reference image slot(s) for i2v/fml. Auto-generate missing content only writes each blank slot's <em>prompt</em> text — the actual image (and the video itself) is only produced during Render video, using whatever prompt is saved at that point. A slot with a prompt but no image yet already counts as ready to render.
             Each picture says who drew it: Gemini, ComfyUI, or your own file. A picture that is replaced or removed
@@ -219,8 +219,8 @@
          in <code>_pipeline/</code>), each with its own fixed node layout. VRAM guard
          (<code>vram_guard.py</code>) automatically frees GPU memory held by a local model before
          a render starts, so Ollama and ComfyUI don't fight over the same GPU.</p>
-      <p>If a render fails right after switching a number to a new graph type, it's almost always
-         because that type's extra fields (image, i2v/fml prompts) haven't been filled in yet —
+      <p>If a render fails right after switching a number to a new workflow, it's almost always
+         because its extra fields (image, i2v/fml prompts) haven't been filled in yet —
          go back to Manage and fill them in, or just leave them blank and click Auto-generate
          missing content, which composes them automatically, then retry.</p>
       <p>If ComfyUI stops answering during a render, the render waits up to 10 minutes for it. If ComfyUI
@@ -501,8 +501,8 @@
       <details class="faq">
         <summary>"Switching to &lt;type&gt; needs [...], not yet set"</summary>
         <div class="body">
-          <p>Changing a number's graph type (e.g. t2v → i2v) requires that type's extra fields
-             (an image, or i2v/fml-specific prompts) to already exist. Load that number into
+          <p>A workflow that takes pictures needs its extra fields
+             (the pictures, or prompts to draw them from) to already exist. Load that number into
              Manage, fill those fields in — or leave them blank — click
              <strong>Auto-generate missing content</strong>, then retry the render.</p>
         </div>

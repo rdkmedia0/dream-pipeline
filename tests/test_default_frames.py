@@ -135,13 +135,10 @@ class PromptsWithTheScriptTest(_Case):
 
 
 class PageTest(unittest.TestCase):
-    def test_three_choices_and_weights_only_for_three_pictures(self):
-        self.assertIn("const CP_FRAMES = [['fp8_t2v', 'Text only'], ['i2v', 'First frame'], "
-                      "['fml2v', 'First, middle, last']];", SOURCE)
-        self.assertIn("""id="cp-weights"${d.default_workflow === 'fml2v' ? '' : ' hidden'}""", SOURCE)
-        self.assertIn("document.getElementById('cp-weights').hidden = now.fields.default_workflow !== 'fml2v';",
-                      SOURCE)
-        self.assertIn("[f.default_workflow, g.default_workflow]", SOURCE)
+    def test_weights_only_for_a_workflow_that_has_them(self):
+        self.assertIn("""id="cp-weights"${cpWorkflow(d.default_workflow_id).weights.length ? '' : ' hidden'}""", SOURCE)
+        self.assertIn("document.getElementById('cp-weights').hidden = !wf.weights.length;", SOURCE)
+        self.assertIn("[f.default_workflow_id, g.default_workflow_id]", SOURCE)
 
 
 if __name__ == "__main__":

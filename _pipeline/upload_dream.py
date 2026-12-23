@@ -628,7 +628,7 @@ _MODEL_FAMILIES = [
 _MODEL_FILE_EXTS = (".safetensors", ".gguf", ".ckpt", ".pt", ".pth", ".bin")
 
 
-def workflow_model_family(workflow_name):
+def workflow_model_family(workflow_name, workflow_id=None):
     """Best-effort name of the model family the given render workflow
     (spec["workflow"], e.g. "fml2v") loads -- read from the model
     filenames referenced by the workflow_api_*.json that would actually be
@@ -643,9 +643,8 @@ def workflow_model_family(workflow_name):
         path = cfg.get("path")
         workflow_type = dream_step.WORKFLOW_TO_TYPE.get(workflow_name)
         if workflow_type:
-            active_filename, active_entry = dream_step.active_custom_workflow_for_type(workflow_type)
-            if active_entry:
-                path = dream_step.workflow_file(active_filename)
+            chosen = dream_step.chosen_workflow({"workflow": workflow_name, "workflow_id": workflow_id})
+            path = dream_step.workflow_file(chosen["id"]) if chosen else None
         if not path or not Path(path).exists():
             return None
         graph = json.loads(Path(path).read_text(encoding="utf-8"))
@@ -681,7 +680,7 @@ def credit_model_name(spec, template):
     override = (template.get("credit_model") or "").strip()
     if override:
         return override
-    return workflow_model_family(spec.get("workflow"))
+    return workflow_model_family(spec.get("workflow"), spec.get("workflow_id"))
 
 
 def imported_snippet(spec):

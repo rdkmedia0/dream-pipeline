@@ -132,7 +132,7 @@ class WorkflowHowTest(unittest.TestCase):
         self.assertIn("'One key frame guides the video: it starts from this picture. '", PAGE)
         self.assertIn("'Three key frames guide the video: First (F), Middle (M) and Last (L). '", PAGE)
         self.assertIn("'Weight sets how closely the video matches each picture. '", PAGE)
-        self.assertIn('<p class="mf-wf-none mf-wf-how muted">${WORKFLOW_HOW[type]}</p>', PAGE)
+        self.assertIn('<p class="mf-wf-none mf-wf-how muted">${WORKFLOW_HOW[how]}</p>', PAGE)
         self.assertIn('aria-label="Weight: how closely the video matches this picture, 0 to 1"', PAGE)
 
 
@@ -270,7 +270,7 @@ class FrameButtonsTest(unittest.TestCase):
         self.assertIn("`Swap with ${SLOT_LETTER[to]}`", PAGE)
         self.assertIn("renameSlotImage(${number}, '${workflow}', '${slot}', '${to}')", PAGE)
         # F has no left arrow and L no right one: there is nothing there.
-        self.assertIn("const to = FML2V_SLOTS[at + dir];", PAGE)
+        self.assertIn("const to = wf.slots[at + dir];", PAGE)
         self.assertIn("return fml && hasImage && to", PAGE)
         # The Reference is a picture, so a swap takes it along.
         self.assertIn("state.refSlot[number] = ref === fromSlot ? toSlot : fromSlot;", PAGE)

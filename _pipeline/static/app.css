@@ -1477,17 +1477,14 @@ body.new-shell:not(.chat-open) .sidebar { display: none; }
   .tl-body:has(.tl-pickbar) { padding-bottom: 80px; }
 }
 
-/* The Workflow frame's tabs (v1.7.0): a choice, so the chosen one is filled
-   like a pressed chip, not underlined like a view tab. */
-#tale-page .mf-wf-tabs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; padding: 4px; margin-bottom: 12px; border-radius: 12px; background: var(--border-soft); }
-#tale-page .mf-wf-tabs button { min-height: 40px; padding: 0 8px; border: 0; border-radius: 9px; background: none; box-shadow: none; color: var(--muted-fg); font-size: 14px; font-weight: 600; transition: background-color 160ms ease, color 160ms ease; }
-#tale-page .mf-wf-tabs button[aria-checked="true"] { background: var(--card-bg); color: var(--fg); box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12); }
-#tale-page .mf-wf-tabs button:disabled:not([aria-checked="true"]) { opacity: 0.45; }
-#tale-page .mf-wf-tabs button:active:not(:disabled) { transform: scale(0.97); }
-@media (hover: hover) and (pointer: fine) { #tale-page .mf-wf-tabs button:not([aria-checked="true"]):not(:disabled):hover { color: var(--fg); } }
+/* The Workflow box's menu (F60): the workflow decides which pictures show
+   under it. */
+#tale-page .mf-wf-choice { margin-bottom: 12px; }
+#tale-page .mf-wf-pick { width: 100%; min-height: 44px; font-size: 16px; }
+#tale-page .mf-wf-reset { min-height: 32px; padding: 0 4px; border: 0; background: none; box-shadow: none; color: var(--accent); font: inherit; font-weight: 600; }
 #tale-page .mf-wf-none { margin: 2px 0 0; font-size: 14px; }
 #tale-page .mf-wf-how { margin: 2px 0 12px; line-height: 1.45; }
-@media (max-width: 900px) { #tale-page .mf-wf-tabs button { min-height: 44px; } }
+@media (max-width: 900px) { #tale-page .mf-wf-reset { min-height: 44px; } }
 
 /* Less noise on a Tale's page (v1.7.0). The Idea is the summary, under the
    title (the field itself is in the text, so the line goes when that opens).
@@ -1538,6 +1535,7 @@ body.new-shell:not(.chat-open) .sidebar { display: none; }
 #tale-page .mf-wf-body .mf-pic { width: 100%; }
 #tale-page .mf-wf-body > button { margin: 0; min-height: 40px; }
 #tale-page .mf-wf-fml { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px 12px; }
+#tale-page .mf-wf-two { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 #tale-page .mf-wf-fml > button { grid-column: 1 / -1; }
 #tale-page .mf-wf-i2v { display: flex; flex-direction: column; gap: 10px; }
 /* Side by side, F, M and L share their rows (subgrid): name, picture,
@@ -1546,6 +1544,8 @@ body.new-shell:not(.chat-open) .sidebar { display: none; }
    don't. The Reference sentence is on the picture here, not in a row. */
 @container wfbox (width > 600px) {
   #tale-page .mf-wf-fml { row-gap: 0; }
+  /* Two pictures keep the size they have as three. */
+  #tale-page .mf-wf-two { grid-template-columns: repeat(2, minmax(0, calc((100% - 24px) / 3))); }
   #tale-page .mf-wf-fml .mf-slot { display: grid; grid-template-rows: subgrid; grid-template-columns: minmax(0, 1fr); grid-row: span 6; row-gap: 0; gap: 0; align-content: start; min-width: 0; }
   #tale-page .mf-wf-fml .mf-slot > .mf-ctl { display: contents; }
   #tale-page .mf-wf-fml .mf-slot > .mf-frame-name,
@@ -1566,6 +1566,7 @@ body.new-shell:not(.chat-open) .sidebar { display: none; }
   #tale-page .mf-wf-fml .mf-slot[data-slot="first"] > * { grid-column: 1; }
   #tale-page .mf-wf-fml .mf-slot[data-slot="middle"] > * { grid-column: 2; }
   #tale-page .mf-wf-fml .mf-slot[data-slot="last"] > * { grid-column: 3; }
+  #tale-page .mf-wf-two .mf-slot[data-slot="last"] > * { grid-column: 2; }
   #tale-page .mf-wf-fml .mf-slot > .mf-frame-name { grid-row: 1; }
   #tale-page .mf-wf-fml .mf-slot > .mf-frame-name .mf-by { display: none; }
   #tale-page .mf-wf-fml .mf-slot > .mf-pic { grid-row: 2; cursor: pointer; }
@@ -1909,8 +1910,6 @@ body.new-shell:not(.chat-open) .sidebar { display: none; }
 .cp-chips { display: grid; grid-template-columns: repeat(auto-fill, minmax(56px, 1fr)); gap: 6px; }
 .cp-chip { position: relative; display: flex; min-width: 0; }
 /* Default frames: three equal chips whose labels may wrap, not 56px cells. */
-.cp-chips.cp-chips-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-.cp-chips-3 .cp-chip span { white-space: normal; text-align: center; line-height: 1.2; }
 .cp-chip input { position: absolute; opacity: 0; width: 1px; height: 1px; margin: 0; pointer-events: none; }
 .cp-chip span {
   flex: 1; display: flex; align-items: center; justify-content: center; min-height: 40px; padding: 0 4px;
@@ -2204,6 +2203,11 @@ a.st-file-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 
 .cl-item > summary { display: flex; flex-direction: column; justify-content: center; gap: 2px; min-height: 48px; padding: 8px 0; cursor: pointer; list-style: none; }
 .cl-item > summary::-webkit-details-marker { display: none; }
 .cl-item > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+/* The workflows in Settings (F60). */
+.wf-list { margin: 12px 0; border-bottom: 1px solid var(--border-soft); }
+.wf-video { width: 100%; max-width: 260px; max-height: 60vh; border-radius: 10px; background: #000; }
+#wf-default, .cl-body select, #cl-type, #cp-workflow { width: 100%; min-height: 44px; }
+.cl-meta b { font-weight: 600; color: var(--fg); }
 .cl-title { font-weight: 600; font-size: 14px; }
 .cl-item[open] > summary .cl-title { color: var(--accent); }
 .cl-meta, .cl-where { font-size: 13px; color: var(--muted-fg); }

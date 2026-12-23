@@ -123,7 +123,10 @@ class FitTest(unittest.TestCase):
         prompt = self.pictures("Frames", "last_frame", "first_frame", titles=("Load", "Load"))
         found = cw.fit(prompt, TYPES)[1]
         self.assertEqual((found["kind"], found["wiring"]["image_nodes"]), ("fml", {"last": "0", "first": "1"}))
-        self.assertIn("middle one isn't used", " ".join(found["notes"]))
+
+    def test_reference_pictures_are_refused_not_used_as_moments(self):
+        with self.assertRaisesRegex(cc.ComfyError, "reference pictures"):
+            cw.fit(self.pictures("Two", "a", "b", titles=("Reference 1", "Reference 2")), TYPES)
 
     def test_unnamed_pictures_go_in_order_and_it_says_so(self):
         found = cw.fit(self.pictures("Two", "a", "b"), TYPES)[1]
@@ -232,11 +235,11 @@ class PickTest(unittest.TestCase):
         out = self.use()
         self.assertEqual((out["type"], out["filename"]), ("t2v", "workflow_api_template_x__t2v.json"))
         files = web_ui.h_workflow_files_list({}, None)
-        self.assertIn(out["filename"], files["buckets"]["t2v"])
-        self.assertEqual((files["titles"][out["filename"]], files["active"]["t2v"]), ("My template", None))
-        self.assertNotIn(out["filename"], files["confirmed"])
+        mine = next(w for w in files["workflows"] if w["id"] == out["filename"])
+        self.assertEqual((mine["title"], mine["label"], mine["ready"]), ("My template", "Text only", False))
+        self.assertNotIn(out["filename"], [w["id"] for w in ds.workflow_choices()])
         with self.assertRaisesRegex(ValueError, "test video"):
-            web_ui.h_workflow_files_select({}, {"type": "t2v", "filename": out["filename"]})
+            web_ui.h_workflow_files_default({}, {"filename": out["filename"]})
         self.assertTrue(web_ui.h_workflow_files_detect({}, {"type": "t2v", "filename": out["filename"]})["confident"])
 
     def test_a_test_video_shows_in_every_project_until_it_is_answered(self):
@@ -245,7 +248,7 @@ class PickTest(unittest.TestCase):
         def render(test_id, *args):
             go.wait(5)
             web_ui._TEST_RENDER_RESULTS[test_id] = {"ok": True}
-        waiting = lambda: web_ui.h_workflow_files_list({}, None)["tests"].get("t2v")
+        waiting = lambda: web_ui.h_workflow_files_list({}, None)["tests"].get(out["filename"])
         with mock.patch.object(web_ui, "_run_workflow_test_render", render), \
                 mock.patch.object(web_ui, "_project_from_qs", return_value="Any"):
             job = web_ui.h_workflow_files_test({}, body)["job_id"]
@@ -256,7 +259,7 @@ class PickTest(unittest.TestCase):
                 if waiting()["ok"]:
                     break
                 time.sleep(0.02)
-            self.assertEqual((waiting()["ok"], waiting()["filename"]), (True, out["filename"]))
+            self.assertEqual((waiting()["ok"], waiting()["type"]), (True, "t2v"))
         web_ui.h_workflow_files_confirm({}, {**body, "accept": False})
         self.assertIsNone(waiting())
 
@@ -265,22 +268,26 @@ class PickTest(unittest.TestCase):
         web_ui.h_workflow_files_confirm({}, {"accept": True, "type": "t2v", "filename": out["filename"], "wiring": out["wiring"]})
         return out["filename"]
 
-    def test_confirmed_it_makes_the_videos(self):
+    def test_confirmed_it_makes_the_videos_that_pick_it(self):
         filename = self.confirmed()
         with mock.patch.object(ds, "project_render_settings", return_value=(512, 896, 24)):
-            cfg, template = gd.load_workflow_template("fp8_t2v")
+            self.assertEqual(gd.load_workflow_template("fp8_t2v")[0]["path"].name, "workflow_api_fp8_t2v.json")
+            cfg, template = gd.load_workflow_template("fp8_t2v", filename)
         self.assertEqual((cfg["path"], cfg["positive"], template["1"]["class_type"]), (self.dir / filename, "1", "Text"))
 
     def test_picked_again_the_one_in_use_is_left_alone(self):
         filename = self.confirmed()
-        self.assertNotEqual(self.use()["filename"], filename)
-        self.assertEqual(ds.active_custom_workflow_for_type("t2v")[0], filename)
+        again = self.use()
+        self.assertNotEqual(again["filename"], filename)
+        self.assertEqual([w["id"] for w in ds.workflow_choices() if not w["builtin"]], [filename])
+        titles = [w["title"] for w in web_ui.h_workflow_files_list({}, None)["workflows"] if not w["builtin"]]
+        self.assertEqual(sorted(titles), ["My template", "My template (2)"])
 
     def test_picking_it_later_looks_whether_its_models_are_still_there(self):
         filename = self.confirmed()
         self.types.pop("Noise")
         with self.assertRaisesRegex(ValueError, "no longer has Noise"):
-            web_ui.h_workflow_files_select({}, {"type": "t2v", "filename": filename})
+            web_ui.h_workflow_files_default({}, {"filename": filename})
 
     def test_too_short_for_the_project_is_said_before_rendering(self):
         filename = self.confirmed()
@@ -289,7 +296,7 @@ class PickTest(unittest.TestCase):
         ds.save_custom_workflows(registry)
         with mock.patch.object(ds, "project_render_settings", return_value=(512, 896, 24)), \
                 self.assertRaisesRegex(SystemExit, "up to 10 s"):
-            gd.load_workflow_template("fp8_t2v")
+            gd.load_workflow_template("fp8_t2v", filename)
 
     def test_both_folders_are_looked_in(self):
         (self.dir / "workflow_api_mine_i2v.json").write_text("{}", encoding="utf-8")

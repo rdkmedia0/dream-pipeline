@@ -296,6 +296,9 @@ DEFAULT_CONFIG = {
     # replaces it (see the reserve functions, stage_reserve onwards).
     # 0 turns the reserve off.
     "reserve_limit": 3,
+    # The workflow new videos start with (its file name), for projects that
+    # don't choose their own. Empty: the built-in Text only.
+    "default_workflow_id": "",
     # Render output size/duration lives in per-project CREATIVE.md
     # (Duration:/Resolution: lines, see project_render_settings())
     # since it's genuinely a per-channel decision, not pipeline-wide.
@@ -428,6 +431,123 @@ def active_custom_workflow_for_type(type_):
         if entry.get("type") == type_ and entry.get("active"):
             return filename, entry
     return None, None
+
+
+# --- Which workflow makes a video (F60) ------------------------------------
+#
+# A workflow already says which pictures it takes, so choosing one is the
+# only choice there is: "workflow" in a script stays the family (as every
+# older version and file knows it) and "workflow_id" names the workflow, by
+# its file. A script without one keeps rendering as it always did: the
+# built-in of its family, or the file once made active for that type.
+
+FRAME_SLOTS = ("first", "middle", "last")
+BUILTIN_WORKFLOW_FILES = {"t2v": "workflow_api_fp8_t2v.json", "i2v": "workflow_api_i2v.json",
+                          "fml": "workflow_api_fml2v.json"}
+_SLOTS_OF_TYPE = {"t2v": (), "i2v": ("image",), "fml": FRAME_SLOTS}
+_SLOT_LABELS = {(): "Text only", ("image",): "First picture", ("first", "last"): "First and last",
+                FRAME_SLOTS: "First, middle, last"}
+
+
+def workflow_slots(type_, wiring=None):
+    """The picture slots of a workflow, in order."""
+    nodes = (wiring or {}).get("image_nodes") if type_ == "fml" else None
+    return tuple(r for r in FRAME_SLOTS if r in nodes) if nodes else _SLOTS_OF_TYPE[type_]
+
+
+def slots_label(slots):
+    return _SLOT_LABELS.get(tuple(slots)) or ", ".join(s.capitalize() for s in slots)
+
+
+def _describe_workflow(filename, type_, entry=None):
+    import comfy_wiring
+    entry = entry or {}
+    slots = workflow_slots(type_, entry)
+    builtin = filename in BUILTIN_WORKFLOW_FILES.values()
+    weights = entry.get("strengths") if entry.get("fit") else FRAME_SLOTS if builtin and type_ == "fml" \
+        else entry.get("strength_nodes")
+    name = re.sub(r"^workflow_api_|\.json$", "", filename).replace("_", " ")
+    return {"id": filename, "title": "Built-in" if builtin else entry.get("title") or name, "builtin": builtin,
+            "type": type_, "workflow": TYPE_TO_WORKFLOW[type_], "slots": list(slots), "label": slots_label(slots),
+            "weights": [s for s in slots if s in (weights or ())], "max_s": comfy_wiring.longest(entry)}
+
+
+def workflow_choices():
+    """Every workflow a video can be made with: the built-in ones, and the
+    ones that passed their test video. Fewest pictures first."""
+    out = [_describe_workflow(f, t) for t, f in BUILTIN_WORKFLOW_FILES.items()]
+    out += [_describe_workflow(f, e["type"], e) for f, e in load_custom_workflows().items()
+            if e.get("type") in TYPE_TO_WORKFLOW and not e.get("untested") and f not in BUILTIN_WORKFLOW_FILES.values()
+            and workflow_file(f).exists()]
+    order = list(_SLOT_LABELS.values())
+    return sorted(out, key=lambda w: (order.index(w["label"]) if w["label"] in order else 9, not w["builtin"],
+                                      w["title"].lower()))
+
+
+def workflow_choice(workflow_id):
+    return next((w for w in workflow_choices() if w["id"] == workflow_id), None)
+
+
+def _family_choice(workflow):
+    """What a script that names no workflow renders with."""
+    type_ = WORKFLOW_TO_TYPE.get(workflow, "t2v")
+    filename, entry = active_custom_workflow_for_type(type_)
+    return _describe_workflow(filename, type_, entry) if entry else _describe_workflow(BUILTIN_WORKFLOW_FILES[type_], type_)
+
+
+def chosen_workflow(spec):
+    """The workflow a script is rendered with. None when it names one this
+    tool no longer has."""
+    family, workflow_id = spec.get("workflow") or "fp8_t2v", spec.get("workflow_id")
+    if not workflow_id:
+        return _family_choice(family)
+    found = workflow_choice(workflow_id)
+    # The family was changed without the page (an older version, the command line).
+    return _family_choice(family) if found and found["workflow"] != family else found
+
+
+def frame_slots(spec):
+    """Which of first, middle and last a script's workflow takes."""
+    if spec.get("workflow") != "fml2v":
+        return ()
+    found = chosen_workflow(spec)
+    return tuple(found["slots"]) if found else FRAME_SLOTS
+
+
+def settings_default_workflow():
+    return workflow_choice(load_config().get("default_workflow_id")) or _family_choice("fp8_t2v")
+
+
+def _workflow_id_for(existing, workflow, workflow_id=None):
+    """The workflow to save with a script: the one picked, else the one it
+    has, else the project's default when that is of the same family."""
+    if workflow_id:
+        found = workflow_choice(workflow_id)
+        if found is None:
+            raise SystemExit("[dream_step] That workflow is no longer in this tool. Pick another one.")
+        if found["workflow"] == workflow:
+            return workflow_id
+    if existing.get("workflow") == workflow:
+        return existing.get("workflow_id") or _family_choice(workflow)["id"]
+    default = project_default_choice()
+    return default["id"] if default["workflow"] == workflow else _family_choice(workflow)["id"]
+
+
+def workflow_users(workflow_id):
+    """Where a workflow is still needed, in words: as a default, or by a
+    video that isn't on YouTube yet."""
+    out = ["the default in Settings"] if load_config().get("default_workflow_id") == workflow_id else []
+    root = projects_root()
+    for data in sorted(root.glob("*/_data")) if root.is_dir() else []:
+        project = data.parent.name
+        if load_json(data / "video_defaults.json", {}).get("default_workflow_id") == workflow_id:
+            out.append(f"the default of {project}")
+        done = {e.get("number") for e in load_json(data / "index.json", []) if isinstance(e, dict) and e.get("published")}
+        for path in sorted(data.glob("spec_*.json")):
+            number = path.stem[5:]
+            if number.isdigit() and int(number) not in done and load_json(path, {}).get("workflow_id") == workflow_id:
+                out.append(f"#{int(number)} in {project}")
+    return out
 
 
 def list_ollama_models(ollama_url=None):
@@ -1160,12 +1280,36 @@ def project_guide_strengths_saved():
 DEFAULT_WORKFLOWS = ("fp8_t2v", "i2v", "fml2v")
 
 
-def project_default_workflow():
+def _video_defaults():
     try:
-        raw = json.loads(_video_defaults_path().read_text(encoding="utf-8")).get("default_workflow")
-    except (OSError, ValueError, AttributeError):
-        return "fp8_t2v"
-    return raw if raw in DEFAULT_WORKFLOWS else "fp8_t2v"
+        raw = json.loads(_video_defaults_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def project_default_choice():
+    """The workflow a new video of this project starts with: the project's
+    own, or the one in Settings. A project saved before v1.17.0 has only the
+    family, which was its own choice then and stays it."""
+    raw = _video_defaults()
+    if raw.get("default_workflow_id"):
+        return workflow_choice(raw["default_workflow_id"]) or settings_default_workflow()
+    if "default_workflow_id" not in raw and raw.get("default_workflow") in DEFAULT_WORKFLOWS:
+        return _family_choice(raw["default_workflow"])
+    return settings_default_workflow()
+
+
+def project_default_workflow():
+    return project_default_choice()["workflow"]
+
+
+def project_default_workflow_id():
+    """What the Creative tab shows as chosen: "" for "same as Settings"."""
+    raw = _video_defaults()
+    follows = not raw.get("default_workflow_id") and (
+        "default_workflow_id" in raw or raw.get("default_workflow") not in DEFAULT_WORKFLOWS)
+    return "" if follows else project_default_choice()["id"]
 
 
 def clean_default_workflow(value):
@@ -1234,6 +1378,7 @@ def creative_fields():
         "style2": styles[1] if len(styles) > 1 else "",
         "guide_strengths": project_guide_strengths(),
         "default_workflow": project_default_workflow(),
+        "default_workflow_id": project_default_workflow_id(),
         # When this tab was last saved, for its "All saved" line.
         "saved_at": int(max(saved)) if saved else None,
         "duration_s": duration_s,
@@ -1590,7 +1735,7 @@ def _target_duration_timestamp():
 # them after the fact, makes that failure mode structurally impossible: the
 # model is never in a position to invent a path because it's never asked
 # for one.
-CODE_OWNED_SPEC_FIELDS = ("number", "workflow", "image_path",
+CODE_OWNED_SPEC_FIELDS = ("number", "workflow", "workflow_id", "image_path",
                            "fml2v_first_image", "fml2v_middle_image", "fml2v_last_image")
 
 
@@ -1673,7 +1818,7 @@ def build_spec_request_payload(number, note=None, workflow=None):
             # required -- it would write one flat string instead, which
             # crashes every later read of this row (get_manage_row's
             # kf.get(...)).
-            if field == "fml2v_keyframe_prompts" and fml2v_images_satisfied(number):
+            if field == "fml2v_keyframe_prompts" and fml2v_images_satisfied(number, frame_slots(existing_spec or {})):
                 continue
             # These are still-image T2I/I2I prompts (see generate_keyframes),
             # not video content. Wording that describes ANIMATION produces
@@ -1682,15 +1827,7 @@ def build_spec_request_payload(number, note=None, workflow=None):
             # review every attempt, no matter how many retries run. Matches
             # build_keyframes_request_payload's schema_hint (the manage
             # table's own path to this same field) -- still POSE, never animation.
-            schema_hint[field] = (f"required for workflow={workflow!r} -- an OBJECT "
-                                   f"with keys \"first\", \"middle\", \"last\" (never a "
-                                   f"plain string). Each is a STILL-IMAGE description of "
-                                   f"that beat's held pose (appearance/pose/setting, NOT "
-                                   f"motion or action -- e.g. 'crouched low, weight "
-                                   f"forward' not 'stalking across the snow'); \"middle\"/"
-                                   f"\"last\" as a delta off \"first\": 'Maintain "
-                                   f"everything, but make X happen'. Write this FRESH to "
-                                   f"match the new story/direction.")
+            schema_hint[field] = _frame_prompts_hint(workflow, frame_slots(existing_spec or {}), "the new story/direction.")
     _ask_first_frame_prompt(number, workflow, schema_hint, {})
 
     trend_context = _quiet_spec_trend_context()
@@ -1764,6 +1901,19 @@ I2V_PROMPT_HINT = ("string -- still-image description of the opening frame (appe
                    "format; this is a separate, standalone field.")
 
 
+def _frame_prompts_hint(workflow, slots, match):
+    """How the AI returns a video's picture prompts: only the pictures its
+    workflow takes."""
+    slots = slots or FRAME_SLOTS
+    later = "/".join(f'"{s}"' for s in slots if s != "first")
+    return (f"required for workflow={workflow!r} -- an OBJECT with keys "
+            + ", ".join(f'"{s}"' for s in slots) +
+            " (never a plain string). Each is a STILL-IMAGE description of that beat's held pose "
+            "(appearance/pose/setting, NOT motion or action -- e.g. 'crouched low, weight forward' not "
+            f"'stalking across the snow'); {later} as a delta off \"first\": 'Maintain everything, but make "
+            f"X happen'. Write this FRESH to match {match}")
+
+
 def _ask_first_frame_prompt(number, workflow, schema_hint, locked_fields):
     """A 1-picture Tale's script request also asks for the picture's prompt
     (v1.13.3, the user: "When the user generates the script via ai, it
@@ -1775,7 +1925,7 @@ def _ask_first_frame_prompt(number, workflow, schema_hint, locked_fields):
         schema_hint["i2v_generate_image_prompt"] = I2V_PROMPT_HINT
 
 
-def build_row_spec_payload(number, locked_fields, note, workflow, show_existing_for_note=False):
+def build_row_spec_payload(number, locked_fields, note, workflow, show_existing_for_note=False, slots=FRAME_SLOTS):
     """Field-level variant of build_spec_request_payload for the web UI's
     manage table: instead of an all-or-nothing "note vs existing content"
     choice, the caller already knows exactly which fields the human typed
@@ -1814,19 +1964,11 @@ def build_row_spec_payload(number, locked_fields, note, workflow, show_existing_
             # model returning a flat string instead of the required
             # {"first"/"middle"/"last"} object, which crashes every later
             # read of this row.
-            if field == "fml2v_keyframe_prompts" and fml2v_images_satisfied(number):
+            if field == "fml2v_keyframe_prompts" and fml2v_images_satisfied(number, slots):
                 continue
             # See build_spec_request_payload's identical fix -- still
             # POSE, never animation (a single frame can't depict motion).
-            schema_hint[field] = (f"required for workflow={workflow!r} -- an OBJECT "
-                                   f"with keys \"first\", \"middle\", \"last\" (never a "
-                                   f"plain string). Each is a STILL-IMAGE description of "
-                                   f"that beat's held pose (appearance/pose/setting, NOT "
-                                   f"motion or action -- e.g. 'crouched low, weight "
-                                   f"forward' not 'stalking across the snow'); \"middle\"/"
-                                   f"\"last\" as a delta off \"first\": 'Maintain "
-                                   f"everything, but make X happen'. Write this FRESH to "
-                                   f"match the story, consistent with locked_fields below.")
+            schema_hint[field] = _frame_prompts_hint(workflow, slots, "the story, consistent with locked_fields below.")
     _ask_first_frame_prompt(number, workflow, schema_hint, locked_fields)
     if not schema_hint:
         return None
@@ -1881,7 +2023,7 @@ def _text_only_refusal(number, blank):
 
 
 def write_row_spec(number, workflow, fields, note, verbose=False, show_existing_for_note=False,
-                   text_only=False):
+                   text_only=False, workflow_id=None):
     """One manage-table row's spec write -- fields is every editable base
     field as currently shown in the table (blank string for "not filled
     in"). Non-blank fields are locked verbatim; blank ones are always
@@ -1918,7 +2060,7 @@ def write_row_spec(number, workflow, fields, note, verbose=False, show_existing_
         note = None
         if blank:
             raise SystemExit(_text_only_refusal(number, blank))
-    code_owned, error = determine_code_owned_spec_fields(number, workflow)
+    code_owned, error = determine_code_owned_spec_fields(number, workflow, workflow_id)
     if error:
         raise SystemExit(error)
 
@@ -1937,7 +2079,8 @@ def write_row_spec(number, workflow, fields, note, verbose=False, show_existing_
     # typo in a Tale already moved to Reviewed paid for an AI call and
     # replaced its keyframe prompts.
     payload = None if not blank and not note else build_row_spec_payload(
-        number, locked_fields, note, workflow, show_existing_for_note=show_existing_for_note)
+        number, locked_fields, note, workflow, show_existing_for_note=show_existing_for_note,
+        slots=frame_slots(code_owned))
     if payload is None:
         spec = dict(existing_on_disk)
         spec.update(locked_fields)
@@ -2012,7 +2155,8 @@ def generate_feedback_revision(number, workflow, fields, note, verbose=False, ma
     model = config.get("gemini_text_model") if backend == "gemini" else config.get("creative_model")
     model_label = f"{backend}:{model}" if model else backend
 
-    payload = build_row_spec_payload(number, locked_fields, note, workflow, show_existing_for_note=True)
+    payload = build_row_spec_payload(number, locked_fields, note, workflow, show_existing_for_note=True,
+                                     slots=frame_slots(code_owned))
     if payload is None:
         return None, model_label
     field_schema_hint = payload["schema_hint"]
@@ -2109,7 +2253,8 @@ def accept_feedback_revision(number, content):
     do_write_spec(number, json.dumps(content), negative_is_human=True)
 
 
-def write_row_keyframes(number, workflow, fields, verbose=False, text_only=False, keep_pictures=()):
+def write_row_keyframes(number, workflow, fields, verbose=False, text_only=False, keep_pictures=(),
+                        workflow_id=None):
     """One manage-table row's keyframe-prompt write. `fields` carries
     the prompt text of its slots: i2v -- {"i2v_generate_image_prompt": ...};
     fml2v -- {"first":..., "middle":..., "last":...}. A row whose images
@@ -2138,21 +2283,24 @@ def write_row_keyframes(number, workflow, fields, verbose=False, text_only=False
     composed."""
     if workflow not in ("i2v", "fml2v"):
         return
-    slots = ("image",) if workflow == "i2v" else ("first", "middle", "last")
+    before = load_json(DATA_DIR / f"spec_{number:03d}.json", {})
+    picked, workflow_id = workflow_id, _workflow_id_for(before, workflow, workflow_id)
+    if picked and before.get("workflow") == workflow and before.get("workflow_id") != workflow_id:
+        merge_and_write_spec(number, {"workflow_id": workflow_id})
+    slots = ("image",) if workflow == "i2v" else frame_slots({"workflow": workflow, "workflow_id": workflow_id})
     field_of = {"image": "i2v_generate_image_prompt"}
     typed = {slot: text for slot in slots
              if (text := (fields.get(field_of.get(slot, slot)) or "").strip())}
     if text_only and len(typed) < len(slots):
         raise SystemExit(_text_only_refusal(number, [f"{slot} image prompt" if workflow == "fml2v"
                                                      else "image prompt" for slot in slots if slot not in typed]))
-    before = load_json(DATA_DIR / f"spec_{number:03d}.json", {})
     if workflow == "i2v":
         saved = {"image": before.get("i2v_generate_image_prompt")}
         has_pictures = single_picture(number) is not None
     else:
         saved = before.get("fml2v_keyframe_prompts")
         saved = saved if isinstance(saved, dict) else {}
-        has_pictures = fml2v_images_satisfied(number)
+        has_pictures = fml2v_images_satisfied(number, slots)
     if has_pictures and all(text == (saved.get(slot) or "").strip() for slot, text in typed.items()):
         return  # already satisfied, nothing new to record
     # Every box empty and a full set saved: the script write just before
@@ -2164,9 +2312,10 @@ def write_row_keyframes(number, workflow, fields, verbose=False, text_only=False
 
     if len(typed) == len(slots):
         merge_and_write_spec(number, {"i2v_generate_image_prompt": typed["image"]} if workflow == "i2v"
-                             else {"fml2v_keyframe_prompts": typed})
+                             # The words of a picture this workflow doesn't take stay for one that does.
+                             else {"fml2v_keyframe_prompts": {**_saved_frame_prompts(saved), **typed}})
     else:
-        payload = build_keyframes_request_payload(number, len(slots))
+        payload = build_keyframes_request_payload(number, slots)
         if payload is None:
             raise SystemExit(f"[dream_step] #{number}: no spec exists yet.")
         locked_fields = {"first_frame_source": "online"}
@@ -2176,17 +2325,21 @@ def write_row_keyframes(number, workflow, fields, verbose=False, text_only=False
             payload["schema_hint"]["fml2v_keyframe_prompts"] = {
                 k: v for k, v in payload["schema_hint"]["fml2v_keyframe_prompts"].items()
                 if k not in typed}
-            payload["instructions"] += (f" first/middle/last already locked by the human: "
+            payload["instructions"] += (f" {'/'.join(slots)} already locked by the human: "
                                          f"{list(typed)} -- write ONLY the remaining "
                                          f"sub-key(s) shown in schema_hint's "
                                          f"fml2v_keyframe_prompts, consistent with those.")
             locked_fields["fml2v_keyframe_prompts"] = typed
         if not _generate_and_write_keyframes(number, _render_creative_prompt(payload, rules_for="pictures"), verbose=verbose,
-                                             extra_locked_fields=locked_fields):
+                                             extra_locked_fields=locked_fields, slots=slots):
             raise SystemExit(f"[dream_step] #{number}: the AI couldn't produce the image "
                               f"prompt(s) in a form that passed validation -- see the attempts "
                               f"above. Try clearer descriptions, or type them in yourself.")
     _settle_changed_prompts(number, workflow, saved, typed, keep_pictures)
+
+
+def _saved_frame_prompts(saved):
+    return {s: saved[s] for s in FRAME_SLOTS if isinstance(saved.get(s), str) and saved[s].strip()}
 
 
 def _settle_changed_prompts(number, workflow, saved, typed, keep_pictures):
@@ -2633,7 +2786,8 @@ def get_manage_row(number):
     spec_path = DATA_DIR / f"spec_{number:03d}.json"
     spec = json.loads(spec_path.read_text(encoding="utf-8")) if spec_path.exists() else {}
     # No script yet: the project's default frames (Creative tab).
-    workflow = spec.get("workflow") or project_default_workflow()
+    chosen = chosen_workflow(spec) if spec.get("workflow") else project_default_choice()
+    workflow = spec.get("workflow") or chosen["workflow"]
     index = load_json(INDEX_PATH, [])
     entry = next((e for e in index if isinstance(e, dict) and e.get("number") == number), None)
 
@@ -2649,7 +2803,7 @@ def get_manage_row(number):
         title, premise = entry.get("title", ""), premise or entry.get("premise", "")
 
     single_ok = single_picture(number) is not None
-    triple_ok = fml2v_images_satisfied(number)
+    triple_ok = fml2v_images_satisfied(number, chosen["slots"] if chosen and workflow == "fml2v" else FRAME_SLOTS)
     # find_reference_images is all-or-nothing between "real rendered
     # Dream folder" and "uploads staging" -- it only ever falls back to
     # staging when the real folder returned NOTHING across every slot.
@@ -2725,6 +2879,8 @@ def get_manage_row(number):
         "description": spec.get("description", ""),
         "tags": spec.get("tags", ""),
         "workflow": workflow,
+        # Its own even when the tool no longer has it, so the page can say so.
+        "workflow_id": chosen["id"] if chosen else spec.get("workflow_id"),
         "image_status": {"single": single_ok, "triple": triple_ok},
         "slot_has_image": slot_has_image,
         "pictures": pictures,
@@ -2738,16 +2894,17 @@ def get_manage_row(number):
     }
 
 
-def build_keyframes_request_payload(number, image_count):
+def build_keyframes_request_payload(number, slots):
     """Shared by write_row_keyframes (the manage table's real AI-generation
     path) and --interactive. Returns None if no spec exists yet for this
-    number. image_count: 1 -> i2v_generate_image_prompt, 3 ->
-    fml2v_keyframe_prompts."""
+    number. slots: ("image",) -> i2v_generate_image_prompt, else the ones of
+    first, middle and last its workflow takes -> fml2v_keyframe_prompts."""
+    image_count = len(slots)
     spec_path = DATA_DIR / f"spec_{number:03d}.json"
     if not spec_path.exists():
         return None
     spec = json.loads(spec_path.read_text(encoding="utf-8"))
-    if image_count == 1:
+    if tuple(slots) == ("image",):
         fields_needed = ["i2v_generate_image_prompt"]
         # Without an explicit prohibition, the model tends to copy
         # positive_prompt's own "[Scene Setup]:" section label onto the
@@ -2774,6 +2931,7 @@ def build_keyframes_request_payload(number, image_count):
                      "the snow')",
             "middle": "delta off first: 'Maintain everything, but make X happen'",
             "last": "delta off first: 'Maintain everything, but make Y happen'"}}
+        schema["fml2v_keyframe_prompts"] = {k: v for k, v in schema["fml2v_keyframe_prompts"].items() if k in slots}
     return {
         "number": number, "current_spec": spec, "image_count": image_count,
         "fields_needed": fields_needed, "schema_hint": schema,
@@ -3573,11 +3731,12 @@ def _validate_and_normalize_spec(number, spec, allow_custom_beats=False, positiv
     # get it right.
     if "fml2v_keyframe_prompts" in spec:
         kf = spec["fml2v_keyframe_prompts"]
-        if not isinstance(kf, dict) or set(kf) != {"first", "middle", "last"} or \
+        # Without a middle: a workflow that takes only the first and last.
+        if not isinstance(kf, dict) or not {"first", "last"} <= set(kf) <= set(FRAME_SLOTS) or \
                 not all(isinstance(v, str) and v.strip() for v in kf.values()):
             raise SystemExit(
                 f"[dream_step] \"fml2v_keyframe_prompts\" must be a JSON object with "
-                f"exactly the keys \"first\", \"middle\", \"last\", each a non-empty "
+                f"the keys \"first\", \"middle\" (when its workflow takes one) and \"last\", each a non-empty "
                 f"string -- got: {kf!r}")
 
     if isinstance(spec.get("positive_prompt"), str):
@@ -4041,7 +4200,8 @@ def do_review_images(number):
     Tale-by-Tale choices per CREATIVE.md, so the fallback must not
     hardcode "photorealistic nature-documentary style" as the only
     acceptable art style."""
-    images = find_reference_images(number)
+    images = [p for p in find_reference_images(number)
+              if p.stem not in _put_away_stems(load_json(DATA_DIR / f"spec_{number:03d}.json", {}))]
     if not images:
         print(f"[dream_step] no reference images found for #{number} to review.", flush=True)
         return
@@ -4325,12 +4485,21 @@ def delete_earlier_picture(number, slot, picture_id):
     earlier_picture_path(number, slot, picture_id).unlink()
 
 
-def fml2v_images_satisfied(number):
+def _put_away_stems(spec):
+    """The pictures in a 3-picture video's folder that its workflow doesn't
+    take: a middle one left from another workflow. It stays, unused."""
+    slots = frame_slots(spec)
+    return {IMAGE_SLOT_STEMS[s] for s in FRAME_SLOTS if s not in slots} if slots else set()
+
+
+def fml2v_images_satisfied(number, slots=FRAME_SLOTS):
     """True when three real, correctly-named (1/2/3) reference images
     already exist for this number -- fml2v_keyframe_prompts is only
     needed from the spec/keyframe-writing steps when this is False (see
     write_row_keyframes's own "nothing to write" case)."""
     images = find_reference_images(number)
+    if tuple(slots or FRAME_SLOTS) != FRAME_SLOTS:
+        return {IMAGE_SLOT_STEMS[s] for s in slots} <= {p.stem for p in images}
     return len(images) == 3 and {p.stem for p in images} == {"1", "2", "3"}
 
 
@@ -5480,7 +5649,7 @@ def _is_render_input(field):
     """Spec fields that decide what a video looks and sounds like. The
     others (title, premise, description, tags) describe the Tale, may have
     been corrected since, and are left alone by a restore."""
-    return field in ("positive_prompt", "negative_prompt", "workflow", "image_path",
+    return field in ("positive_prompt", "negative_prompt", "workflow", "workflow_id", "image_path",
                      "first_frame_source", "seeds") or field.startswith(("fml2v_", "i2v_"))
 
 
@@ -5700,7 +5869,12 @@ def restore_reserve(folder_name, location, take_id):
     # The Tale's own facts stay; what belongs to the video comes from its line.
     new_line = {"premise": spec.get("premise", ""), **line, "number": number,
                 "title": spec.get("title", ""), "folder": folder_name, "published": False,
-                **{k: old_line.get(k) for k in ("workflow", "seeds", "created_at")}}
+                **{k: old_line.get(k) for k in ("workflow", "seeds", "created_at")},
+                **{k: old_line[k] for k in ("workflow_id", "workflow_title") if k in old_line}}
+        # A line from before v1.17.0 names none, and the replaced video's isn't this one's.
+    if "workflow_id" not in old_line:
+        new_line.pop("workflow_id", None)
+        new_line.pop("workflow_title", None)
     index = [e for e in index if e.get("number") != number] + [new_line]
     _write_index(sorted(index, key=lambda e: e.get("number") or 0))
     shutil.rmtree(take)
@@ -5798,10 +5972,16 @@ def check_image_prerequisites(number, spec):
                            "in Manage or describe it there.")
 
     if workflow == "fml2v":
-        existing = find_reference_images(number)
-        if len(existing) == 3:
+        slots = frame_slots(spec)
+        if fml2v_images_satisfied(number, slots):
             return
-        if spec.get("fml2v_keyframe_prompts"):
+        described = _saved_frame_prompts(spec.get("fml2v_keyframe_prompts") or {})
+        there = {p.stem for p in find_reference_images(number)}
+        empty = [s for s in slots if s not in described and IMAGE_SLOT_STEMS[s] not in there]
+        if described and empty:
+            raise RenderFailed(f"its {' and '.join(empty)} picture has no description to draw it from. "
+                               "Describe it on its page, or choose a picture.")
+        if described:
             return  # generate_dream.py auto-generates all three via T2I/I2I
         raise RenderFailed("no keyframe images found, and no descriptions to draw them from. Choose the "
                            "pictures in Manage or describe them there.")
@@ -5935,6 +6115,8 @@ def run_render(number, event_type, randomize_seeds=False, verbose=False, cancel_
     blockers = render_blockers(number, spec)
     if blockers:
         raise RenderFailed(" ".join(blockers))
+    if chosen_workflow(spec) is None:
+        raise RenderFailed("the workflow it was made for is no longer in this tool. Pick another one on its page.")
     folder = DREAMS_ROOT / render_folder_name(get_episode_label(), number, spec.get("title", ""))
     if spec.get("workflow") in ("i2v", "fml2v") and uploaded_images_dir(number).is_dir():
         # A Tale rendered for the first time has no folder yet, so pictures
@@ -5944,6 +6126,8 @@ def run_render(number, event_type, randomize_seeds=False, verbose=False, cancel_
         migrate_uploaded_images(number, spec)
     if spec.get("workflow") == "fml2v":
         drop_dead_picture_paths(number, spec)
+        if frame_slots(spec) != FRAME_SLOTS:
+            _use_pictures_there(number, spec)
     check_image_prerequisites(number, spec)
     # True when the spec already points at real, already-existing image
     # file(s) BEFORE this render even starts (image_path / fml2v_first_
@@ -5956,8 +6140,7 @@ def run_render(number, event_type, randomize_seeds=False, verbose=False, cancel_
     # human's own deliberate choice of image -- see the call site below.
     images_are_human_provided = (
         bool(spec.get("image_path")) if spec.get("workflow") == "i2v"
-        else all(spec.get(f) for f in
-                 ("fml2v_first_image", "fml2v_middle_image", "fml2v_last_image"))
+        else all(spec.get(f"fml2v_{s}_image") for s in frame_slots(spec))
         if spec.get("workflow") == "fml2v" else False)
     print(f"[dream_step] rendering #{number} via render_dream.py --spec {spec_path}", flush=True)
     cmd = [sys.executable, str(PIPELINE_DIR / "render_dream.py"), "--spec", str(spec_path)]
@@ -6037,6 +6220,15 @@ def run_render(number, event_type, randomize_seeds=False, verbose=False, cancel_
             do_review_images(number)
 
 
+def _use_pictures_there(number, spec):
+    """Points a video without a middle picture at the ones in its folder."""
+    there = {p.stem: rel_path_str(p, DREAMS_ROOT) for p in find_reference_images(number)}
+    updates = {f"fml2v_{s}_image": there[IMAGE_SLOT_STEMS[s]] for s in frame_slots(spec) if IMAGE_SLOT_STEMS[s] in there}
+    if any(spec.get(k) != v for k, v in updates.items()):
+        spec.update(updates)
+        (DATA_DIR / f"spec_{number:03d}.json").write_text(json.dumps(spec, indent=2), encoding="utf-8")
+
+
 def backfill_generated_image_path(number, spec):
     """Write the real, just-AI-generated image path(s) back into the spec
     after a successful render -- see run_render's call site for why."""
@@ -6048,6 +6240,8 @@ def backfill_generated_image_path(number, spec):
         if spec.get("image_path") != rel:
             spec["image_path"] = rel
             spec_path.write_text(json.dumps(spec, indent=2), encoding="utf-8")
+    elif spec.get("workflow") == "fml2v" and frame_slots(spec) != FRAME_SLOTS:
+        _use_pictures_there(number, spec)
     elif spec.get("workflow") == "fml2v" and len(images) == 3 \
             and {p.stem for p in images} == {"1", "2", "3"}:
         images_by_stem = {p.stem: p for p in images}
@@ -6137,6 +6331,8 @@ def _rework_one(number, randomize_seeds, type_arg, verbose, cancel_check, keep_r
     ref_images = find_reference_images(number)
     if spec.get("workflow") == "i2v" and single_picture(number) is not None:
         ref_images = [single_picture(number)]   # M and L left from 3 pictures aren't used
+    if spec.get("workflow") == "fml2v" and frame_slots(spec) != FRAME_SLOTS:
+        ref_images = []     # settled by run_render: whichever are there are used, the rest drawn
     if (len(ref_images) == 1 and spec.get("workflow") == "fml2v"
             and ref_images[0].stem in ("1", "2", "3")
             and all((spec.get("fml2v_keyframe_prompts") or {}).get(r) for r in ("first", "middle", "last"))):
@@ -7033,13 +7229,22 @@ def save_creative_page(project_name, fields, sections, guide_strengths):
     resolution = clean_resolution(fields.get("resolution"))
     rules_text = _checked_golden_rules_text(sections or {})
     strengths = clean_guide_strengths(guide_strengths)
-    default_workflow = clean_default_workflow(fields.get("default_workflow") or project_default_workflow())
+    defaults = {k: v for k, v in _video_defaults().items() if k in ("default_workflow", "default_workflow_id")}
+    if fields.get("default_workflow_id"):
+        chosen = workflow_choice(fields["default_workflow_id"])
+        if chosen is None:
+            raise ValueError("That workflow is no longer in this tool. Pick another one.")
+        defaults = {"default_workflow": chosen["workflow"], "default_workflow_id": chosen["id"]}
+    elif fields.get("default_workflow_id") == "":       # same as Settings
+        defaults = {"default_workflow": settings_default_workflow()["workflow"], "default_workflow_id": ""}
+    elif fields.get("default_workflow"):
+        defaults = {"default_workflow": clean_default_workflow(fields["default_workflow"])}
     (DATA_DIR / "CREATIVE.md").write_text(
         compose_creative_md(project_name, genre, styles, duration_s, resolution,
                             fields.get("concept_directive")), encoding="utf-8")
     _project_golden_rules_path().write_text(rules_text, encoding="utf-8")
     _video_defaults_path().write_text(
-        json.dumps({"default_workflow": default_workflow, "fml2v_guide_strengths": strengths},
+        json.dumps({**defaults, "fml2v_guide_strengths": strengths},
                    indent=2) + "\n", encoding="utf-8")
     return creative_fields()
 
@@ -8204,7 +8409,7 @@ def _generate_and_write_spec(number, prompt, code_owned, max_validation_retries=
     return True
 
 
-def determine_code_owned_spec_fields(number, workflow):
+def determine_code_owned_spec_fields(number, workflow, workflow_id=None):
     """Figures out image_path (etc.) from what's actually on disk -- shared
     by the CLI (_interactive_spec) and the web UI, so this real-file-system
     detection logic exists exactly once. Returns (code_owned_dict, error)
@@ -8238,12 +8443,17 @@ def determine_code_owned_spec_fields(number, workflow):
     current, real state, the same approach do_rework uses."""
     spec_path = DATA_DIR / f"spec_{number:03d}.json"
     existing_spec = json.loads(spec_path.read_text(encoding="utf-8")) if spec_path.exists() else {}
+    code_owned = {"workflow": workflow, "workflow_id": _workflow_id_for(existing_spec, workflow, workflow_id)}
     migrate_uploaded_images(number, existing_spec)
-    code_owned = {"workflow": workflow}
     if workflow == "i2v":
         picture = single_picture(number)
         if picture is not None:
             code_owned["image_path"] = rel_path_str(picture, DREAMS_ROOT)
+    elif workflow == "fml2v" and frame_slots(code_owned) != FRAME_SLOTS:
+        there = {p.stem: p for p in find_reference_images(number)}
+        for slot in frame_slots(code_owned):
+            if IMAGE_SLOT_STEMS[slot] in there:
+                code_owned[f"fml2v_{slot}_image"] = rel_path_str(there[IMAGE_SLOT_STEMS[slot]], DREAMS_ROOT)
     elif workflow == "fml2v" and fml2v_images_satisfied(number):
         # Three real, correctly-named (1/2/3) images being present is
         # already enough for check_image_prerequisites to greenlight
@@ -8292,7 +8502,7 @@ def _interactive_spec(s):
 
 
 def _generate_keyframes_content(number, prompt, max_validation_retries=3,
-                                 extra_locked_fields=None, verbose=False):
+                                 extra_locked_fields=None, verbose=False, slots=()):
     """Same self-correcting retry pattern as _generate_spec_content, for
     keyframe prompt fields -- shared by the CLI and the web UI. Does NOT
     write anything to disk; see _generate_and_write_keyframes (the real
@@ -8325,7 +8535,14 @@ def _generate_keyframes_content(number, prompt, max_validation_retries=3,
             else:
                 content[field] = locked_value
         try:
+            kf = content.get("fml2v_keyframe_prompts")
+            if isinstance(kf, dict):    # a picture this workflow doesn't take keeps its words
+                saved = load_json(DATA_DIR / f"spec_{number:03d}.json", {}).get("fml2v_keyframe_prompts")
+                content["fml2v_keyframe_prompts"] = {**(_saved_frame_prompts(saved) if isinstance(saved, dict) else {}), **kf}
             merged = _merge_and_validate_spec(number, content)
+            absent = [s for s in slots if s != "image" and s not in (kf if isinstance(kf, dict) else {})]
+            if absent:
+                raise SystemExit(f"[dream_step] \"fml2v_keyframe_prompts\" must have {absent} too.")
             return merged, content
         except SystemExit as e:
             if attempt == max_validation_retries:
@@ -8339,7 +8556,7 @@ def _generate_keyframes_content(number, prompt, max_validation_retries=3,
                                f"full JSON object, same schema:\n{e}")
 
 
-def draft_keyframe_prompts(number, workflow, slots, fields):
+def draft_keyframe_prompts(number, workflow, slots, fields, workflow_id=None):
     """Picture prompts written by the AI for the slots asked for, returned
     and never saved: the page puts them in the prompt boxes, where Generate
     now uses them straight away and Save keeps them (2026-12-22, the user:
@@ -8349,11 +8566,12 @@ def draft_keyframe_prompts(number, workflow, slots, fields):
     three are checked as one set, but only the slots asked for come back."""
     if workflow not in ("i2v", "fml2v"):
         raise SystemExit(f"[dream_step] #{number}: Text only has no pictures to write prompts for.")
-    all_slots = ("image",) if workflow == "i2v" else ("first", "middle", "last")
+    all_slots = ("image",) if workflow == "i2v" else frame_slots({"workflow": workflow, "workflow_id": _workflow_id_for(
+        load_json(DATA_DIR / f"spec_{number:03d}.json", {}), workflow, workflow_id)})
     slots = [slot for slot in all_slots if slot in (slots or ())]
     if not slots:
         raise SystemExit(f"[dream_step] #{number}: no picture slot given.")
-    payload = build_keyframes_request_payload(number, len(all_slots))
+    payload = build_keyframes_request_payload(number, all_slots)
     if payload is None:
         raise SystemExit(f"[dream_step] #{number}: write the script first; the picture prompts follow it.")
     locked = {}
@@ -8368,7 +8586,7 @@ def draft_keyframe_prompts(number, workflow, slots, fields):
                                         f"fml2v_keyframe_prompts, consistent with those.")
             locked["fml2v_keyframe_prompts"] = keep
     merged, _ = _generate_keyframes_content(
-        number, _render_creative_prompt(payload, rules_for="pictures"), extra_locked_fields=locked)
+        number, _render_creative_prompt(payload, rules_for="pictures"), extra_locked_fields=locked, slots=all_slots)
     if merged is None:
         raise SystemExit(f"[dream_step] #{number}: the AI couldn't write a picture prompt that passed "
                          f"the checks. Try again, or type it in yourself.")
@@ -8378,12 +8596,12 @@ def draft_keyframe_prompts(number, workflow, slots, fields):
 
 
 def _generate_and_write_keyframes(number, prompt, max_validation_retries=3,
-                                   extra_locked_fields=None, verbose=False):
+                                   extra_locked_fields=None, verbose=False, slots=()):
     """The real "Auto-generate missing content" path for keyframes -- generates via
     _generate_keyframes_content, then writes to disk. Returns True on a
     real write, False if every attempt failed validation."""
     merged, _ = _generate_keyframes_content(
-        number, prompt, max_validation_retries, extra_locked_fields, verbose)
+        number, prompt, max_validation_retries, extra_locked_fields, verbose, slots)
     if merged is None:
         return False
     spec_path = DATA_DIR / f"spec_{number:03d}.json"
@@ -8399,14 +8617,14 @@ def _interactive_keyframes(s):
     if not numbers:
         return
     image_count = ask("1 image (i2v) or 3 images (fml)?", default="1")
-    image_count = 1 if image_count.strip() == "1" else 3
+    slots = ("image",) if image_count.strip() == "1" else FRAME_SLOTS
     for number in numbers:
-        payload = build_keyframes_request_payload(number, image_count)
+        payload = build_keyframes_request_payload(number, slots)
         if payload is None:
             print(f"[dream_step] >>> #{number}: no spec exists yet -- skipping.")
             continue
         prompt = _render_creative_prompt(payload, rules_for="pictures")
-        _generate_and_write_keyframes(number, prompt)
+        _generate_and_write_keyframes(number, prompt, slots=slots)
 
 
 def _interactive_generate_or_rework(s, is_rework):

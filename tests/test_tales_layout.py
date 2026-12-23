@@ -144,14 +144,12 @@ class WorkflowBoxTest(unittest.TestCase):
     """The Workflow box opens on the Tale's saved type and is laid out to
     the size of the boxes around it, not Manage's tall stacked form."""
 
-    def test_tabs_open_on_the_saved_type(self):
-        start = PAGE.index("function manageSlotsHtml(row, type)")
-        body = PAGE[start:PAGE.index("\n}", start)]
-        self.assertIn('aria-checked="${value === type}"', body)
-        self.assertIn("const type = workflowToType(row.workflow);", PAGE)
+    def test_the_menu_opens_on_the_saved_workflow(self):
+        self.assertIn("wfOptionsHtml(workflowList(), wf.id, state.videoSeconds)", function_body("manageSlotsHtml"))
+        self.assertIn("manageSlotsHtml(row, workflowOfRow(row))", PAGE)
 
     def test_pictures_are_laid_out_compactly(self):
-        self.assertIn('<div class="mf-wf-body mf-wf-${type}">', PAGE)
+        self.assertIn('<div class="mf-wf-body mf-wf-${type}${how === \'two\' ? \' mf-wf-two\' : \'\'}">', PAGE)
         self.assertIn("#tale-page .mf-wf-fml { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr))", CSS)
         # v1.13.13: each picture fills its column; on a phone the three
         # stay in one row and one frame's settings show below them.
@@ -180,15 +178,14 @@ class RenderingFromTalesTest(unittest.TestCase):
         self.assertIn("loadOlderTales();", function_body("renderTalesView"))
         self.assertIn("numbers=1-${from - 1}", function_body("loadOlderTales"))
 
-    def test_workflow_tabs_set_the_rows_own_type(self):
-        # The tabs are only a face on Manage's .mf-type select: saving, the
+    def test_the_workflow_menu_sets_the_rows_own_one(self):
+        # The menu is only a face on Manage's .mf-type select: saving, the
         # unsaved-changes check and Render all read that select.
         tabs = function_body("manageSlotsHtml")
         self.assertIn("state.view === 'tales' && inNewShell()", tabs)
-        self.assertIn("return manageSlotsInnerHtml(row, type)", tabs)   # classic Manage unchanged
+        self.assertIn("return manageSlotsInnerHtml(row, wf)", tabs)   # classic Manage unchanged
         self.assertIn("row.uploaded", tabs)
-        start = PAGE.index("const tab = ev.target.closest('#tale-page [data-wf]')")
-        handler = PAGE[start:start + 500]
+        handler = function_body("setRowWorkflow")
         self.assertIn("querySelector('.mf-type')", handler)
         self.assertIn("dispatchEvent(new Event('change', { bubbles: true }))", handler)
 

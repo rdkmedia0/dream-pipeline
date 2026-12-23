@@ -319,7 +319,7 @@ WORKFLOWS = {
 DEFAULT_WORKFLOW = "fp8_t2v"
 
 
-def load_workflow_template(workflow_name):
+def load_workflow_template(workflow_name, workflow_id=None):
     """Load a workflow's JSON graph AND confirm every node ID this
     pipeline's WORKFLOWS config expects (positive/negative/image_node/
     length_node/seeds/image_nodes/strength_nodes) actually exists as a
@@ -348,6 +348,12 @@ def load_workflow_template(workflow_name):
     workflow_type = dream_step.WORKFLOW_TO_TYPE.get(workflow_name)
     if workflow_type:
         active_filename, active_entry = dream_step.active_custom_workflow_for_type(workflow_type)
+        if workflow_id:     # the one picked for this video (F60)
+            chosen = dream_step.chosen_workflow({"workflow": workflow_name, "workflow_id": workflow_id})
+            if chosen is None:
+                raise SystemExit("[generate_dream] the workflow this video was made for is no longer in this tool. "
+                                 "Pick another one on its page.")
+            active_filename, active_entry = chosen["id"], dream_step.load_custom_workflows().get(chosen["id"])
         if active_entry:
             workflow_cfg = {k: v for k, v in active_entry.items() if k not in ("type", "active")}
             workflow_cfg["path"] = dream_step.workflow_file(active_filename)
@@ -381,7 +387,7 @@ def load_workflow_template(workflow_name):
         seconds, most = dream_step.project_render_settings()[2], comfy_wiring.longest(workflow_cfg)
         if most is not None and most < duration_band(seconds)[0]:
             raise SystemExit(f"[generate_dream] {workflow_cfg.get('title') or path.name} makes videos of up to "
-                             f"{most:g} s, and this project's are {seconds} s. Pick another workflow in Settings.")
+                             f"{most:g} s, and this project's are {seconds} s. Pick another workflow.")
     return workflow_cfg, template
 
 # NOTE: there is deliberately no auto-appended negative prompt. The spec's
@@ -1149,7 +1155,8 @@ def _draw_checked(spec, role, dest_path, draw, check, tries=MAX_IMAGE_RETRIES + 
     return dest_path
 
 
-def generate_keyframes(spec, keyframe_prompts, comfyui_base, comfyui_output_dir, dest_dir):
+def generate_keyframes(spec, keyframe_prompts, comfyui_base, comfyui_output_dir, dest_dir,
+                       slots=("first", "middle", "last")):
     """Draw whichever of the first/middle/last still images an fml2v
     render needs and the Dream's folder doesn't have, as 1.png/2.png/3.png
     (the names find_reference_images looks for). Returns all three paths.
@@ -1188,6 +1195,8 @@ def generate_keyframes(spec, keyframe_prompts, comfyui_base, comfyui_output_dir,
     """
     paths, missing = {}, []
     for role, stem in (("first", "1"), ("middle", "2"), ("last", "3")):
+        if role not in slots:
+            continue
         # By name, not ".png": a chosen .jpg is a picture too.
         there = sorted(p for p in dest_dir.glob(f"{stem}.*") if p.suffix.lower() in dream_step.IMAGE_EXTENSIONS)
         paths[role] = there[0] if there else dest_dir / f"{stem}.png"
@@ -1215,7 +1224,7 @@ def generate_keyframes(spec, keyframe_prompts, comfyui_base, comfyui_output_dir,
     # comparison with a specific frame is confirmed more reliable than a
     # vague consistency question or a self-only check: it catches things
     # like an artificially widened fence gap.
-    for role, compared_to in (("middle", "first"), ("last", "middle")):
+    for role, compared_to in (("middle", "first"), ("last", "middle" if "middle" in slots else "first")):
         if role in missing:
             _draw_checked(
                 spec, role, paths[role],
@@ -1302,7 +1311,7 @@ def write_txt(dest_path, spec, final_negative_prompt, keyframe_prompts=None):
     dest_path.write_text("".join(sections), encoding="utf-8")
 
 
-def update_index(spec, folder_name, workflow_name, used_seeds=None):
+def update_index(spec, folder_name, workflow_name, used_seeds=None, workflow_id=None):
     index = json.loads(INDEX_PATH.read_text(encoding="utf-8")) if INDEX_PATH.exists() else []
     entry = {
         "number": spec["number"],
@@ -1314,6 +1323,9 @@ def update_index(spec, folder_name, workflow_name, used_seeds=None):
         "seeds": used_seeds,
         "created_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
     }
+    chosen = dream_step.chosen_workflow({"workflow": workflow_name, "workflow_id": workflow_id})
+    if chosen:      # which one, so its results can be told apart later
+        entry.update(workflow_id=chosen["id"], workflow_title=chosen["title"])
     # Replace any existing entry for this number (e.g. a re-render) instead of
     # appending a duplicate.
     index = [e for e in index if e.get("number") != spec["number"]]
@@ -1348,7 +1360,7 @@ TEST_RENDER_POSITIVE_PROMPT = "a red apple sitting on a plain white table, soft 
 TEST_RENDER_NEGATIVE_PROMPT = "blurry, low quality, distorted"
 
 
-def run_test_render(graph_path, wiring, comfyui_output_dir, test_image_paths=None):
+def run_test_render(graph_path, wiring, comfyui_output_dir, test_image_paths=None, script=None):
     """Settings' "Test this wiring?" step (see workflow_introspect.py) --
     a real, standalone render through ComfyUI using a candidate wiring
     config that has NOT been added to WORKFLOWS/custom_workflows.json
@@ -1358,6 +1370,8 @@ def run_test_render(graph_path, wiring, comfyui_output_dir, test_image_paths=Non
     bypasses load_workflow_template()/run_once() (which both expect an
     already-registered workflow name and a real spec) -- this is a
     one-off probe, not a real render.
+
+    script: (positive, negative) of a real video to try it with instead.
 
     test_image_paths: None for t2v, a single Path for i2v, or a dict
     {"first"/"middle"/"last": Path} for fml -- uploaded to ComfyUI under
@@ -1386,7 +1400,7 @@ def run_test_render(graph_path, wiring, comfyui_output_dir, test_image_paths=Non
             image_filename = dest_name
 
     prompt, used_seeds = build_prompt(
-        template, wiring, TEST_RENDER_POSITIVE_PROMPT, TEST_RENDER_NEGATIVE_PROMPT,
+        template, wiring, *(script or (TEST_RENDER_POSITIVE_PROMPT, TEST_RENDER_NEGATIVE_PROMPT)),
         randomize_seeds=True, image_filename=image_filename, image_filenames=image_filenames)
     history_entry = run_job(comfyui_base, prompt)
     video_item = find_output_video(history_entry)
@@ -1454,7 +1468,8 @@ def _render(args, result):
 
     spec = json.loads(spec_path.read_text(encoding="utf-8"))
     workflow_name = args.workflow or spec.get("workflow") or DEFAULT_WORKFLOW
-    workflow_cfg, template = load_workflow_template(workflow_name)
+    workflow_id = None if args.workflow else spec.get("workflow_id")
+    workflow_cfg, template = load_workflow_template(workflow_name, workflow_id)
 
     # Asking for new seeds wins over seeds pinned in the spec: otherwise
     # build_prompt would quietly reuse the pinned ones.
@@ -1538,11 +1553,11 @@ def _render(args, result):
         # dropped 1/2/3 into the Dream's folder manually), but the spec has
         # fml2v_keyframe_prompts, auto-generate them via T2I/I2I first (see
         # generate_keyframes) and use those results in their place.
-        images_already_given = all(spec.get(f) for f in
-                                    ("fml2v_first_image", "fml2v_middle_image", "fml2v_last_image"))
+        slots = [r for r in ("first", "middle", "last") if r in workflow_cfg["image_nodes"]]
+        images_already_given = all(spec.get(f"fml2v_{r}_image") for r in slots)
         if not images_already_given:
             keyframe_prompts = spec.get("fml2v_keyframe_prompts")
-            if not keyframe_prompts or not all(keyframe_prompts.get(r) for r in ("first", "middle", "last")):
+            if not keyframe_prompts or not all(keyframe_prompts.get(r) for r in slots):
                 raise SystemExit(
                     "workflow is 'fml2v' but spec has neither existing keyframe images "
                     "nor a complete fml2v_keyframe_prompts to generate them.\n"
@@ -1556,12 +1571,10 @@ def _render(args, result):
                     f"--spec-json-stdin' with the rest of the spec's fields unchanged, "
                     f"then run this again.")
             generated = generate_keyframes(
-                spec, keyframe_prompts, comfyui_base, args.comfyui_output_dir, dest_dir)
+                spec, keyframe_prompts, comfyui_base, args.comfyui_output_dir, dest_dir, slots)
             spec = {**spec,
-                    "fml2v_first_image": str(generated["first"]),
-                    "fml2v_middle_image": str(generated["middle"]),
-                    "fml2v_last_image": str(generated["last"])}
-        for field in ("fml2v_first_image", "fml2v_middle_image", "fml2v_last_image"):
+                    **{f"fml2v_{r}_image": str(path) for r, path in generated.items()}}
+        for field in [f"fml2v_{r}_image" for r in slots]:
             if not spec.get(field):
                 raise SystemExit(
                     f"workflow is 'fml2v' but spec is missing required field '{field}'.\n"
@@ -1574,8 +1587,7 @@ def _render(args, result):
                     f"--spec-json-stdin' with the rest of the spec's fields "
                     f"unchanged, then run this again.")
         fml2v_image_filenames = {}
-        for role, field in (("first", "fml2v_first_image"), ("middle", "fml2v_middle_image"),
-                            ("last", "fml2v_last_image")):
+        for role, field in [(r, f"fml2v_{r}_image") for r in slots]:
             # Normalizes legacy backslash-separated values -- see
             # dream_step.rel_path_str's docstring.
             src_image = Path(spec[field].replace("\\", "/"))
@@ -1637,7 +1649,7 @@ def _render(args, result):
                     tmp_video_path.unlink(missing_ok=True)
             write_txt(dest_txt, spec, spec["negative_prompt"],
                       keyframe_prompts=spec.get("fml2v_keyframe_prompts") if is_fml2v else None)
-            update_index(spec, folder_name_safe, workflow_name, used_seeds)
+            update_index(spec, folder_name_safe, workflow_name, used_seeds, workflow_id)
             result.update({"ok": True, "path": str(dest_mp4), "duration": duration,
                            "attempt": attempt, "workflow": workflow_name, "seeds": used_seeds})
             return

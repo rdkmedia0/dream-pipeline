@@ -880,6 +880,8 @@ def h_creative_page_get(qs, body):
         "word_limit": ds.GOLDEN_RULES_WORD_LIMIT,
         "max_duration_s": ds.MAX_DURATION_S,
         "backend": ds.load_config().get("creative_backend", "ollama"),
+        "workflows": ds.workflow_choices(),
+        "settings_workflow_id": ds.settings_default_workflow()["id"],
     }
 
 
@@ -1440,6 +1442,12 @@ def h_delete_video(qs, body):
     return {"ok": True}
 
 
+def _workflows_for_page():
+    """The workflows to choose from, and the one a new video starts with."""
+    return {"workflows": ds.workflow_choices(), "default_workflow_id": ds.project_default_choice()["id"],
+            "duration_s": ds.project_render_settings()[2]}
+
+
 def h_manage_rows(qs, body):
     project = qs.get("project", [None])[0]
     numbers_str = qs.get("numbers", [None])[0]
@@ -1474,7 +1482,7 @@ def h_manage_rows(qs, body):
             row["imported"] = True   # its link came from the channel itself
         if imported.get(row["number"]):
             row["published_at"] = imported[row["number"]]
-    return {"rows": rows}
+    return {"rows": rows, **_workflows_for_page()}
 
 
 def h_youtube_link(qs, body):
@@ -1514,6 +1522,18 @@ def _capture(fn, *args, **kwargs):
         _STDOUT_ROUTER.clear_target()
 
 
+def _workflow_of(sent, default=None):
+    """(family, workflow id) of what a page sent for one video: the workflow
+    picked, or only its type (an older page, the chat)."""
+    picked = ds.workflow_choice(sent["workflow_id"]) if sent.get("workflow_id") else None
+    if sent.get("workflow_id") and not picked:
+        raise ValueError("That workflow is no longer in this tool. Pick another one.")
+    if picked:
+        return picked["workflow"], picked["id"]
+    family = ds.TYPE_TO_WORKFLOW.get((sent.get("type") or "").strip().lower())
+    return (family, None) if family else (default["workflow"], default["id"]) if default else ("fp8_t2v", None)
+
+
 def h_spec_row_save(qs, body):
     """Writes this row's spec -- non-blank fields save verbatim, any
     blank required field is composed by AI automatically (see
@@ -1521,12 +1541,12 @@ def h_spec_row_save(qs, body):
     is never called, and a blank field is refused instead."""
     _project_from_body(body)
     number = int(body["number"])
-    workflow = ds.TYPE_TO_WORKFLOW.get((body.get("type") or "t2v").strip().lower(), "fp8_t2v")
+    workflow, workflow_id = _workflow_of(body)
     fields = body.get("fields") or {}
     note = (body.get("note") or "").strip() or None
     verbose = bool(body.get("verbose"))
     ok, log = _capture(ds.write_row_spec, number, workflow, fields, note, verbose=verbose,
-                       text_only=bool(body.get("text_only")))
+                       text_only=bool(body.get("text_only")), workflow_id=workflow_id)
     return {"ok": ok, "log": log}
 
 
@@ -1544,17 +1564,17 @@ def _write_scripts_job(job_id, rows, verbose):
             JOBS[job_id]["current_number"] = number
             if JOBS[job_id].get("cancelled"):
                 break
-        # No type sent: the project's default frames (Creative tab).
-        workflow = ds.TYPE_TO_WORKFLOW.get((row.get("type") or "").strip().lower()) or ds.project_default_workflow()
         print(f"#{number}: writing...")
         error = None
         try:
+            # None sent: the project's default workflow (Creative tab).
+            workflow, workflow_id = _workflow_of(row, ds.project_default_choice())
             if row.get("spec", True):
                 ds.write_row_spec(number, workflow, row.get("fields") or {},
-                                  (row.get("note") or "").strip() or None, verbose=verbose)
+                                  (row.get("note") or "").strip() or None, verbose=verbose, workflow_id=workflow_id)
             if row.get("keyframes"):
                 ds.write_row_keyframes(number, workflow, row.get("kf_fields") or {}, verbose=verbose,
-                                       keep_pictures=row.get("keep_pictures") or ())
+                                       keep_pictures=row.get("keep_pictures") or (), workflow_id=workflow_id)
         except (Exception, SystemExit) as e:
             error = str(e).replace("[dream_step] ", "").strip() or type(e).__name__
             print(f"#{number}: FAILED - {error}")
@@ -1612,11 +1632,12 @@ def h_keyframes_row_save(qs, body):
     picture stays although its words changed."""
     _project_from_body(body)
     number = int(body["number"])
-    workflow = ds.TYPE_TO_WORKFLOW.get((body.get("type") or "t2v").strip().lower(), "fp8_t2v")
+    workflow, workflow_id = _workflow_of(body)
     fields = body.get("fields") or {}
     verbose = bool(body.get("verbose"))
     ok, log = _capture(ds.write_row_keyframes, number, workflow, fields, verbose=verbose,
-                       text_only=bool(body.get("text_only")), keep_pictures=body.get("keep_pictures") or ())
+                       text_only=bool(body.get("text_only")), keep_pictures=body.get("keep_pictures") or (),
+                       workflow_id=workflow_id)
     return {"ok": ok, "log": log}
 
 
@@ -1661,7 +1682,7 @@ def h_manage_generate_keyframe_image(qs, body):
     first."""
     _project_from_body(body)
     number = int(body["number"])
-    workflow = ds.TYPE_TO_WORKFLOW.get((body.get("type") or "t2v").strip().lower(), "fp8_t2v")
+    workflow, _ = _workflow_of(body)
     slot = body["slot"]
     prompt_text = (body.get("prompt_text") or "").strip()
     if not prompt_text:
@@ -1677,9 +1698,9 @@ def h_draft_keyframe_prompts(qs, body):
     the words in every prompt box now, saved or not."""
     _project_from_body(body)
     number = int(body["number"])
-    workflow = ds.TYPE_TO_WORKFLOW.get((body.get("type") or "t2v").strip().lower(), "fp8_t2v")
+    workflow, workflow_id = _workflow_of(body)
     return {"prompts": ds.draft_keyframe_prompts(number, workflow, body.get("slots") or [],
-                                                 body.get("fields") or {})}
+                                                 body.get("fields") or {}, workflow_id=workflow_id)}
 
 
 def h_manage_clear_staged_image(qs, body):
@@ -2427,7 +2448,7 @@ def h_youtube_analytics_ai_review(qs, body):
 # discover -> detect wiring -> real test render -> human confirms ->
 # persisted to custom_workflows.json.
 _TEST_RENDER_RESULTS = {}
-# {type: the test that waits for a yes or no}, so any open page can show it,
+# {file: the test that waits for a yes or no}, so any open page can show it,
 # not only the one that started it.
 _WORKFLOW_TESTS = {}
 
@@ -2441,12 +2462,9 @@ def _test_render_dir():
 # The 3 user-selectable built-in graphs (t2i_flux2 is an internal
 # keyframe-generation helper, never a top-level type choice -- see
 # generate_dream.WORKFLOWS's "t2i_i2i" entry). Selecting one of these
-# from a type's dropdown is equivalent to reverting to the built-in
-# default (filename="" in h_workflow_files_select) -- these never need
-# detection/confirmation since their wiring is the hand-verified
+# never needs detection/confirmation since their wiring is the hand-verified
 # WORKFLOWS entry already in generate_dream.py.
-BUILTIN_WORKFLOW_FILES = {"t2v": "workflow_api_fp8_t2v.json", "i2v": "workflow_api_i2v.json",
-                           "fml": "workflow_api_fml2v.json"}
+BUILTIN_WORKFLOW_FILES = ds.BUILTIN_WORKFLOW_FILES
 
 # The internal keyframe-generation helper itself (see BUILTIN_WORKFLOW_
 # FILES's own comment) -- not a per-TYPE built-in default the way the
@@ -2461,15 +2479,22 @@ def h_workflow_files_list(qs, body):
     import workflow_introspect
     buckets = workflow_introspect.categorize_workflow_files()
     registry = ds.load_custom_workflows()
-    active = {t: ds.active_custom_workflow_for_type(t)[0] for t in ("t2v", "i2v", "fml")}
-    confirmed = {fn: entry.get("type") for fn, entry in registry.items() if not entry.get("untested")}
-    titles = {fn: entry["title"] for fn, entry in registry.items() if entry.get("title")}
+    ready = [{**w, "ready": True} for w in ds.workflow_choices()]
+    known = {w["id"] for w in ready} | SYSTEM_WORKFLOW_FILES
+    waiting = []
+    for kind, names in buckets.items():
+        for name in names:
+            if name in known:
+                continue
+            type_ = (registry.get(name) or {}).get("type") or (kind if kind in ds.TYPE_TO_WORKFLOW else None)
+            found = ds._describe_workflow(name, type_, registry.get(name)) if type_ else {
+                "id": name, "title": name, "type": None, "label": "", "slots": [], "builtin": False}
+            waiting.append({**found, "ready": False})
     tests = {}
-    for t, test in list(_WORKFLOW_TESTS.items()):
+    for name, test in list(_WORKFLOW_TESTS.items()):
         result = _TEST_RENDER_RESULTS.get(test["test_id"])
-        tests[t] = {**test, "ok": result and result["ok"], "error": (result or {}).get("error")}
-    return {"tests": tests, "buckets": buckets, "active": active, "confirmed": confirmed, "titles": titles,
-            "builtin": BUILTIN_WORKFLOW_FILES, "system": sorted(SYSTEM_WORKFLOW_FILES)}
+        tests[name] = {**test, "ok": result and result["ok"], "error": (result or {}).get("error")}
+    return {"tests": tests, "workflows": ready + waiting, "default": ds.settings_default_workflow()["id"]}
 
 
 def _workflow_file_path(filename):
@@ -2531,6 +2556,11 @@ def h_workflow_files_delete(qs, body):
     if filename in BUILTIN_WORKFLOW_FILES.values() or filename in SYSTEM_WORKFLOW_FILES:
         raise ValueError("can't delete a built-in workflow file.")
     path = _workflow_file_path(filename)
+    users = ds.workflow_users(filename)
+    if users:
+        more = f" and {len(users) - 4} more" if len(users) > 4 else ""
+        raise ValueError(f"It is still used by {', '.join(users[:4])}{more}. Pick another workflow there first.")
+    _WORKFLOW_TESTS.pop(filename, None)
     registry = ds.load_custom_workflows()
     if filename in registry:
         del registry[filename]
@@ -2615,9 +2645,49 @@ def h_comfy_template(qs, body):
     out, _, found = _template_state(base, name, fresh=qs.get("fresh", [""])[0] == "1")
     if found:
         most = cw.longest(found["wiring"]) if found["wiring"] else None
-        out.update(kind=found["kind"], notes=found["notes"], texts=found["texts"],
+        slots = ds.workflow_slots(found["kind"], found["wiring"])
+        out.update(kind=found["kind"], label=ds.slots_label(slots), notes=found["notes"], texts=found["texts"],
                    longest=most if most is not None and most < 60 else None)
     return out
+
+
+# What each template is, worked out once in the background after the list is
+# asked for: the list itself doesn't say, and reading them all takes a while.
+_TEMPLATE_TYPES = {"for": None, "types": {}, "done": False}
+_TEMPLATE_TYPES_LOCK = threading.Lock()
+
+
+def _read_template_types(base, names, into):
+    import comfy_catalog as cc
+    import comfy_wiring as cw
+    try:
+        types = cc.node_types(base)
+        for name in names:
+            try:
+                _, found = cw.fit(cc.convert(cc.template(base, name), types)[0], types)
+                into["types"][name] = ds.slots_label(ds.workflow_slots(found["kind"], found["wiring"]))
+            except cc.ComfyError:
+                into["types"][name] = ""        # its own row says why
+            except Exception as e:              # one odd file doesn't stop the rest
+                print(f"[web_ui] template {name}: {type(e).__name__}: {e}")
+                into["types"][name] = ""
+    except Exception as e:
+        print(f"[web_ui] template types: {e}")
+    finally:
+        into["done"] = True
+
+
+def h_comfy_types(qs, body):
+    """{template name: its type} as far as they have been read."""
+    import comfy_catalog as cc
+    global _TEMPLATE_TYPES
+    base = ds.load_config()["comfyui_url"]
+    names = [t["name"] for t in cc.templates(base)]
+    with _TEMPLATE_TYPES_LOCK:
+        if _TEMPLATE_TYPES["for"] != (base, names):
+            _TEMPLATE_TYPES = {"for": (base, names), "types": {}, "done": False}
+            threading.Thread(target=_read_template_types, args=(base, names, _TEMPLATE_TYPES), daemon=True).start()
+        return {"types": dict(_TEMPLATE_TYPES["types"]), "done": _TEMPLATE_TYPES["done"]}
 
 
 def h_comfy_template_use(qs, body):
@@ -2640,10 +2710,12 @@ def h_comfy_template_use(qs, body):
     # Not the template's own name alone: it can hold another kind's letters.
     stem = f"workflow_api_template_{re.sub('(?i)t2v|i2v|fml', '', re.sub(r'[^A-Za-z0-9.-]+', '_', name)).replace('..', '.')}_{kind}"
     registry, filename = ds.load_custom_workflows(), f"{stem}.json"
-    # Picked again: the one in use stays as it is until this one's test
-    # video is confirmed.
-    if (registry.get(filename) or {}).get("active"):
-        filename = f"{stem}_2.json"
+    # Picked again: the one videos can already use stays as it is.
+    n = 2
+    while filename in registry and not registry[filename].get("untested"):
+        filename, n = f"{stem}_{n}.json", n + 1
+        title = f"{title.removesuffix(f' ({n - 2})')} ({n - 1})"
+    wiring["title"] = title
     (ds.WORKFLOWS_DIR / filename).write_text(json.dumps(prompt, indent=1), encoding="utf-8")
     registry[filename] = {"type": kind, "active": False, "untested": True, **wiring}
     ds.save_custom_workflows(registry)
@@ -2671,7 +2743,25 @@ def _decode_test_image(data_base64, suffix=".png"):
     return Path(tmp_name)
 
 
-def _run_workflow_test_render(test_id, graph_path, wiring, test_image_paths):
+def _test_videos(slots):
+    """{number: spec} of this project's videos a workflow can be tried with:
+    a finished script, and a picture for each slot. Newest first."""
+    out = {}
+    for path in sorted(ds.DATA_DIR.glob("spec_*.json"), reverse=True):
+        number, spec = path.stem[5:], ds.load_json(path, {})
+        if number.isdigit() and (spec.get("positive_prompt") or "").strip() \
+                and all(ds.resolve_slot_image_lenient(int(number), "", s) for s in slots):
+            out[int(number)] = spec
+    return out
+
+
+def h_workflow_test_videos(qs, body):
+    _project_from_qs(qs)
+    slots = [s for s in qs.get("slots", [""])[0].split(",") if s]
+    return {"videos": [{"number": n, "title": s.get("title", "")} for n, s in sorted(_test_videos(slots).items(), reverse=True)]}
+
+
+def _run_workflow_test_render(test_id, graph_path, wiring, test_image_paths, script=None):
     import shutil
     import generate_dream
     config = ds.load_config()
@@ -2686,7 +2776,7 @@ def _run_workflow_test_render(test_id, graph_path, wiring, test_image_paths):
     tmp_path = None
     try:
         tmp_path, used_seeds = generate_dream.run_test_render(
-            graph_path, wiring, output_dir, test_image_paths)
+            graph_path, wiring, output_dir, test_image_paths, script)
         dest = _test_render_dir() / f"{test_id}.mp4"
         shutil.copy2(tmp_path, dest)
         _TEST_RENDER_RESULTS[test_id] = {"ok": True, "seeds": used_seeds}
@@ -2718,8 +2808,21 @@ def h_workflow_files_test(qs, body):
     if not isinstance(wiring, dict):
         raise ValueError("wiring is required (the result of /api/workflow-files/detect)")
 
-    test_image_paths = None
-    if type_ == "i2v":
+    test_image_paths, script = None, None
+    if body.get("number") is not None:
+        # A real video's own script and pictures: a fixed test text about
+        # something else says little about how a workflow follows a script.
+        number, slots = int(body["number"]), ds.workflow_slots(type_, wiring)
+        spec = _test_videos(slots).get(number)
+        if spec is None:
+            raise ValueError(f"#{number} doesn't have a script and every picture this workflow needs.")
+        script = (spec["positive_prompt"], spec.get("negative_prompt") or "")
+        copies = {}
+        for slot in slots:      # copies: the test throws its pictures away
+            picture = ds.resolve_slot_image_lenient(number, "", slot)
+            copies[slot] = _decode_test_image(base64.b64encode(picture.read_bytes()), picture.suffix)
+        test_image_paths = copies.get("image") or copies or None
+    elif type_ == "i2v":
         data = body.get("test_image_base64")
         if not data:
             raise ValueError("i2v test render needs test_image_base64")
@@ -2734,20 +2837,17 @@ def h_workflow_files_test(qs, body):
 
     test_id = uuid.uuid4().hex[:12]
     job_id = _start_job(None, "workflow_wiring_test", None,
-                         _run_workflow_test_render, test_id, graph_path, wiring, test_image_paths)
-    _WORKFLOW_TESTS[type_] = {"filename": body["filename"], "wiring": wiring, "job_id": job_id, "test_id": test_id}
+                         _run_workflow_test_render, test_id, graph_path, wiring, test_image_paths, script)
+    _WORKFLOW_TESTS[body["filename"]] = {"type": type_, "wiring": wiring, "job_id": job_id, "test_id": test_id}
     return {"job_id": job_id, "test_id": test_id}
 
 
 def h_workflow_files_confirm(qs, body):
-    """"Happy with this result?" -- yes persists the candidate wiring to
-    custom_workflows.json and marks it active for its type (deactivating
-    whatever was active before); no is a pure no-op, since nothing was
-    ever written until this call."""
+    """"Happy with this result?" -- yes makes the workflow one that can be
+    picked, in Settings, for a project and for a video. It changes nothing
+    that is already set (F60). No leaves it waiting for a better test."""
     accept = bool(body.get("accept"))
-    test = _WORKFLOW_TESTS.get(body.get("type"))
-    if test and test["filename"] == body.get("filename"):
-        del _WORKFLOW_TESTS[body["type"]]
+    _WORKFLOW_TESTS.pop(body.get("filename"), None)
     if not accept:
         return {"ok": True, "saved": False}
     type_ = body.get("type")
@@ -2758,37 +2858,25 @@ def h_workflow_files_confirm(qs, body):
     wiring = body.get("wiring")
     if not isinstance(wiring, dict):
         raise ValueError("wiring is required")
+    if filename in BUILTIN_WORKFLOW_FILES.values():
+        return {"ok": True, "saved": False}     # nothing to keep: it is always there
     registry = ds.load_custom_workflows()
-    for entry in registry.values():
-        if entry.get("type") == type_:
-            entry["active"] = False
-    registry[filename] = {"type": type_, "active": True, **wiring}
+    registry[filename] = {"type": type_, "active": bool((registry.get(filename) or {}).get("active")), **wiring}
     ds.save_custom_workflows(registry)
     return {"ok": True, "saved": True}
 
 
-def h_workflow_files_select(qs, body):
-    """Switch the active file for a type among ALREADY-confirmed entries
-    (or back to the built-in default with filename="") without
-    re-running detection/test -- e.g. flipping between two custom graphs
-    that were both confirmed earlier."""
-    type_ = body.get("type")
-    if type_ not in ("t2v", "i2v", "fml"):
-        raise ValueError("type must be t2v/i2v/fml")
+def h_workflow_files_default(qs, body):
+    """The workflow new videos start with, for every project that doesn't
+    choose its own. Videos that have a script keep theirs."""
     filename = body.get("filename") or ""
-    registry = ds.load_custom_workflows()
-    if filename and filename not in registry:
-        raise ValueError(f"{filename} has not been confirmed yet -- run Detect + Test render first")
-    if filename and registry[filename].get("fit"):
-        if registry[filename].get("untested"):
-            raise ValueError(f"{registry[filename]['title']} needs a test video first.")
-        _check_template_files(filename, registry[filename]["title"])
-    for entry in registry.values():
-        if entry.get("type") == type_:
-            entry["active"] = False
-    if filename:
-        registry[filename]["active"] = True
-    ds.save_custom_workflows(registry)
+    found = ds.workflow_choice(filename)
+    if found is None:
+        entry = ds.load_custom_workflows().get(filename) or {}
+        raise ValueError(f"{entry.get('title') or filename} needs a test video first.")
+    if (ds.load_custom_workflows().get(filename) or {}).get("fit"):
+        _check_template_files(filename, found["title"])
+    ds.save_config({"default_workflow_id": filename})
     return {"ok": True}
 
 
@@ -3025,7 +3113,9 @@ ROUTES = {
     ("POST", "/api/workflow-files/test"): h_workflow_files_test,
     ("GET", "/api/workflow-files/test-result"): h_workflow_files_test_result,
     ("POST", "/api/workflow-files/confirm"): h_workflow_files_confirm,
-    ("POST", "/api/workflow-files/select"): h_workflow_files_select,
+    ("POST", "/api/workflow-files/default"): h_workflow_files_default,
+    ("GET", "/api/workflow-files/test-videos"): h_workflow_test_videos,
+    ("GET", "/api/comfy/types"): h_comfy_types,
 }
 
 
@@ -3342,7 +3432,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.16.2</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.17.0</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
@@ -3416,6 +3506,7 @@ function closeSettings() {
   document.getElementById('settings-modal').style.display = 'none';
   if (stOpener && stOpener.isConnected && stOpener.focus) stOpener.focus({ preventScroll: true });
   stOpener = null;
+  showChangedWorkflows();
 }
 function closeSettingsOnOverlay(ev) {
   if (ev.target.id === 'settings-modal') closeSettings();
@@ -4439,7 +4530,7 @@ const ST_TIPS = {
   excerpts: "Also reads those videos' scripts, when they're still on disk.",
   vision: "Looks at each Tale's pictures before its video is rendered.",
   pictures: "Where each Tale's pictures are drawn. Gemini is billed per picture. A Tale set to Online photo uses Gemini anyway.",
-  workflows: 'Add your own ComfyUI graph to render with. A new file needs one test render before you can pick it.',
+  workflows: 'Each workflow says which pictures it takes, and a video shows those. A new one makes a test video before you can pick it.',
 };
 const ST_THEMES = [['ocean', 'Ocean', '#2f6db5'], ['forest', 'Forest', '#2f9e59'], ['sunset', 'Sunset', '#e2703a'],
                    ['grape', 'Grape', '#8a4fe2'], ['rose', 'Rose', '#e2437a'], ['slate', 'Slate', '#546e7a']];
@@ -4573,9 +4664,9 @@ function settingsFormHtml(config) {
 
     <section class="cp-card st-group" aria-labelledby="st-g-vid">
       <h3 class="cp-h" id="st-g-vid">Videos</h3>
-      ${stRow('workflows', 'Workflows', `
-        <div class="cp-label-row"><p class="st-line">The ComfyUI graph each kind of video is rendered with.</p>${stQ('workflows', 'Workflows')}</div>${stTip('workflows')}
-        <div id="workflow-files-section" class="muted">loading...</div>`)}
+      ${stRow('workflows', 'Video workflows', `
+        <div class="cp-label-row"><p class="st-line">What makes your videos in ComfyUI.</p>${stQ('workflows', 'Video workflows')}</div>${stTip('workflows')}
+        <div id="workflow-files-section">loading...</div>`)}
       ${stRow('templates', 'ComfyUI templates', '<div id="cl-templates"></div>')}
       ${stRow('models', 'ComfyUI models', '<div id="cl-models"></div>')}
       ${stRow('reserve', 'Earlier videos kept', `
@@ -4736,8 +4827,8 @@ function stSync() {
   stSetText('st-sum-pictures', ST_KF_SHORT[kf && kf.value] || 'All local');
   const needsKey = document.getElementById('st-kf-needs-key');
   if (needsKey && needsKey.hidden !== !!state.geminiEnabled) needsKey.hidden = !!state.geminiEnabled;
-  const custom = workflowFilesData ? ['t2v', 'i2v', 'fml'].filter(t => (workflowFilesData.active || {})[t]).length : 0;
-  stSetText('st-sum-workflows', !workflowFilesData ? 'Checking...' : custom ? `${custom} of your own, ${3 - custom} built-in` : 'The 3 built-in ones');
+  const wfDefault = workflowFilesData && workflowFilesData.workflows.find(w => w.id === workflowFilesData.default);
+  stSetText('st-sum-workflows', wfDefault ? `Default: ${wfName(wfDefault)}` : 'Checking...');
   stSetText('st-sum-templates', clSummary('templates'));
   stSetText('st-sum-models', clSummary('models'));
   const reserve = parseInt((document.getElementById('cfg-reserve-limit') || {}).value, 10) || 0;
@@ -4765,6 +4856,7 @@ function stInit() {
   body.addEventListener('change', stSyncSoon);
   body.addEventListener('input', stSyncSoon);
   clInit(body);
+  wfInit(body);
   // One row open at a time. toggle does not bubble, so it is caught on the way down.
   body.addEventListener('toggle', (ev) => {
     const row = ev.target;
@@ -4794,7 +4886,7 @@ function stInit() {
 // --- What the connected ComfyUI has: its templates and model files ---
 // Read when one of the two rows is opened: the list of node types is
 // several MB on a ComfyUI with many node packs.
-const cl = { data: null, error: '', loading: false, price: 'all', find: '', needs: {} };
+const cl = { data: null, error: '', loading: false, price: 'all', type: '', types: {}, typesDone: false, find: '', needs: {} };
 
 function clSummary(which) {
   if (cl.loading) return 'Asking ComfyUI...';
@@ -4811,6 +4903,7 @@ function clSummary(which) {
 function clShown() {
   const words = cl.find.toLowerCase().split(/\s+/).filter(Boolean);
   return cl.data.templates.filter(t => (cl.price === 'all' || t.paid === (cl.price === 'paid'))
+    && (!cl.type || cl.types[t.name] === cl.type)
     && words.every(w => `${t.title} ${t.source || ''} ${t.models.join(' ')} ${t.description}`.toLowerCase().includes(w)));
 }
 
@@ -4822,7 +4915,36 @@ async function clOpen(fresh) {
   catch (e) { cl.data = null; cl.error = e.message; }
   cl.loading = false;
   clRender();
+  if (cl.data) clReadTypes();
 }
+
+// Which pictures each template takes. ComfyUI's list doesn't say, so the
+// tool reads them one by one in the background and they fill in here.
+async function clReadTypes() {
+  const data = cl.data;
+  cl.types = {}; cl.typesDone = false;
+  while (cl.data === data && !cl.typesDone) {
+    try {
+      const r = await api('GET', '/api/comfy/types');
+      cl.types = r.types;
+      cl.typesDone = r.done;
+    } catch (e) { return; }
+    clShowTypes();
+    if (!cl.typesDone) await new Promise(r => setTimeout(r, 2500));
+  }
+}
+function clTypeOptions() {
+  const all = [...new Set(Object.values(cl.types).filter(Boolean))].sort();
+  return `<option value="">Any type${cl.typesDone ? '' : ' (reading...)'}</option>` +
+    all.map(t => `<option${t === cl.type ? ' selected' : ''}>${esc(t)}</option>`).join('');
+}
+// In place, so an open template stays open.
+function clShowTypes() {
+  const pick = document.getElementById('cl-type');
+  if (pick && document.activeElement !== pick) pick.innerHTML = clTypeOptions();
+  document.querySelectorAll('[data-cl-type]').forEach(el => { el.textContent = clTypeText(el.dataset.clType); });
+}
+const clTypeText = name => cl.types[name] ? `${cl.types[name]} · ` : '';
 
 function clSegHtml(field, label, options) {
   return `<div class="st-seg cl-seg" role="group" aria-label="${label}" style="--n:${options.length}">${options.map(([v, text]) =>
@@ -4835,8 +4957,6 @@ function clHeadHtml() {
   return `<div class="cl-head"><p class="st-line">${line}</p><button type="button" data-cl-fresh>Refresh</button></div>
     ${cl.data.problems.map(p => `<p class="cp-help">${esc(p)}</p>`).join('')}`;
 }
-
-const CL_KINDS = { t2v: 'Text to video', i2v: 'Picture to video', fml: '3 pictures to video' };
 
 // Installing is done in ComfyUI itself, on its own machine: over the
 // network it doesn't allow it.
@@ -4866,7 +4986,7 @@ function clNeedsHtml(t) {
     : n.paid ? 'Nothing to install. Each run uses Comfy credits.' : 'Installed.';
   const file = m => `<li data-there="${m.there}"><span class="cl-file">${esc(m.name)}</span>
     <span class="cl-where">${m.there ? 'there' : 'missing'}${m.folder ? ` · ${esc(m.folder)}` : ''}</span>${!m.there && m.url ? ` <a href="${esc(m.url)}" target="_blank" rel="noopener">Source</a>` : ''}</li>`;
-  const facts = usable ? [`For: ${CL_KINDS[n.kind]}.`, n.longest ? `Makes up to ${Math.floor(n.longest)} seconds.` : '', ...(n.notes || []).map(esc)].filter(Boolean) : [];
+  const facts = usable ? [`Type: ${esc(n.label)}.`, n.longest ? `Makes up to ${Math.floor(n.longest)} seconds.` : '', ...(n.notes || []).map(esc)].filter(Boolean) : [];
   const installed = !missing.length && !addons.length && !t.needs_version;
   const ask = usable && installed && !n.paid && n.texts.length ? `<fieldset class="cl-texts"><legend class="cp-label">Which text is the script?</legend>
     ${n.texts.map((x, i) => `<label><input type="radio" name="cl-text" value="${esc(x.id)}"${i ? '' : ' checked'}><span><b>${esc(x.title)}</b> ${esc(x.text || '(empty)')}</span></label>`).join('')}</fieldset>` : '';
@@ -4895,10 +5015,11 @@ async function clUse(item) {
       return;
     }
     workflowFilesData = await api('GET', '/api/workflow-files');
-    workflowFilesPending[r.type] = { stage: 'confirm-test', filename: r.filename, wiring: r.wiring, explanation: '' };
-    renderWorkflowFilesSection();
+    await wfStartTry(workflowFilesData.workflows.find(w => w.id === r.filename), r.wiring);
     document.getElementById('st-row-workflows').open = true;
-    document.getElementById(`workflow-file-flow-${r.type}`).scrollIntoView({ block: 'center' });
+    wfRowEl(r.filename).scrollIntoView({ block: 'center' });
+    btn.disabled = false;
+    said.textContent = '';
   } catch (e) { said.textContent = e.message; btn.disabled = false; }
 }
 
@@ -4907,7 +5028,7 @@ function clListHtml() {
   if (!list.length) return '<p class="cp-help">No template matches.</p>';
   return list.map(t => `<details class="cl-item" data-cl-name="${esc(t.name)}">
     <summary><span class="cl-title">${esc(t.title)}</span>
-      <span class="cl-meta">${[t.paid ? 'Paid' : 'Free', esc(t.source || ''), t.models.map(esc).join(', '), t.size_gb ? `${t.size_gb} GB of models` : '', t.needs_version ? `needs ${esc(t.needs_version)}` : ''].filter(Boolean).join(' · ')}</span></summary>
+      <span class="cl-meta"><b data-cl-type="${esc(t.name)}">${esc(clTypeText(t.name))}</b>${[t.paid ? 'Paid' : 'Free', esc(t.source || ''), t.models.map(esc).join(', '), t.size_gb ? `${t.size_gb} GB of models` : '', t.needs_version ? `needs ${esc(t.needs_version)}` : ''].filter(Boolean).join(' · ')}</span></summary>
     <div class="cl-body">${t.description ? `<p class="cp-help">${esc(t.description)}</p>` : ''}<div data-cl-needs></div></div></details>`).join('');
 }
 
@@ -4922,6 +5043,7 @@ function clRender() {
   }
   templates.innerHTML = `${clHeadHtml()}
     ${clSegHtml('price', 'Price', [['all', 'All'], ['free', 'Free'], ['paid', 'Paid']])}
+    <select id="cl-type" aria-label="Type">${clTypeOptions()}</select>
     <input type="search" id="cl-find" aria-label="Find a template" placeholder="Find a template" value="${esc(cl.find)}">
     <div id="cl-list">${clListHtml()}</div>`;
   const folders = Object.entries(cl.data.models);
@@ -4950,6 +5072,11 @@ function clInit(body) {
     if (!seg) return;
     cl[seg.dataset.clSet] = seg.dataset.clTo;
     seg.parentElement.querySelectorAll('button').forEach(b => b.setAttribute('aria-pressed', String(b === seg)));
+    document.getElementById('cl-list').innerHTML = clListHtml();
+  });
+  body.addEventListener('change', (ev) => {
+    if (ev.target.id !== 'cl-type') return;
+    cl.type = ev.target.value;
     document.getElementById('cl-list').innerHTML = clListHtml();
   });
   body.addEventListener('input', (ev) => {
@@ -4985,308 +5112,147 @@ function stReplaceGeminiKey() {
   if (input) input.focus();
 }
 
-// Workflow files -- lets Settings point a type (t2v/i2v/fml) at any
-// workflow_api_*.json already sitting in _pipeline/ instead of only the
-// built-in default. A file that isn't already confirmed goes through
-// detect -> (optional test images) -> real test render -> the user
-// judges the result -> confirm/discard, before it can be selected.
-// workflowFilesPending[type] holds in-progress state for a type currently
-// mid-flow (candidate wiring, test images, job/test ids) -- cleared once
-// confirmed, discarded, or another file is picked for that type.
+// Video workflows (F60): which one new videos start with, and the list
+// behind every workflow menu. A workflow already knows which pictures it
+// takes, so there is no separate choice of type anywhere. It can be picked
+// once it has made a test video someone liked.
+//
+// workflowFilesPending[file] holds a workflow that is being tried:
+// what is known of how to fill it in, what it is tried with, and the job.
 let workflowFilesData = null;
 const workflowFilesPending = {};
+const wfOpenRows = new Set();
+const wfTestVideos = {};    // slots -> this project's videos that have them all
+
+// Also used by the Creative tab and a video's page.
+const wfName = w => `${w.label} · ${w.title}`;
+const wfTooLong = (w, seconds) => w.max_s && seconds && w.max_s < 0.75 * seconds;
+function wfOptionsHtml(list, value, seconds) {
+  const known = list.some(w => w.id === value);
+  return (value && !known ? `<option value="${esc(value)}" selected>No longer in this tool</option>` : '') +
+    list.map(w => `<option value="${esc(w.id)}"${w.id === value ? ' selected' : ''}${wfTooLong(w, seconds) && w.id !== value ? ' disabled' : ''}>${esc(wfName(w))}${
+      wfTooLong(w, seconds) ? ` (up to ${Math.floor(w.max_s)} s)` : ''}</option>`).join('');
+}
 
 async function loadWorkflowFilesSection() {
   const el = document.getElementById('workflow-files-section');
   if (!el) return;
-  el.innerHTML = 'loading...';
   try {
     workflowFilesData = await api('GET', '/api/workflow-files');
     // A test video started before this page opened, or on another device.
-    for (const [type, t] of Object.entries(workflowFilesData.tests || {})) {
-      if (workflowFilesPending[type]) continue;
-      workflowFilesPending[type] = { filename: t.filename, wiring: t.wiring, jobId: t.job_id, testId: t.test_id,
+    for (const [filename, t] of Object.entries(workflowFilesData.tests)) {
+      if (workflowFilesPending[filename]) continue;
+      workflowFilesPending[filename] = { filename, type: t.type, wiring: t.wiring, jobId: t.job_id, testId: t.test_id,
         stage: t.ok ? 'review' : t.ok === false ? 'test-failed' : 'testing', explanation: t.error || '' };
-      if (t.ok === null) pollWorkflowTestJob(type);
+      wfOpenRows.add(filename);
+      if (t.ok === null) pollWorkflowTestJob(filename);
     }
     renderWorkflowFilesSection();
   } catch (e) {
-    el.innerHTML = `<pre>ERROR: ${e.message}</pre>`;
+    el.innerHTML = `<p class="cp-help">${esc(e.message)}</p>`;
   }
 }
 
 function renderWorkflowFilesSection() {
   const el = document.getElementById('workflow-files-section');
   if (!el || !workflowFilesData) return;
-  const typeLabels = {t2v: 'Text to video', i2v: 'Picture to video', fml: '3 pictures to video'};
-  el.innerHTML = ['t2v', 'i2v', 'fml'].map(type => workflowFilesTypeRowHtml(type, typeLabels[type])).join('') +
-    workflowFileUploadHtml() + uploadedWorkflowFilesListHtml();
+  const { workflows } = workflowFilesData;
+  el.innerHTML = `
+    <div class="cp-field"><label class="cp-label" for="wf-default">Default</label>
+      <select id="wf-default">${wfOptionsHtml(workflows.filter(w => w.ready), workflowFilesData.default)}</select>
+      <p class="cp-help">What new videos start with. A project or a video can use another one.</p></div>
+    <div class="wf-list">${workflows.map(wfRowHtml).join('')}</div>
+    <div class="st-buttons"><button type="button" data-wf-browse>Add from ComfyUI</button>
+      <label class="st-file-btn">Add a file<input type="file" id="workflow-file-upload-input" accept=".json,application/json"></label></div>
+    <p id="workflow-file-upload-result" class="cp-help" role="status"></p>`;
+  stSync();
 }
 
-// Uploading through the browser is the only way to add a custom
-// workflow_api_*.json when this pipeline runs somewhere the human has
-// no filesystem access to (remote/Docker) -- "drop it into the
-// _pipeline folder" simply isn't possible there.
-function workflowFileUploadHtml() {
-  return `
-    <div class="st-buttons"><label class="st-file-btn">Add a workflow file<input type="file" id="workflow-file-upload-input" accept=".json,application/json" onchange="uploadWorkflowFile(this)"></label></div>
-    <div id="workflow-file-upload-result" class="cp-help"></div>`;
+function wfRowHtml(w) {
+  const p = workflowFilesPending[w.id];
+  const state = p && p.stage === 'testing' ? 'Making a test video' : p && p.stage === 'review' ? 'Test video ready'
+    : w.ready ? 'Ready' : w.type ? 'Needs a test video' : 'Type unknown';
+  const idle = !p || p.stage === 'failed' || p.stage === 'test-failed';
+  return `<details class="cl-item" data-wf-file="${esc(w.id)}"${wfOpenRows.has(w.id) ? ' open' : ''}>
+    <summary><span class="cl-title">${esc(w.builtin ? w.label : w.title)}</span><span class="cl-meta">${[w.builtin ? w.title : w.label, state].filter(Boolean).map(esc).join(' · ')}</span></summary>
+    <div class="cl-body">${p ? wfFlowHtml(p, w) : ''}
+      ${!w.type ? '<p class="cp-help">Put t2v, i2v or fml in its file name, then add it again.</p>' : ''}
+      ${idle ? `<div class="st-buttons">${w.type ? '<button type="button" data-wf-do="try">Make a test video</button>' : ''}
+        ${w.builtin ? '' : '<button type="button" class="st-danger" data-wf-do="remove">Remove</button>'}</div>` : ''}
+      <p class="cp-help" data-wf-said role="status"></p></div></details>`;
 }
 
-async function uploadWorkflowFile(input) {
-  const file = input.files[0];
-  const resultEl = document.getElementById('workflow-file-upload-result');
-  if (!file) return;
-  resultEl.textContent = 'uploading...';
-  try {
-    const content = await file.text();
-    await api('POST', '/api/workflow-files/upload', { filename: file.name, content });
-    resultEl.textContent = `${file.name} uploaded.`;
-    input.value = '';
-    workflowFilesData = await api('GET', '/api/workflow-files');
-    renderWorkflowFilesSection();
-  } catch (e) {
-    resultEl.innerHTML = `<pre>ERROR: ${e.message}</pre>`;
-  }
-}
-
-// Every non-built-in file currently on disk, across every bucket
-// (including unrecognized/ambiguous ones a human uploaded with a bad
-// name and needs to remove and re-upload correctly) -- not just the
-// three usable per-type lists above.
-function uploadedWorkflowFilesListHtml() {
-  const data = workflowFilesData;
-  const builtinSet = new Set(Object.values(data.builtin));
-  const systemSet = new Set(data.system || []);
-  const all = [...data.buckets.t2v, ...data.buckets.i2v, ...data.buckets.fml,
-               ...data.buckets.unrecognized, ...data.buckets.ambiguous]
-    .filter(f => !builtinSet.has(f) && !systemSet.has(f));
-  if (!all.length) return '';
-  return `
-    <div class="mt-5 muted">Uploaded files (ctrl/shift-click to select more than one):</div>
-    <!-- A native multi-select can't collapse into a closed single-line
-         dropdown the way a normal <select> does (no browser supports
-         that) -- capped to a small fixed height instead, so it stays
-         compact and scrolls internally rather than growing tall with
-         many uploaded files. -->
-    <select id="workflow-uploaded-files" multiple size="${Math.min(all.length, 3)}" style="width:100%; margin:0.2rem 0 0.4rem">
-      ${all.map(f => `<option value="${esc(f)}">${esc(f)}</option>`).join('')}
-    </select>
-    <button type="button" onclick="deleteSelectedWorkflowFiles()">Delete selected</button>`;
-}
-
-async function deleteSelectedWorkflowFiles() {
-  const sel = document.getElementById('workflow-uploaded-files');
-  const filenames = Array.from(sel.selectedOptions).map(o => o.value);
-  if (!filenames.length) return;
-  const plural = filenames.length > 1 ? 's' : '';
-  if (!await confirmModal(`Delete ${filenames.length} file${plural}? ` +
-    `${filenames.join(', ')}. Any type currently pointed at one of these reverts to its built-in default.`)) return;
-  try {
-    // Sequential, not Promise.all -- these all write the same
-    // custom_workflows.json registry; concurrent read-modify-write
-    // calls to h_workflow_files_delete could race and clobber each
-    // other's change to that shared file.
-    for (const filename of filenames) {
-      await api('POST', '/api/workflow-files/delete', { filename });
-    }
-    workflowFilesData = await api('GET', '/api/workflow-files');
-    renderWorkflowFilesSection();
-  } catch (e) { alert(e.message); }
-}
-
-function workflowFilesTypeRowHtml(type, label) {
-  const data = workflowFilesData;
-  const builtin = data.builtin[type];
-  const files = (data.buckets[type] || []).filter(f => f !== builtin);
-  const active = data.active[type] || '';
-  const pending = workflowFilesPending[type];
-  const options = [`<option value="" ${active === '' ? 'selected' : ''}>Built-in (${esc(builtin)})</option>`]
-    .concat(files.map(f => {
-      const isConfirmed = f in data.confirmed;
-      const tag = isConfirmed ? '' : ' (needs test)';
-      return `<option value="${esc(f)}" ${active === f || (pending && pending.filename === f) ? 'selected' : ''}>${esc((data.titles || {})[f] || f)}${tag}</option>`;
-    }));
-  // Files silently excluded from the dropdowns (unclear/ambiguous
-  // filename) are explained once, generically, in the section's own
-  // header tooltip rather than a per-row note here -- rare enough not
-  // to need its own always-visible line.
-  let extra = '';
-  return `
-    <div class="cp-field">
-      <label class="cp-label" for="workflow-file-select-${type}">${esc(label)}</label>
-      <div class="st-inline">
-        <select id="workflow-file-select-${type}" onchange="onWorkflowFileSelect('${type}', this.value)">${options.join('')}</select>
-        <button type="button" onclick="manualTestWorkflowFile('${type}')" aria-label="Test ${esc(label)}: a real test render with the file chosen">Test</button>
-      </div>
-      <div id="workflow-file-flow-${type}">${pending ? workflowFilesFlowHtml(type) : ''}</div>
-      ${extra}
-    </div>`;
-}
-
-async function startWorkflowFileDetectFlow(type, filename) {
-  workflowFilesPending[type] = {stage: 'detecting', filename};
-  renderWorkflowFilesSection();
-  try {
-    const result = await api('POST', '/api/workflow-files/detect', {type, filename});
-    workflowFilesPending[type] = result.confident
-      ? {stage: 'confirm-test', filename, wiring: result.wiring, explanation: result.explanation}
-      : {stage: 'failed', filename, explanation: result.explanation};
-  } catch (e) {
-    workflowFilesPending[type] = {stage: 'failed', filename, explanation: e.message};
-  }
-  renderWorkflowFilesSection();
-}
-
-async function onWorkflowFileSelect(type, filename) {
-  delete workflowFilesPending[type];
-  if (!filename || filename in workflowFilesData.confirmed) {
-    // Built-in default, or a file already confirmed earlier -- no
-    // detect/test needed, just switch which one is active. Use the
-    // "Test" button next to the dropdown to re-verify a file manually
-    // at any time instead.
-    try {
-      await api('POST', '/api/workflow-files/select', {type, filename});
-      await loadWorkflowFilesSection();
-    } catch (e) {
-      alert(`Couldn't switch workflow file: ${e.message}`);
-      await loadWorkflowFilesSection();
-    }
-    return;
-  }
-  await startWorkflowFileDetectFlow(type, filename);
-}
-
-// "Test" button next to each type's dropdown -- runs detection + a real
-// test render for whichever file is CURRENTLY SELECTED there, regardless
-// of whether it's the built-in default or already confirmed/active. Lets
-// a user re-verify a graph on demand (e.g. after re-exporting it from
-// ComfyUI with the same filename) without having to re-select it first.
-async function manualTestWorkflowFile(type) {
-  const selectEl = document.getElementById(`workflow-file-select-${type}`);
-  const filename = selectEl.value || workflowFilesData.builtin[type];
-  await startWorkflowFileDetectFlow(type, filename);
-}
-
-function workflowWiringSummaryHtml(wiring) {
-  const parts = [];
-  if (wiring.positive) parts.push(`positive prompt: node ${esc(wiring.positive)} field "${esc(wiring.positive_field || 'text')}"`);
-  if (wiring.negative) parts.push(`negative prompt: node ${esc(wiring.negative)} field "${esc(wiring.negative_field || 'text')}"`);
-  if (wiring.image_node) parts.push(`image input: node ${esc(wiring.image_node)}`);
-  if (wiring.image_nodes) parts.push(`images: first=node ${esc(wiring.image_nodes.first)}, middle=node ${esc(wiring.image_nodes.middle)}, last=node ${esc(wiring.image_nodes.last)}`);
-  if (wiring.seeds && wiring.seeds.length) parts.push(`seed node(s): ${wiring.seeds.map(esc).join(', ')}`);
-  return `<ul style="margin:0.3rem 0 0.3rem 1.1rem; padding:0">${parts.map(p => `<li>${p}</li>`).join('')}</ul>`;
-}
-
-function workflowFilesFlowHtml(type) {
-  const p = workflowFilesPending[type];
-  if (!p) return '';
-  if (p.stage === 'detecting') {
-    return `<div class="muted">Detecting wiring for ${esc(p.filename)}...</div>`;
-  }
-  if (p.stage === 'failed') {
-    return `<div class="text-sm field-status"><span class="badge badge-danger">COULDN'T DETECT</span> ${esc(p.explanation)}</div>`;
-  }
-  if (p.stage === 'confirm-test' && p.wiring.fit) {
-    return `
-      <div class="text-sm mt-3">
-        <p class="cp-help">${esc(p.wiring.title)} needs a test video before it is used.${(p.wiring.notes || []).map(n => ' ' + esc(n)).join('')}</p>
-        ${type === 't2v' ? '' : workflowTestImagesInputHtml(type, p.wiring)}
-        <div class="row">
-          <button type="button" class="btn-primary" onclick="runWorkflowFileTest('${type}')">Make a test video</button>
-          <button type="button" onclick="discardWorkflowFilePending('${type}')">Cancel</button>
-        </div>
-      </div>`;
-  }
-  if (p.stage === 'confirm-test') {
-    const needsImages = type === 'i2v' || type === 'fml';
-    return `
-      <div class="text-sm mt-3">
-        Detected wiring for ${esc(p.filename)} (${esc(p.explanation)}):
-        ${workflowWiringSummaryHtml(p.wiring)}
-        ${needsImages ? workflowTestImagesInputHtml(type) : ''}
-        <div class="row">
-          <button type="button" onclick="runWorkflowFileTest('${type}')">Test this wiring (uses GPU time)</button>
-          <button type="button" onclick="discardWorkflowFilePending('${type}')">Cancel</button>
-        </div>
-      </div>`;
-  }
-  if (p.stage === 'testing') {
-    return `<div class="muted">Running a real test render through ComfyUI -- this can take a while...</div>`;
-  }
-  if (p.stage === 'test-failed') {
-    return `<div class="text-sm field-status"><span class="badge badge-danger">RENDER FAILED</span> ${esc(p.explanation)}
-      <div class="row"><button type="button" onclick="discardWorkflowFilePending('${type}')">OK</button></div></div>`;
-  }
+function wfFlowHtml(p, w) {
+  if (p.stage === 'detecting') return '<p class="cp-help">Reading the workflow...</p>';
+  if (p.stage === 'failed') return `<p class="cp-help">This tool can't use it. ${esc(p.explanation)}</p>`;
+  if (p.stage === 'testing') return '<p class="cp-help">Making the test video. You can leave this page.</p>';
+  if (p.stage === 'test-failed') return `<p class="cp-help">The test video failed. ${esc(p.explanation)}</p>`;
   if (p.stage === 'review') {
-    return `
-      <div class="text-sm mt-3">
-        <video src="/api/workflow-files/test-video/${esc(p.testId)}" controls style="max-width:100%; max-height:220px; display:block; margin:0.3rem 0"></video>
-        Happy with this result?
-        <div class="row">
-          <button type="button" class="btn-primary" onclick="confirmWorkflowFile('${type}', true)">Yes -- use this file</button>
-          <button type="button" onclick="confirmWorkflowFile('${type}', false)">No -- discard</button>
-        </div>
-      </div>`;
+    return `<video class="wf-video" src="/api/workflow-files/test-video/${esc(p.testId)}" controls playsinline></video>
+      <p class="st-line">${w.ready ? 'Still good?' : 'Use this workflow for videos?'}</p>
+      <div class="st-buttons"><button type="button" class="btn-primary" data-wf-do="yes">${w.ready ? 'Yes' : 'Yes, use it'}</button>
+        <button type="button" data-wf-do="no">No</button></div>`;
   }
-  return '';
+  const videos = wfTestVideos[wfVideosKey(w)] || [];
+  const own = p.from === '';
+  return `${(p.wiring.notes || []).map(n => `<p class="cp-help">${esc(n)}</p>`).join('')}
+    <label class="cp-field"><span class="cp-label">${w.slots.length ? 'Script and pictures from' : 'Script from'}</span>
+      <select data-wf-from>${videos.map(v => `<option value="${v.number}"${String(v.number) === String(p.from) ? ' selected' : ''}>#${v.number} ${esc(v.title)}</option>`).join('')}
+        <option value=""${own ? ' selected' : ''}>A short test script${w.slots.length ? ', my own pictures' : ''}</option></select></label>
+    ${own ? w.slots.map(s => `<label class="cp-field"><span class="cp-label">${{ image: 'Picture', first: 'First picture', middle: 'Middle picture', last: 'Last picture' }[s]}</span>
+      <input type="file" accept="image/*" data-wf-picture="${s}"></label>`).join('') : ''}
+    <div class="st-buttons"><button type="button" class="btn-primary" data-wf-do="test">Make a test video</button>
+      <button type="button" data-wf-do="cancel">Cancel</button></div>`;
 }
 
-function workflowTestImagesInputHtml(type, wiring) {
-  if (type === 'i2v') {
-    return `<label class="block my-3">Test image
-      <input type="file" accept="image/*" onchange="loadWorkflowTestImage('i2v', null, this)"></label>`;
+const wfVideosKey = w => `${state.project}|${w.slots.join(',')}`;
+
+// Ready to be tried: with the newest video that has a script and every
+// picture it needs, because a real script says more than a made-up one.
+async function wfStartTry(w, wiring) {
+  const key = wfVideosKey(w);
+  if (state.project) {
+    try {
+      wfTestVideos[key] = (await api('GET', `/api/workflow-files/test-videos?project=${encodeURIComponent(state.project)}&slots=${w.slots.join(',')}`)).videos;
+    } catch (e) { wfTestVideos[key] = []; }
   }
-  return ['first', 'middle', 'last'].filter(r => !wiring || !wiring.image_nodes || wiring.image_nodes[r]).map(role => `
-    <label class="block my-3">Test image (${role})
-      <input type="file" accept="image/*" onchange="loadWorkflowTestImage('fml', '${role}', this)"></label>`).join('');
-}
-
-function loadWorkflowTestImage(type, role, inputEl) {
-  const file = inputEl.files[0];
-  if (!file) return;
-  const reader = new FileReader();
-  reader.onload = () => {
-    const b64 = reader.result.split(',')[1];
-    const p = workflowFilesPending[type];
-    if (!p) return;
-    if (role) {
-      p.testImages = p.testImages || {};
-      p.testImages[role] = b64;
-    } else {
-      p.testImage = b64;
-    }
-  };
-  reader.readAsDataURL(file);
-}
-
-function discardWorkflowFilePending(type) {
-  const p = workflowFilesPending[type];
-  delete workflowFilesPending[type];
-  // The server forgets the test too, or it would be back on the next visit.
-  if (p && p.testId) api('POST', '/api/workflow-files/confirm', {type, filename: p.filename, accept: false}).catch(() => {});
+  const videos = wfTestVideos[key] || [];
+  workflowFilesPending[w.id] = { stage: 'confirm-test', filename: w.id, type: w.type, wiring, pictures: {},
+    from: videos.length ? videos[0].number : '' };
+  wfOpenRows.add(w.id);
   renderWorkflowFilesSection();
 }
 
-async function runWorkflowFileTest(type) {
-  const p = workflowFilesPending[type];
-  if (!p) return;
-  const payload = {type, filename: p.filename, wiring: p.wiring, project: state.project || undefined};
-  if (type === 'i2v') {
-    if (!p.testImage) { alert('Pick a test image first.'); return; }
-    payload.test_image_base64 = p.testImage;
-  } else if (type === 'fml') {
-    const missing = ['first', 'middle', 'last'].filter(r => (!p.wiring.image_nodes || p.wiring.image_nodes[r]) && (!p.testImages || !p.testImages[r]));
-    if (missing.length) { alert(`Pick test images for: ${missing.join(', ')}`); return; }
-    payload.test_images_base64 = p.testImages;
+async function wfTry(w) {
+  workflowFilesPending[w.id] = { stage: 'detecting', filename: w.id };
+  renderWorkflowFilesSection();
+  try {
+    const r = await api('POST', '/api/workflow-files/detect', { type: w.type, filename: w.id });
+    if (r.confident) { await wfStartTry(w, r.wiring); return; }
+    workflowFilesPending[w.id] = { stage: 'failed', filename: w.id, explanation: r.explanation };
+  } catch (e) {
+    workflowFilesPending[w.id] = { stage: 'failed', filename: w.id, explanation: e.message };
+  }
+  renderWorkflowFilesSection();
+}
+
+async function runWorkflowFileTest(p, w, said) {
+  const body = { type: p.type, filename: p.filename, wiring: p.wiring, project: state.project || undefined };
+  if (p.from !== '') body.number = Number(p.from);
+  else {
+    const missing = w.slots.filter(s => !p.pictures[s]);
+    if (missing.length) { said.textContent = `Choose ${missing.length === 1 ? 'the picture' : 'the pictures'} first.`; return; }
+    if (w.type === 'i2v') body.test_image_base64 = p.pictures.image;
+    if (w.type === 'fml') body.test_images_base64 = p.pictures;
   }
   p.stage = 'testing';
   renderWorkflowFilesSection();
   try {
-    const {job_id, test_id} = await api('POST', '/api/workflow-files/test', payload);
-    p.jobId = job_id;
-    p.testId = test_id;
-    pollWorkflowTestJob(type);
+    const r = await api('POST', '/api/workflow-files/test', body);
+    p.jobId = r.job_id;
+    p.testId = r.test_id;
+    pollWorkflowTestJob(p.filename);
+    resumeWriteJobs();      // the status bar, at once
   } catch (e) {
     p.stage = 'test-failed';
     p.explanation = e.message;
@@ -5294,50 +5260,125 @@ async function runWorkflowFileTest(type) {
   }
 }
 
-async function pollWorkflowTestJob(type) {
-  const p = workflowFilesPending[type];
+async function pollWorkflowTestJob(filename) {
+  const p = workflowFilesPending[filename];
   if (!p || p.stage !== 'testing') return;
   try {
     const job = await api('GET', `/api/job/${p.jobId}`);
-    if (job.status === 'done') {
-      p.stage = 'review';
+    if (job.status === 'done' || job.status === 'failed') {
+      p.stage = job.status === 'done' ? 'review' : 'test-failed';
+      p.explanation = job.error || '';
       renderWorkflowFilesSection();
       return;
     }
-    if (job.status === 'failed') {
-      p.stage = 'test-failed';
-      p.explanation = job.error || 'render failed';
-      renderWorkflowFilesSection();
-      return;
-    }
-  } catch (e) {
-    p.stage = 'test-failed';
-    p.explanation = e.message;
-    renderWorkflowFilesSection();
-    return;
-  }
-  setTimeout(() => pollWorkflowTestJob(type), 2000);
+  } catch (e) { /* asked again below: one missed answer isn't the end of the render */ }
+  setTimeout(() => pollWorkflowTestJob(filename), 3000);
 }
 
-async function confirmWorkflowFile(type, accept) {
-  const p = workflowFilesPending[type];
-  if (!p) return;
-  try {
-    if (accept && p.filename === workflowFilesData.builtin[type]) {
-      // Manually tested the built-in file itself (via the "Test" button)
-      // -- no need for a redundant registry entry duplicating what
-      // WORKFLOWS already has, just confirm the built-in default stays
-      // active (a no-op if it already was).
-      await api('POST', '/api/workflow-files/select', {type, filename: ''});
-      await api('POST', '/api/workflow-files/confirm', {type, filename: p.filename, accept: false});
-    } else {
-      await api('POST', '/api/workflow-files/confirm', {type, filename: p.filename, wiring: p.wiring, accept});
-    }
-  } catch (e) {
-    alert(`Couldn't save: ${e.message}`);
-  }
-  delete workflowFilesPending[type];
+async function wfAnswer(p, w, accept) {
+  await api('POST', '/api/workflow-files/confirm', { type: p.type, filename: p.filename, wiring: p.wiring, accept });
+  delete workflowFilesPending[p.filename];
+  wfChanged = wfChanged || accept;
   await loadWorkflowFilesSection();
+  if (accept && !w.ready) wfSay(p.filename, 'Ready. Pick it as the default above, in Creative, or on a video.');
+}
+
+// The page behind Settings shows the new list and default. What was typed
+// there stays: then only its menus get the new list.
+let wfChanged = false;
+async function showChangedWorkflows() {
+  if (!wfChanged || !state.project) return;
+  wfChanged = false;
+  const typed = (state.view === 'tales' && (document.querySelector('#tale-page [data-tale-idea]') || (state.manageRows || []).some(row => {
+    const tr = document.querySelector(`#manage-table-wrap tr[data-number="${row.number}"]`);
+    return tr && rowHasUnsavedChanges(row, tr);
+  }))) || (state.view === 'creative' && creativePageChanges());
+  if (!typed) {
+    if (state.view === 'tales') renderTalesView();
+    if (state.view === 'creative') loadCreativeEditor();
+    return;
+  }
+  try { takeWorkflows(await api('GET', `/api/manage-rows?project=${encodeURIComponent(state.project)}&numbers=1`)); }
+  catch (e) { return; }
+  document.querySelectorAll('.mf-type, .mf-wf-pick').forEach(el => { el.innerHTML = wfOptionsHtml(workflowList(), el.value, state.videoSeconds); });
+}
+
+function wfRowEl(filename) {
+  return [...document.querySelectorAll('[data-wf-file]')].find(el => el.dataset.wfFile === filename);
+}
+function wfSay(filename, text) {
+  const row = wfRowEl(filename);
+  if (row) row.querySelector('[data-wf-said]').textContent = text;
+}
+
+function wfInit(body) {
+  body.addEventListener('click', async ev => {
+    if (ev.target.closest('[data-wf-browse]')) {
+      const row = document.getElementById('st-row-templates');
+      row.open = true;
+      row.scrollIntoView({ block: 'start' });
+      return;
+    }
+    const btn = ev.target.closest('[data-wf-do]');
+    if (!btn) return;
+    const row = btn.closest('[data-wf-file]'), id = row.dataset.wfFile;
+    const w = workflowFilesData.workflows.find(x => x.id === id), p = workflowFilesPending[id];
+    btn.disabled = true;
+    try {
+      if (btn.dataset.wfDo === 'try') await wfTry(w);
+      if (btn.dataset.wfDo === 'test') await runWorkflowFileTest(p, w, row.querySelector('[data-wf-said]'));
+      if (btn.dataset.wfDo === 'cancel') { delete workflowFilesPending[id]; renderWorkflowFilesSection(); }
+      if (btn.dataset.wfDo === 'yes' || btn.dataset.wfDo === 'no') await wfAnswer(p, w, btn.dataset.wfDo === 'yes');
+      if (btn.dataset.wfDo === 'remove' && await confirmModal(`Remove ${w.title} from this tool? It stays in ComfyUI.`, 'Remove')) {
+        await api('POST', '/api/workflow-files/delete', { filename: id });
+        wfChanged = true;
+        delete workflowFilesPending[id];
+        await loadWorkflowFilesSection();
+      }
+    } catch (e) { wfSay(id, e.message); }
+    if (btn.isConnected) btn.disabled = false;
+  });
+
+  body.addEventListener('change', async ev => {
+    const el = ev.target;
+    if (el.id === 'wf-default') {
+      const said = document.getElementById('workflow-file-upload-result');
+      try { await api('POST', '/api/workflow-files/default', { filename: el.value }); workflowFilesData.default = el.value; wfChanged = true; stSync(); }
+      catch (e) { el.value = workflowFilesData.default; said.textContent = e.message; }
+    } else if (el.id === 'workflow-file-upload-input') {
+      uploadWorkflowFile(el);
+    } else if (el.matches('[data-wf-from]')) {
+      const p = workflowFilesPending[el.closest('[data-wf-file]').dataset.wfFile];
+      p.from = el.value;
+      renderWorkflowFilesSection();
+    } else if (el.matches('[data-wf-picture]') && el.files[0]) {
+      const p = workflowFilesPending[el.closest('[data-wf-file]').dataset.wfFile];
+      const reader = new FileReader();
+      reader.onload = () => { p.pictures[el.dataset.wfPicture] = reader.result.split(',')[1]; };
+      reader.readAsDataURL(el.files[0]);
+    }
+  });
+
+  // Kept open across a redraw.
+  body.addEventListener('toggle', ev => {
+    const row = ev.target.closest && ev.target.closest('[data-wf-file]');
+    if (row && row === ev.target) wfOpenRows[row.open ? 'add' : 'delete'](row.dataset.wfFile);
+  }, true);
+}
+
+// Adding a file through the browser is the only way when the tool runs
+// where nobody can reach its folder.
+async function uploadWorkflowFile(input) {
+  const file = input.files[0];
+  if (!file) return;
+  const say = text => { document.getElementById('workflow-file-upload-result').textContent = text; };
+  say('Adding...');
+  try {
+    await api('POST', '/api/workflow-files/upload', { filename: file.name, content: await file.text() });
+    wfOpenRows.add(file.name);
+    await loadWorkflowFilesSection();
+    say(`${file.name} is added.`);
+  } catch (e) { say(e.message); }
 }
 
 // Merged with the old dependencies-only checkDependencies() (removed --
@@ -6797,8 +6838,13 @@ function applyFieldToRow(tr, field, value) {
   }
   if (field === 'type') {
     const sel = tr.querySelector('.mf-type');
-    if (!sel || !['t2v', 'i2v', 'fml'].includes(value)) return false;
-    sel.value = value;
+    // A workflow, or only a type (the chat): the one it has, the default, or
+    // the built-in of that type.
+    if (!sel) return false;
+    const of = [sel.value, state.defaultWorkflow, ...workflowList().filter(w => w.builtin).map(w => w.id)];
+    const id = workflowById(value) ? value : of.find(x => (workflowById(x) || {}).type === value);
+    if (!id) return false;
+    sel.value = id;
     renderManageRowSlots(parseInt(tr.dataset.number, 10));
     return true;
   }
@@ -7895,6 +7941,7 @@ async function renderTalesView() {
       state.schedule === undefined ? loadSchedule() : null,
     ]);
     if (state.view !== 'tales' || !document.getElementById('tales')) return;
+    takeWorkflows(rows);
     state.tales.rows = rows.rows.filter(r => r.exists || r.from_concept_list || r.uploaded);
     state.tales.olderLoaded = state.tales.olderDone = false;   // the recent rows only: fetch the older ones again
     resumeWriteJobs();
@@ -7937,7 +7984,7 @@ async function loadOlderTales() {
   if (!t || !t.rows || t.olderLoaded || from <= 1) return;
   t.olderLoaded = true;
   try {
-    const res = await api('GET', `/api/manage-rows?project=${encodeURIComponent(state.project)}&numbers=1-${from - 1}`);
+    const res = takeWorkflows(await api('GET', `/api/manage-rows?project=${encodeURIComponent(state.project)}&numbers=1-${from - 1}`));
     if (state.tales !== t || !t.rows) return;
     const have = new Set(t.rows.map(r => r.number));
     t.rows = res.rows.filter(r => (r.exists || r.from_concept_list || r.uploaded) && !have.has(r.number)).concat(t.rows);
@@ -8210,13 +8257,21 @@ app.addEventListener('click', async (ev) => {
   renderTalesView();   // reload every row with its new link
 });
 
-app.addEventListener('click', (ev) => {
-  const tab = ev.target.closest('#tale-page [data-wf]');
-  if (!tab || tab.disabled) return;
-  const sel = tab.closest('tr') && tab.closest('tr').querySelector('.mf-type');
-  if (!sel || sel.value === tab.dataset.wf) return;
-  sel.value = tab.dataset.wf;
+function setRowWorkflow(tr, id) {
+  const sel = tr && tr.querySelector('.mf-type');
+  if (!sel || sel.value === id) return;
+  sel.value = id;
   sel.dispatchEvent(new Event('change', { bubbles: true }));
+  const pick = tr.querySelector('.mf-wf-pick');   // drawn again with its slots
+  if (pick) pick.focus();
+}
+app.addEventListener('change', ev => {
+  const pick = ev.target.closest('#tale-page .mf-wf-pick');
+  if (pick) setRowWorkflow(pick.closest('tr'), pick.value);
+});
+app.addEventListener('click', ev => {
+  const b = ev.target.closest('#tale-page [data-wf-reset]');
+  if (b) setRowWorkflow(b.closest('tr'), state.defaultWorkflow);
 });
 
 // [1,2,3,7] -> "#1-#3, #7"
@@ -8387,7 +8442,7 @@ function taleIdeaHtml(row) {
 async function reloadTaleRow(n) {
   if (!state.tales || !state.tales.rows) return;
   const numbers = [].concat(n);
-  const res = await api('GET', `/api/manage-rows?project=${encodeURIComponent(state.project)}&numbers=${numbers.join(',')}`);
+  const res = takeWorkflows(await api('GET', `/api/manage-rows?project=${encodeURIComponent(state.project)}&numbers=${numbers.join(',')}`));
   const rows = state.tales.rows;
   for (const fresh of res.rows || []) {
     const i = rows.findIndex(r => r.number === fresh.number);
@@ -8797,7 +8852,7 @@ async function loadUploadTab(preservedScrollY) {
     state.schedule = (tpl.template && tpl.template.schedule) || null;
     state.scheduleCache = {};
     const { start, last } = pbItems();
-    rows = start ? await api('GET', `/api/manage-rows?project=${encodeURIComponent(state.project)}&numbers=${start}-${last}`) : { rows: [] };
+    rows = start ? takeWorkflows(await api('GET', `/api/manage-rows?project=${encodeURIComponent(state.project)}&numbers=${start}-${last}`)) : { rows: [] };
   } catch (e) {
     container.innerHTML = `<p class="cp-error">Could not load this page: ${esc(e.message)}</p>`;
     return;
@@ -9536,7 +9591,7 @@ async function requestMoreConcepts() {
 async function reloadTalesRows() {
   const t = state.tales;
   if (!t || state.view !== 'tales' || !document.getElementById('tl-body')) return;
-  const rows = await api('GET', `/api/manage-rows?project=${encodeURIComponent(state.project)}&numbers=${encodeURIComponent(tableRange())}`);
+  const rows = takeWorkflows(await api('GET', `/api/manage-rows?project=${encodeURIComponent(state.project)}&numbers=${encodeURIComponent(tableRange())}`));
   if (state.tales !== t) return;
   t.rows = rows.rows.filter(r => r.exists || r.from_concept_list || r.uploaded);
   t.olderLoaded = t.olderDone = false;
@@ -9582,7 +9637,7 @@ async function loadManageTable() {
         state.geminiEnabled = !!keyStatus.present && !!keyStatus.enabled;
       } catch (e) { state.geminiEnabled = false; }
     }
-    const data = await api('GET', `/api/manage-rows?project=${encodeURIComponent(state.project)}&numbers=${encodeURIComponent(numbersStr)}`);
+    const data = takeWorkflows(await api('GET', `/api/manage-rows?project=${encodeURIComponent(state.project)}&numbers=${encodeURIComponent(numbersStr)}`));
     state.manageRows = data.rows;
     if (taleMode) for (const row of data.rows) {
       const i = state.tales.rows.findIndex(r => r.number === row.number);
@@ -9974,7 +10029,7 @@ function renderManageTable() {
     </th>`;
   const textFilter = (col, placeholder) => `<input class="mf-filter" data-col="${col}" placeholder="${esc(placeholder || 'filter...')}">`;
   const typeFilter = `<select class="mf-filter" data-col="type">
-    <option value="">any</option><option value="t2v">t2v</option><option value="i2v">i2v</option><option value="fml">fml</option>
+    <option value="">any</option><option value="t2v">Text only</option><option value="i2v">First picture</option><option value="fml">Several pictures</option>
   </select>`;
   wrap.innerHTML = `
     <div class="manage-table-scroll"><table class="manage-table">
@@ -9997,15 +10052,13 @@ function renderManageTable() {
           ${th('Description', 'Short public-facing summary used in the video’s upload description -- required, separate from Premise.', textFilter('description'))}
           ${th('Tags', 'Comma-separated, e.g. loris,pirate,treasure -- never a list/array.', textFilter('tags'))}
           <th title="Which render pipeline: t2v (text only), i2v (needs 1 reference image), fml (needs 3 keyframe images: first/middle/last).">
-            <div class="mf-th-label">Graph type <span class="mf-help" title="Which render pipeline: t2v (text only), i2v (needs 1 reference image), fml (needs 3 keyframe images: first/middle/last).">?</span></div>
+            <div class="mf-th-label">Workflow <span class="mf-help" title="What the video is made with. It decides which pictures it takes.">?</span></div>
             ${typeFilter}
             <div class="gap-2 mt-2 row">
               <select id="mf-bulk-type" class="flex-1 text-sm">
-                <option value="t2v">t2v</option>
-                <option value="i2v">i2v</option>
-                <option value="fml">fml</option>
+                ${wfOptionsHtml(workflowList(), state.defaultWorkflow, state.videoSeconds)}
               </select>
-              <button type="button" style="font-size:0.75em;padding:0 0.4em" title="Set the Graph type column for every SELECTED row (checkbox column) to the value above. Doesn't save on its own -- click a button below (Save text / Auto-generate missing content / Render video) after."
+              <button type="button" style="font-size:0.75em;padding:0 0.4em" title="Set the workflow for every SELECTED row (checkbox column) to the value above. Doesn't save on its own -- click a button below (Save text / Auto-generate missing content / Render video) after."
                       onclick="applyBulkGraphType()">Set</button>
             </div>
           </th>
@@ -10120,7 +10173,7 @@ function applyManageFilters() {
       negative_prompt: getTagsValue(tr, 'negative_prompt').toLowerCase(),
       description: getCellValue(tr, 'description').toLowerCase(),
       tags: getTagsValue(tr, 'tags').toLowerCase(),
-      type: tr.querySelector('.mf-type').value,
+      type: rowWorkflow(tr).type,
       note: getCellValue(tr, 'note').toLowerCase(),
     };
     const visible = Object.keys(filters).every(col => {
@@ -10157,7 +10210,6 @@ document.addEventListener('click', (ev) => {
 
 function manageRowHtml(row) {
   const n = row.number;
-  const type = workflowToType(row.workflow);
   const badges = `${!row.exists ? '<span class="badge">new</span>' : ''}${row.from_concept_list ? '<span class="badge" title="title/premise pre-filled from the master concept list">from list</span>' : ''}${row.rendered ? '<span class="badge">rendered</span>' : ''}${row.uploaded ? '<span class="badge">uploaded</span>' : ''}`;
   return `
     <tr data-number="${n}" class="${manageOpenRows.has(n) ? 'mf-open' : ''}">
@@ -10176,13 +10228,9 @@ function manageRowHtml(row) {
       ${manageTagsCellHtml('negative_prompt', row.negative_prompt, 'add term...')}
       ${manageCellHtml('description', row.description)}
       ${manageTagsCellHtml('tags', row.tags, 'add tag...')}
-      <td><select class="mf-type" onchange="renderManageRowSlots(${n})">
-        <option value="t2v" ${type === 't2v' ? 'selected' : ''}>Text to video (t2v)</option>
-        <option value="i2v" ${type === 'i2v' ? 'selected' : ''}>Image to video (i2v)</option>
-        <option value="fml" ${type === 'fml' ? 'selected' : ''}>First/middle/last (fml)</option>
-      </select></td>
+      <td><select class="mf-type" aria-label="Workflow" onchange="renderManageRowSlots(${n})">${wfOptionsHtml(workflowList(), row.workflow_id, state.videoSeconds)}</select></td>
       ${manageCellHtml('note', '')}
-      <td class="mf-images">${manageSlotsHtml(row, type)}</td>
+      <td class="mf-images">${manageSlotsHtml(row, workflowOfRow(row))}</td>
       ${state.view === 'tales' && inNewShell() ? '<td class="tp-group-head">On YouTube</td>' : ''}
     </tr>`;
 }
@@ -10195,15 +10243,35 @@ function applyBulkGraphType() {
     if (!cb || !cb.checked) return;
     if (applyFieldToRow(tr, 'type', value)) applied++;
   });
-  alert(`Set Graph type to "${value}" on ${applied} selected row(s). Click the button below (Auto-generate missing content / Render video) to write it.`);
+  alert(`Set the workflow to "${wfName(workflowById(value) || { label: value, title: '' })}" on ${applied} selected row(s). Click the button below (Auto-generate missing content / Render video) to write it.`);
 }
 
-// On a Tale's page the pictures sit in a Workflow frame whose tabs choose
-// the type: the type decides what the frame holds, so the two live in one
-// place instead of a dropdown folded away with the text. The tabs only set
-// the row's own .mf-type select and fire its change, so unsaved-changes,
-// Save and Render read the type exactly as they do in Manage.
-const WORKFLOW_TABS = [['t2v', 'Text only'], ['i2v', '1 picture'], ['fml', '3 pictures']];
+// The workflows this project can use, as the server listed them with the
+// rows: each says which picture slots it takes (F60).
+const workflowList = () => state.workflows || [];
+const workflowById = id => workflowList().find(w => w.id === id);
+function takeWorkflows(data) {
+  state.workflows = data.workflows;
+  state.defaultWorkflow = data.default_workflow_id;
+  state.videoSeconds = data.duration_s;
+  return data;
+}
+// One the tool no longer has still shows its pictures, by its family.
+function workflowOfRow(row, id = row.workflow_id) {
+  const type = workflowToType(row.workflow);
+  return workflowById(id) || { id, type, workflow: row.workflow, label: '', title: '', weights: [],
+    slots: { t2v: [], i2v: ['image'], fml: FML2V_SLOTS }[type] };
+}
+function rowWorkflow(tr) {
+  const number = parseInt(tr.dataset.number, 10);
+  const row = (state.manageRows || []).find(r => r.number === number) || { workflow: 'fp8_t2v' };
+  return workflowOfRow(row, tr.querySelector('.mf-type').value);
+}
+
+// On a Tale's page the pictures sit in a Workflow frame with the menu that
+// decides which there are, so the two live in one place. The menu only sets
+// the row's own .mf-type select and fires its change, so unsaved-changes,
+// Save and Render read it exactly as they do in Manage.
 // How each type works, in view under the tabs (v1.13.4, the user: "1
 // picture and 3 pictures are missing info about how they work"). Shown as
 // text, not a tooltip: the user runs the tool from a phone.
@@ -10213,19 +10281,24 @@ const WORKFLOW_HOW = {
   fml: 'Three key frames guide the video: First (F), Middle (M) and Last (L). ' +
        'Weight sets how closely the video matches each picture. ' +
        'Draw F first: M and L are drawn from it. Empty pictures are drawn when you render.',
+  two: 'Two key frames guide the video: it starts on First (F) and ends on Last (L). ' +
+       'Draw F first: L is drawn from it. Empty pictures are drawn when you render.',
 };
-function manageSlotsHtml(row, type) {
-  if (!(state.view === 'tales' && inNewShell())) return manageSlotsInnerHtml(row, type);
+function manageSlotsHtml(row, wf) {
+  const type = wf.type, how = type === 'fml' && wf.slots.length === 2 ? 'two' : type;
+  if (!(state.view === 'tales' && inNewShell())) return manageSlotsInnerHtml(row, wf);
   const locked = !!row.uploaded;   // changing an uploaded Tale's type does nothing
-  const tabs = `<div class="mf-wf-tabs" role="radiogroup" aria-label="Workflow">${WORKFLOW_TABS.map(([value, label]) =>
-    `<button type="button" role="radio" aria-checked="${value === type}" data-wf="${value}"${locked ? ' disabled' : ''}>${label}</button>`).join('')}</div>`;
+  const own = !locked && wf.id !== state.defaultWorkflow;
+  const tabs = `<div class="mf-wf-choice"><select class="mf-wf-pick" aria-label="Workflow"${locked ? ' disabled' : ''}>${wfOptionsHtml(workflowList(), wf.id, state.videoSeconds)}</select>
+    ${own ? '<p class="mf-wf-none muted">This video only. <button type="button" class="mf-wf-reset" data-wf-reset>Use the default</button></p>' : ''}</div>`;
   const body = type === 't2v'
     ? '<p class="mf-wf-none muted">No pictures: the video is made from the script alone.</p>'
-    : `<p class="mf-wf-none mf-wf-how muted">${WORKFLOW_HOW[type]}</p><div class="mf-wf-body mf-wf-${type}">${manageSlotsInnerHtml(row, type)}</div>`;
+    : `<p class="mf-wf-none mf-wf-how muted">${WORKFLOW_HOW[how]}</p><div class="mf-wf-body mf-wf-${type}${how === 'two' ? ' mf-wf-two' : ''}">${manageSlotsInnerHtml(row, wf)}</div>`;
   return taleFieldHelpHtml('workflow') + tabs + (locked ? '<p class="mf-wf-none muted">Uploaded: the workflow is fixed.</p>' : '') + body;
 }
 
-function manageSlotsInnerHtml(row, type) {
+function manageSlotsInnerHtml(row, wf) {
+  const type = wf.type;
   if (type === 't2v') return '<span class="muted">n/a</span>';
   // One picture per slot, and it is the one the next render uses
   // (2026-12-18, the human's rule): choosing or generating a picture
@@ -10235,7 +10308,7 @@ function manageSlotsInnerHtml(row, type) {
   // remove button, and the user found it took more room than it saved.
   if (type === 'i2v') {
     return manageSlotHtml(row.number, 'i2v', 'image', row.image_status.single, row.i2v_prompt,
-      'i2v_generate_image_prompt', undefined, (row.pictures || {}).image);
+      'i2v_generate_image_prompt', undefined, (row.pictures || {}).image, wf);
   }
   // 2026-08-12: per-slot now, not row.image_status.triple -- that flag
   // is deliberately all-or-nothing (render-readiness), which used to
@@ -10251,9 +10324,9 @@ function manageSlotsInnerHtml(row, type) {
        title="Writes the prompts and draws the frames you switched on, F first. Asks before it starts.">
        Generate now
      </button>`;
-  return ['first', 'middle', 'last'].map(slot =>
+  return wf.slots.map(slot =>
     manageSlotHtml(row.number, 'fml2v', slot, !!slotHas[slot], row.fml_prompts[slot], slot,
-      guideStrengths[slot], (row.pictures || {})[slot])).join('') + generateBtn;
+      guideStrengths[slot], (row.pictures || {})[slot], wf)).join('') + generateBtn;
 }
 
 const FML2V_SLOTS = ['first', 'middle', 'last'];
@@ -10339,7 +10412,7 @@ function slotPictureClick(number, slot, el) {
 // overwrites). Under it: Draw, Write prompt and Reference as chips (still
 // checkboxes, so Generate now reads them as before), the prompt, the
 // weight as a slider and Choose a file.
-function manageSlotHtml(number, workflow, slot, hasImage, promptValue, promptField, guideStrength, picture = {}) {
+function manageSlotHtml(number, workflow, slot, hasImage, promptValue, promptField, guideStrength, picture = {}, wf = { slots: [], weights: [] }) {
   const fml = workflow === 'fml2v';
   const row = (state.manageRows || []).find(r => r.number === number);
   const info = picture.info || {};
@@ -10350,9 +10423,9 @@ function manageSlotHtml(number, workflow, slot, hasImage, promptValue, promptFie
   const corner = (cls, icon, label, title, onclick, extra = '') =>
     `<button type="button" class="mf-pic-btn ${cls}" aria-label="${label}" title="${title}"
        onclick="event.stopPropagation(); ${onclick}">${mfIcon(icon)}${extra}</button>`;
-  const at = FML2V_SLOTS.indexOf(slot);
+  const at = wf.slots.indexOf(slot);
   const swap = dir => {
-    const to = FML2V_SLOTS[at + dir];
+    const to = wf.slots[at + dir];
     return fml && hasImage && to
       ? corner(dir < 0 ? 'mf-pic-left' : 'mf-pic-right', dir < 0 ? 'left' : 'right', `Swap with ${SLOT_LETTER[to]}`,
           `Swaps this picture with ${SLOT_LETTER[to]}, previous images too`,
@@ -10410,7 +10483,7 @@ function manageSlotHtml(number, workflow, slot, hasImage, promptValue, promptFie
   // motion. Middle tends to need less than F and L, or the video
   // "freezes" on that pose. get_manage_row falls back to the workflow's
   // own defaults, so there is always a real value to move.
-  const weight = fml
+  const weight = wf.weights.includes(slot)
     ? `<label class="mf-weight" title="How closely the video matches this picture, 0 to 1"><span>Weight</span>
          <input type="range" min="0" max="1" step="0.05" value="${guideStrength}"
                 aria-label="Weight: how closely the video matches this picture, 0 to 1"
@@ -10428,7 +10501,8 @@ function manageSlotHtml(number, workflow, slot, hasImage, promptValue, promptFie
        title="Draws a new picture from the prompt now. It replaces this one, which is kept as a previous image.">
        Generate new
      </button>`;
-  const sel = fml && selectedSlotOf(number) === slot;
+  const shown = selectedSlotOf(number);
+  const sel = fml && (wf.slots.includes(shown) ? shown : 'first') === slot;
   return `
     <div class="mf-slot${sel ? ' mf-sel' : ''}" data-slot="${slot}">
       <div class="mf-frame-name"><span>${name}</span><span class="mf-by">${by}${doubt}</span></div>
@@ -10614,7 +10688,7 @@ async function renameSlotImage(number, workflow, fromSlot, toSlot) {
     // The Reference is a picture, so it moves with it.
     const ref = (state.refSlot || {})[number];
     if (ref === fromSlot || ref === toSlot) state.refSlot[number] = ref === fromSlot ? toSlot : fromSlot;
-    const data = await api('GET', `/api/manage-rows?project=${encodeURIComponent(state.project)}&numbers=${number}`);
+    const data = takeWorkflows(await api('GET', `/api/manage-rows?project=${encodeURIComponent(state.project)}&numbers=${number}`));
     const idx = state.manageRows.findIndex(r => r.number === number);
     if (idx >= 0) state.manageRows[idx] = data.rows[0];
     renderManageRowSlots(number);
@@ -10654,7 +10728,7 @@ async function generateSlotKeyframeImage(number, slot, type) {
     await api('POST', '/api/manage/generate-keyframe-image', {
       project: state.project, number, type, slot, prompt_text: promptText, base,
     });
-    const data = await api('GET', `/api/manage-rows?project=${encodeURIComponent(state.project)}&numbers=${number}`);
+    const data = takeWorkflows(await api('GET', `/api/manage-rows?project=${encodeURIComponent(state.project)}&numbers=${number}`));
     const idx = state.manageRows.findIndex(r => r.number === number);
     if (idx >= 0) state.manageRows[idx] = data.rows[0];
     renderManageRowSlots(number);
@@ -10673,17 +10747,16 @@ async function generateSlotKeyframeImage(number, slot, type) {
 function renderManageRowSlots(number) {
   const row = (state.manageRows || []).find(r => r.number === number);
   const tr = document.querySelector(`tr[data-number="${number}"]`);
-  const type = tr.querySelector('.mf-type').value;
   const typed = {};
   tr.querySelectorAll('.mf-images .mf-slot-prompt').forEach(el => { typed[el.dataset.field] = el.value; });
-  tr.querySelector('.mf-images').innerHTML = manageSlotsHtml(row, type);
+  tr.querySelector('.mf-images').innerHTML = manageSlotsHtml(row, rowWorkflow(tr));
   tr.querySelectorAll('.mf-images .mf-slot-prompt').forEach(el => {
     if (el.dataset.field in typed) el.value = typed[el.dataset.field];
   });
 }
 
 async function refreshManageRow(number) {
-  const data = await api('GET', `/api/manage-rows?project=${encodeURIComponent(state.project)}&numbers=${number}`);
+  const data = takeWorkflows(await api('GET', `/api/manage-rows?project=${encodeURIComponent(state.project)}&numbers=${number}`));
   const idx = state.manageRows.findIndex(r => r.number === number);
   if (idx >= 0) state.manageRows[idx] = data.rows[0];
   renderManageRowSlots(number);
@@ -10817,13 +10890,13 @@ async function generateTickedKeyframes(number) {
 // are not saved: Save keeps them. Returns false when it failed.
 async function writeSlotPrompts(number, slots) {
   const tr = document.querySelector(`tr[data-number="${number}"]`);
-  const type = tr.querySelector('.mf-type').value;
+  const wf = rowWorkflow(tr);
   const slotOf = el => el.dataset.field === 'i2v_generate_image_prompt' ? 'image' : el.dataset.field;
   const fields = {};
   tr.querySelectorAll('.mf-images .mf-slot-prompt').forEach(el => { fields[slotOf(el)] = el.value; });
   try {
     const r = await api('POST', '/api/manage/draft-keyframe-prompts', {
-      project: state.project, number, type, slots, fields,
+      project: state.project, number, type: wf.type, workflow_id: wf.id, slots, fields,
     });
     // The slots may have been drawn again meanwhile: look the boxes up anew.
     tr.querySelectorAll('.mf-images .mf-slot-prompt').forEach(el => {
@@ -10860,7 +10933,7 @@ function uploadSlotImageFile(number, slot, file) {
         await api('POST', '/api/manage/image', {
           project: state.project, number, slot, filename: file.name, data_base64: base64,
         });
-        const data = await api('GET', `/api/manage-rows?project=${encodeURIComponent(state.project)}&numbers=${number}`);
+        const data = takeWorkflows(await api('GET', `/api/manage-rows?project=${encodeURIComponent(state.project)}&numbers=${number}`));
         const idx = state.manageRows.findIndex(r => r.number === number);
         if (idx >= 0) state.manageRows[idx] = data.rows[0];
       } catch (e) { alert(e.message); }
@@ -10872,7 +10945,7 @@ function uploadSlotImageFile(number, slot, file) {
 
 function readManageRow(tr) {
   const number = parseInt(tr.dataset.number, 10);
-  const type = tr.querySelector('.mf-type').value;
+  const wf = rowWorkflow(tr), type = wf.type;
   const fields = {
     title: getCellValue(tr, 'title'),
     premise: getCellValue(tr, 'premise'),
@@ -10884,7 +10957,7 @@ function readManageRow(tr) {
   const note = getCellValue(tr, 'note').trim();
   const kfFields = {};
   tr.querySelectorAll('.mf-slot-prompt').forEach(el => { kfFields[el.dataset.field] = el.value; });
-  return { number, type, fields, note, kfFields };
+  return { number, type, workflow_id: wf.id, slots: wf.slots, fields, note, kfFields };
 }
 
 // Strict "differs from what's on disk" -- used for the unsaved-changes
@@ -10909,7 +10982,7 @@ function normalizedTagList(s) {
 
 function specFieldsDirty(row, current) {
   if (!row.exists) return true;
-  if (workflowToType(row.workflow) !== current.type) return true;
+  if (row.workflow_id !== current.workflow_id) return true;
   const orig = { title: row.title, premise: row.premise, positive_prompt: row.positive_prompt,
                  negative_prompt: row.negative_prompt, description: row.description, tags: row.tags };
   const listFields = new Set(['negative_prompt', 'tags']);
@@ -10921,7 +10994,7 @@ function specFieldsDirty(row, current) {
 
 function kfFieldsDirty(row, current) {
   if (current.type === 'i2v') return (row.i2v_prompt || '') !== (current.kfFields.i2v_generate_image_prompt || '');
-  if (current.type === 'fml') return ['first', 'middle', 'last'].some(k => (row.fml_prompts[k] || '') !== (current.kfFields[k] || ''));
+  if (current.type === 'fml') return current.slots.some(k => (row.fml_prompts[k] || '') !== (current.kfFields[k] || ''));
   return false;
 }
 
@@ -10955,7 +11028,7 @@ function kfHasMissingContent(row, current) {
   }
   if (current.type === 'fml') {
     const slotHas = row.slot_has_image || {};
-    return ['first', 'middle', 'last'].some(k => !(current.kfFields[k] || '').trim() && !slotHas[k]);
+    return current.slots.some(k => !(current.kfFields[k] || '').trim() && !slotHas[k]);
   }
   return false;
 }
@@ -11003,7 +11076,7 @@ async function saveManageRowContent(row, tr, verbose, keepPictures = []) {
   if (specNeedsSave(row, current)) {
     try {
       const r = await api('POST', '/api/manage/spec', {
-        project: state.project, number: current.number, type: current.type,
+        project: state.project, number: current.number, type: current.type, workflow_id: current.workflow_id,
         fields: current.fields, note: current.note, verbose,
       });
       results.push(`#${current.number} spec: ${r.ok ? (r.log || 'done') : 'FAILED - ' + r.log}`);
@@ -11015,7 +11088,7 @@ async function saveManageRowContent(row, tr, verbose, keepPictures = []) {
     if (kfNeedsSave(row, current)) {
       try {
         const r = await api('POST', '/api/manage/keyframes', {
-          project: state.project, number: current.number, type: current.type,
+          project: state.project, number: current.number, type: current.type, workflow_id: current.workflow_id,
           fields: current.kfFields, verbose, keep_pictures: keepPictures,
         });
         results.push(`#${current.number} keyframes: ${r.ok ? (r.log || 'done') : 'FAILED - ' + r.log}`);
@@ -11094,7 +11167,7 @@ async function reloadManageRow(number) {
 
 async function reloadManageRowFromDisk(number, tr) {
   try {
-    const data = await api('GET', `/api/manage-rows?project=${encodeURIComponent(state.project)}&numbers=${number}`);
+    const data = takeWorkflows(await api('GET', `/api/manage-rows?project=${encodeURIComponent(state.project)}&numbers=${number}`));
     const freshRow = data.rows[0];
     const idx = state.manageRows.findIndex(r => r.number === number);
     if (idx >= 0) state.manageRows[idx] = freshRow;
@@ -11124,12 +11197,12 @@ async function restoreManageRowSnapshot(number, snapshot, tr) {
     if (!snapshot.exists) {
       await api('POST', '/api/manage/clear-content', { project: state.project, numbers: [number] });
     } else {
-      const type = workflowToType(snapshot.workflow);
+      const wf = workflowOfRow(snapshot), type = wf.type;
       const fields = { title: snapshot.title, premise: snapshot.premise, positive_prompt: snapshot.positive_prompt,
                         negative_prompt: snapshot.negative_prompt, description: snapshot.description, tags: snapshot.tags };
       // text_only: an undo must never be answered with a fresh AI draft.
       const post = async (path, postFields) => {
-        const r = await api('POST', path, { project: state.project, number, type, fields: postFields, note: '', text_only: true,
+        const r = await api('POST', path, { project: state.project, number, type, workflow_id: (workflowById(wf.id) || {}).id, fields: postFields, note: '', text_only: true,
           keep_pictures: ['image', ...FML2V_SLOTS] });
         if (!r.ok) throw new Error(r.log);
       };
@@ -11137,9 +11210,9 @@ async function restoreManageRowSnapshot(number, snapshot, tr) {
       // Only when the undone save really changed them. An undo brings
       // words back; it never takes a picture out of its slot.
       const now = state.manageRows.find(r => r.number === number);
-      const kfFields = type === 'i2v' ? { i2v_generate_image_prompt: snapshot.i2v_prompt } : snapshot.fml_prompts;
+      const kfFields = type === 'i2v' ? { i2v_generate_image_prompt: snapshot.i2v_prompt } : Object.fromEntries(wf.slots.map(s => [s, snapshot.fml_prompts[s]]));
       const hadPrompts = Object.values(kfFields).every(v => (v || '').trim());
-      if (type !== 't2v' && hadPrompts && kfFieldsDirty(now, { type, kfFields })) {
+      if (type !== 't2v' && hadPrompts && kfFieldsDirty(now, { type, slots: wf.slots, kfFields })) {
         await post('/api/manage/keyframes', kfFields);
       }
     }
@@ -11164,7 +11237,7 @@ async function runManageSave(selected) {
       const keyframes = current.type !== 't2v' && kfNeedsSave(row, current);
       if (!spec && !keyframes) continue;
       state.manageRowSnapshots[row.number] = row;
-      rows.push({ number: current.number, type: current.type, fields: current.fields, note: current.note,
+      rows.push({ number: current.number, type: current.type, workflow_id: current.workflow_id, fields: current.fields, note: current.note,
         spec, keyframes, kf_fields: current.kfFields, keep_pictures: keep[row.number] || [] });
     }
     if (!rows.length) {
@@ -11322,7 +11395,7 @@ function testBarFrom([job]) {
   } else if (job.status === 'failed') {
     showJobBar({ id: 'test-bar', state: 'failed', title: 'The test video failed', detail: String(job.error || '').split('\n')[0] });
   } else {
-    showJobBar({ id: 'test-bar', state: 'done', title: 'Test video ready', detail: 'Watch it in Settings, under Workflows.' });
+    showJobBar({ id: 'test-bar', state: 'done', title: 'Test video ready', detail: 'Watch it in Settings, under Video workflows.' });
   }
 }
 
@@ -11449,7 +11522,7 @@ async function saveManageText(numbers) {
   const saved = [], failed = [];
   try {
     for (const { number, row, current, kfDirty } of jobs) {
-      const body = { project: state.project, number, type: current.type, text_only: true };
+      const body = { project: state.project, number, type: current.type, workflow_id: current.workflow_id, text_only: true };
       let error = '', wrote = false;
       try {
         if (specFieldsDirty(row, current)) {
@@ -11462,7 +11535,7 @@ async function saveManageText(numbers) {
         }
         if (wrote) {
           state.manageRowSnapshots[number] = row;
-          const data = await api('GET', `/api/manage-rows?project=${encodeURIComponent(state.project)}&numbers=${number}`);
+          const data = takeWorkflows(await api('GET', `/api/manage-rows?project=${encodeURIComponent(state.project)}&numbers=${number}`));
           state.manageRows[state.manageRows.findIndex(r => r.number === number)] = data.rows[0];
           if (kfDirty && !error) renderManageRowSlots(number);
         }
@@ -11559,7 +11632,7 @@ async function cancelVideoGenJobs() {
 function picturesDrawnFirst(rows, keep) {
   return rows.map(row => {
     const current = readManageRow(document.querySelector(`tr[data-number="${row.number}"]`));
-    const slots = current.type === 'i2v' ? ['image'] : current.type === 'fml' ? FML2V_SLOTS : [];
+    const slots = current.slots;
     const going = slotsToRedraw(row, current).filter(s => !(keep[row.number] || []).includes(s));
     const missing = slots.filter(s => going.includes(s) || !slotHasPicture(row, s));
     if (!missing.length) return '';
@@ -13048,9 +13121,12 @@ async function runAiReview() {
 // so a later Save on another project's page wrote the new one's files.
 const creativePage = { data: null, project: null, onboarding: false, saved: null, note: '', sentence: '', justSaved: false, lastLength: 24, emptyReasons: {} };
 const CP_WEIGHTS = [['first', 'First'], ['middle', 'Middle'], ['last', 'Last']];
-// Default frames (v1.13.3): what a new Tale starts with. Only the
-// 3-picture graph has weights, so they show only for it.
-const CP_FRAMES = [['fp8_t2v', 'Text only'], ['i2v', 'First frame'], ['fml2v', 'First, middle, last']];
+// Default workflow (F60): what a new Tale starts with. Only the pictures it
+// has a weight for show one.
+function cpWorkflow(id) {
+  const d = creativePage.data;
+  return (d.workflows || []).find(w => w.id === (id || d.settings_workflow_id)) || { weights: [], slots: [] };
+}
 const CP_CHEVRON = '<svg class="cp-chev" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>';
 const CP_NEXT = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>';
 const CP_CROSS = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>';
@@ -13116,8 +13192,8 @@ const CP_TIPS = {
   directive: "What each idea needs, such as one animal and one problem it can't fix. Sent with every idea and script. If empty, ideas follow only the genre and rules.",
   length: 'How long each video is. Scripts are timed to it, and each finished video is checked against it.',
   size: 'Width and height of the video in pixels. Tall suits Shorts. Bigger takes longer to render.',
-  frames: 'What a new Tale starts from. Writing its script also writes these picture prompts. A Tale can change it.',
-  weights: 'How closely a 3-picture video keeps to each picture. Higher is closer. Not sent to the AI. A Tale can set its own.',
+  frames: 'What a new Tale is made with. It decides which pictures a Tale takes, and writing its script also writes their prompts. A Tale can use another one.',
+  weights: 'How closely a video keeps to each picture. Higher is closer. Not sent to the AI. A Tale can set its own.',
 };
 const CP_USES = [['ideas', 'ideas'], ['scripts', 'scripts'], ['pictures', 'picture descriptions']];
 
@@ -13223,15 +13299,14 @@ function creativePageHtml(d) {
         <select id="cp-size">${sizes.map(r => `<option value="${esc(r)}"${r === d.resolution ? ' selected' : ''}>${esc(cpSizeLabel(r))}</option>`).join('')}<option value="custom"${sizeCustom ? ' selected' : ''}>Custom</option></select></div>
       <label class="cp-field" id="cp-size-custom-wrap"${sizeCustom ? '' : ' hidden'}><span class="cp-label">Width x height, in pixels</span>
         <input id="cp-size-custom" value="${sizeCustom ? esc(d.resolution || '') : ''}" placeholder="1440x2560" autocomplete="off" spellcheck="false"></label>
-      <div class="cp-field" role="radiogroup" aria-labelledby="cp-frames-label">
-        <div class="cp-label-row"><span class="cp-label" id="cp-frames-label">Default frames</span>${cpQ('frames', 'Default frames')}</div>${cpTip('frames', CP_TIPS.frames)}
-        <div class="cp-chips cp-chips-3">
-          ${CP_FRAMES.map(([v, label]) => `<label class="cp-chip"><input type="radio" name="cp-frames" value="${v}"${v === (d.default_workflow || 'fp8_t2v') ? ' checked' : ''}><span>${label}</span></label>`).join('')}
-        </div>
+      <div class="cp-field">
+        <div class="cp-label-row"><label class="cp-label" for="cp-workflow">Default workflow</label>${cpQ('frames', 'Default workflow')}</div>${cpTip('frames', CP_TIPS.frames)}
+        <select id="cp-workflow"><option value="">Same as Settings: ${esc(wfName(cpWorkflow('')))}</option>${wfOptionsHtml(d.workflows || [], d.default_workflow_id, d.duration_s)}</select>
+        <p class="cp-help" id="cp-workflow-note" hidden></p>
       </div>
-      <div class="cp-field" role="group" aria-labelledby="cp-w-label" id="cp-weights"${d.default_workflow === 'fml2v' ? '' : ' hidden'}>
-        <div class="cp-label-row"><span class="cp-label" id="cp-w-label">3-picture weights</span>${cpQ('weights', '3-picture weights')}</div>${cpTip('weights', CP_TIPS.weights)}
-        ${CP_WEIGHTS.map(([k, label]) => `<label class="cp-weight"><span>${label}</span>
+      <div class="cp-field" role="group" aria-labelledby="cp-w-label" id="cp-weights"${cpWorkflow(d.default_workflow_id).weights.length ? '' : ' hidden'}>
+        <div class="cp-label-row"><span class="cp-label" id="cp-w-label">Picture weights</span>${cpQ('weights', 'Picture weights')}</div>${cpTip('weights', CP_TIPS.weights)}
+        ${CP_WEIGHTS.map(([k, label]) => `<label class="cp-weight" data-cp-weight="${k}"><span>${label}</span>
           <input type="range" id="cp-w-${k}" min="0" max="1" step="0.05" value="${Number(w[k])}" aria-label="${label} picture weight">
           <output id="cp-w-${k}-out" for="cp-w-${k}">${Number(w[k]).toFixed(2)}</output></label>`).join('')}
       </div>
@@ -13392,7 +13467,7 @@ function cpCollect() {
       concept_directive: q('#cp-directive').value,
       duration_s,
       resolution: size === 'custom' ? q('#cp-size-custom').value.trim() : size,
-      default_workflow: (root.querySelector('input[name="cp-frames"]:checked') || {}).value || 'fp8_t2v',
+      default_workflow_id: q('#cp-workflow').value,
     },
     sections: collectGoldenRulesSections(),
     guide_strengths: Object.fromEntries(CP_WEIGHTS.map(([k]) => [k, Number(q(`#cp-w-${k}`).value)])),
@@ -13406,7 +13481,7 @@ function cpChanges(now, was) {
   const pairs = [
     [f.genre, g.genre], [f.styles.join('\n'), g.styles.join('\n')],
     [f.concept_directive.trim(), g.concept_directive.trim()],
-    [f.duration_s, g.duration_s], [f.resolution, g.resolution], [f.default_workflow, g.default_workflow],
+    [f.duration_s, g.duration_s], [f.resolution, g.resolution], [f.default_workflow_id, g.default_workflow_id],
     ...CP_WEIGHTS.map(([k]) => [now.guide_strengths[k], was.guide_strengths[k]]),
     ...Object.keys(was.sections).map(k => [(now.sections[k] || '').trim(), (was.sections[k] || '').trim()]),
   ];
@@ -13435,7 +13510,11 @@ function updateCreativeState() {
   const d = creativePage.data;
   const now = cpCollect();
   CP_WEIGHTS.forEach(([k]) => { document.getElementById(`cp-w-${k}-out`).textContent = now.guide_strengths[k].toFixed(2); });
-  document.getElementById('cp-weights').hidden = now.fields.default_workflow !== 'fml2v';
+  const wf = cpWorkflow(now.fields.default_workflow_id), wfNote = document.getElementById('cp-workflow-note');
+  document.getElementById('cp-weights').hidden = !wf.weights.length;
+  root.querySelectorAll('[data-cp-weight]').forEach(el => { el.hidden = !wf.weights.includes(el.dataset.cpWeight); });
+  wfNote.hidden = !wfTooLong(wf, now.fields.duration_s);
+  wfNote.textContent = wfNote.hidden ? '' : `It makes up to ${Math.floor(wf.max_s)} s, and this project's videos are ${now.fields.duration_s} s. Pick another one.`;
   const len = now.fields.duration_s;
   const maxLen = d.max_duration_s || 43200;
   if (!root.querySelector('input[name="cp-length"][value="custom"]:checked') && len) creativePage.lastLength = len;
