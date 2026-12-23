@@ -2195,6 +2195,23 @@ a.st-file-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 
 .st-seg > button { min-height: 44px; border: 0; border-radius: 8px; background: none; font-weight: 600; color: var(--muted-fg); }
 .st-seg > button[aria-pressed="true"] { background: var(--fg); color: var(--bg); }
 .st-seg > button:active { transform: none; }
+/* ComfyUI templates and models, inside their Settings rows */
+#cl-templates, #cl-models { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.cl-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.cl-head > button { min-height: 44px; flex: none; }
+.cl-seg { grid-template-columns: repeat(var(--n), minmax(0, 1fr)); }
+.cl-item { border-top: 1px solid var(--border-soft); }
+.cl-item > summary { display: flex; flex-direction: column; justify-content: center; gap: 2px; min-height: 48px; padding: 8px 0; cursor: pointer; list-style: none; }
+.cl-item > summary::-webkit-details-marker { display: none; }
+.cl-item > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.cl-title { font-weight: 600; font-size: 14px; }
+.cl-item[open] > summary .cl-title { color: var(--accent); }
+.cl-meta, .cl-where { font-size: 13px; color: var(--muted-fg); }
+.cl-body { display: flex; flex-direction: column; gap: 8px; padding: 0 0 12px; }
+.cl-files { list-style: none; margin: 0; padding: 0 0 10px; display: flex; flex-direction: column; gap: 6px; font-size: 13px; }
+.cl-files a { display: inline-block; padding: 4px 6px; }
+.cl-file { overflow-wrap: anywhere; }
+.cl-files li[data-there="false"] .cl-where { color: color-mix(in srgb, var(--danger) 75%, var(--fg)); }
 .st-themes { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
 .st-themes > button { min-height: 44px; display: flex; align-items: center; justify-content: center; gap: 8px; border-radius: 10px; background: var(--field-bg); }
 .st-themes > button[aria-pressed="true"] { border: 2px solid var(--fg); }

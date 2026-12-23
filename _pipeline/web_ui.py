@@ -2541,6 +2541,37 @@ def h_workflow_files_detect(qs, body):
     return workflow_introspect.detect_workflow_wiring(path, type_, comfyui_url)
 
 
+def h_comfy_library(qs, body):
+    """What the connected ComfyUI has: its version and card, its templates
+    and its model files. fresh=1 asks again instead of using the last answer."""
+    import comfy_catalog as cc
+    base, fresh = ds.load_config()["comfyui_url"], qs.get("fresh", [""])[0] == "1"
+    if fresh:
+        cc.forget()
+    out = {"about": cc.about(base), "templates": [], "models": {}, "problems": []}
+    # An older ComfyUI can lack one of these and still have the other.
+    for key, read in (("templates", cc.templates), ("models", cc.models)):
+        try:
+            out[key] = read(base)
+        except cc.ComfyError as e:
+            out["problems"].append(str(e))
+    return out
+
+
+def h_comfy_template(qs, body):
+    """What one template still needs, and whether this tool can run it."""
+    import comfy_catalog as cc
+    base, name = ds.load_config()["comfyui_url"], qs.get("name", [""])[0]
+    out = cc.needs(base, name)
+    out["problem"] = None
+    if not out["missing_nodes"]:
+        try:
+            cc.to_api(cc.template(base, name), cc.node_types(base))
+        except cc.ComfyError as e:
+            out["problem"] = str(e)
+    return out
+
+
 def _decode_test_image(data_base64, suffix=".png"):
     import tempfile
     raw = base64.b64decode(data_base64)
@@ -2883,6 +2914,8 @@ ROUTES = {
     ("GET", "/api/test-all-connections"): h_test_all_connections,
     ("GET", "/api/models-missing"): h_models_missing,
     ("GET", "/api/workflow-files"): h_workflow_files_list,
+    ("GET", "/api/comfy/library"): h_comfy_library,
+    ("GET", "/api/comfy/template"): h_comfy_template,
     ("POST", "/api/workflow-files/upload"): h_workflow_files_upload,
     ("POST", "/api/workflow-files/delete"): h_workflow_files_delete,
     ("POST", "/api/workflow-files/detect"): h_workflow_files_detect,
@@ -3206,7 +3239,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.14.0</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.15.0</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
@@ -4440,6 +4473,8 @@ function settingsFormHtml(config) {
       ${stRow('workflows', 'Workflows', `
         <div class="cp-label-row"><p class="st-line">The ComfyUI graph each kind of video is rendered with.</p>${stQ('workflows', 'Workflows')}</div>${stTip('workflows')}
         <div id="workflow-files-section" class="muted">loading...</div>`)}
+      ${stRow('templates', 'ComfyUI templates', '<div id="cl-templates"></div>')}
+      ${stRow('models', 'ComfyUI models', '<div id="cl-models"></div>')}
       ${stRow('reserve', 'Earlier videos kept', `
         <div class="st-inline-num"><input id="cfg-reserve-limit" type="number" min="0" max="20" aria-label="Earlier videos kept per Tale" value="${esc(config.reserve_limit)}" onchange="autoSaveField(this,'reserve_limit','int')"><span>per Tale</span></div>
         <p class="cp-help">A re-render keeps the old video, so you can go back to it. 0 keeps none.</p>`)}
@@ -4600,6 +4635,8 @@ function stSync() {
   if (needsKey && needsKey.hidden !== !!state.geminiEnabled) needsKey.hidden = !!state.geminiEnabled;
   const custom = workflowFilesData ? ['t2v', 'i2v', 'fml'].filter(t => (workflowFilesData.active || {})[t]).length : 0;
   stSetText('st-sum-workflows', !workflowFilesData ? 'Checking...' : custom ? `${custom} of your own, ${3 - custom} built-in` : 'The 3 built-in ones');
+  stSetText('st-sum-templates', clSummary('templates'));
+  stSetText('st-sum-models', clSummary('models'));
   const reserve = parseInt((document.getElementById('cfg-reserve-limit') || {}).value, 10) || 0;
   stSetText('st-sum-reserve', reserve ? `${reserve} per Tale` : 'None, turned off');
   stSetText('st-sum-gpu', `Up to ${(document.getElementById('cfg-stop-timeout') || {}).value || 0} seconds`);
@@ -4624,12 +4661,14 @@ function stInit() {
   new MutationObserver(stSyncSoon).observe(body, { subtree: true, childList: true, attributes: true, characterData: true });
   body.addEventListener('change', stSyncSoon);
   body.addEventListener('input', stSyncSoon);
+  clInit(body);
   // One row open at a time. toggle does not bubble, so it is caught on the way down.
   body.addEventListener('toggle', (ev) => {
     const row = ev.target;
     if (!row.matches || !row.matches('details.st-row') || !row.open) return;
     body.querySelectorAll('details.st-row[open]').forEach(other => { if (other !== row) other.open = false; });
     if (stUserTouched) row.scrollIntoView({ block: 'nearest' });
+    if (row.dataset.stRow === 'templates' || row.dataset.stRow === 'models') clOpen();
   }, true);
   body.addEventListener('click', (ev) => {
     if (ev.target.closest('summary')) stUserTouched = true;
@@ -4647,6 +4686,127 @@ function stInit() {
     const help = ev.target.closest('[data-st-help]');
     if (help) { ev.preventDefault(); closeSettings(); openHelp(help.dataset.stHelp); }
   });
+}
+
+// --- What the connected ComfyUI has: its templates and model files ---
+// Read when one of the two rows is opened: the list of node types is
+// several MB on a ComfyUI with many node packs.
+const cl = { data: null, error: '', loading: false, kind: 'video', price: 'all', find: '', needs: {} };
+
+function clSummary(which) {
+  if (cl.loading) return 'Asking ComfyUI...';
+  if (cl.error) return cl.error;
+  if (!cl.data) return which === 'templates' ? 'Free and paid, from your ComfyUI' : 'The files your ComfyUI has';
+  if (which === 'models') {
+    const n = Object.values(cl.data.models).reduce((sum, files) => sum + files.length, 0);
+    return `${n} ${n === 1 ? 'file' : 'files'}`;
+  }
+  const of = kind => cl.data.templates.filter(t => t.kind === kind).length;
+  return `${of('video')} for video, ${of('image')} for pictures`;
+}
+
+function clShown() {
+  const words = cl.find.toLowerCase().split(/\s+/).filter(Boolean);
+  return cl.data.templates.filter(t => t.kind === cl.kind && (cl.price === 'all' || t.paid === (cl.price === 'paid'))
+    && words.every(w => `${t.title} ${t.models.join(' ')} ${t.description}`.toLowerCase().includes(w)));
+}
+
+async function clOpen(fresh) {
+  if (cl.loading || (cl.data && !fresh)) { clRender(); return; }
+  cl.loading = true; cl.error = ''; cl.needs = {};
+  clRender();
+  try { cl.data = await api('GET', `/api/comfy/library${fresh ? '?fresh=1' : ''}`); }
+  catch (e) { cl.data = null; cl.error = e.message; }
+  cl.loading = false;
+  clRender();
+}
+
+function clSegHtml(field, label, options) {
+  return `<div class="st-seg cl-seg" role="group" aria-label="${label}" style="--n:${options.length}">${options.map(([v, text]) =>
+    `<button type="button" data-cl-set="${field}" data-cl-to="${v}" aria-pressed="${cl[field] === v}">${text}</button>`).join('')}</div>`;
+}
+
+function clHeadHtml() {
+  const a = cl.data.about;
+  const line = [`ComfyUI ${esc(a.version || '?')}`, esc(a.card), a.vram_gb ? `${a.vram_gb} GB` : ''].filter(Boolean).join(' · ');
+  return `<div class="cl-head"><p class="st-line">${line}</p><button type="button" data-cl-fresh>Refresh</button></div>
+    ${cl.data.problems.map(p => `<p class="cp-help">${esc(p)}</p>`).join('')}`;
+}
+
+function clNeedsHtml(t) {
+  const n = cl.needs[t.name];
+  if (!n) return '<p class="cp-help">Checking what it needs...</p>';
+  if (n.error) return `<p class="cp-help">${esc(n.error)}</p>`;
+  const missing = n.models.filter(m => !m.there);
+  const verdict = t.needs_version ? `Needs ComfyUI ${esc(t.needs_version)} or newer.`
+    : n.missing_nodes.length ? 'Needs add-ons this ComfyUI doesn\'t have.'
+    : missing.length ? `Needs ${missing.length} more ${missing.length === 1 ? 'model' : 'models'}.`
+    : n.problem ? 'Everything is there, but this tool can\'t run it yet.'
+    : t.paid ? 'Nothing to install. Each run uses Comfy credits.' : 'Everything it needs is there.';
+  const file = m => `<li data-there="${m.there}"><span class="cl-file">${esc(m.name)}</span>
+    <span class="cl-where">${m.there ? 'there' : 'missing'} · ${esc(m.folder)}</span>${!m.there && m.url ? ` <a href="${esc(m.url)}" target="_blank" rel="noopener">Source</a>` : ''}</li>`;
+  return `<p class="st-line">${verdict}</p>
+    ${n.problem ? `<p class="cp-help">${esc(n.problem)}</p>` : ''}
+    ${n.missing_nodes.length ? `<p class="cp-help">Missing: ${n.missing_nodes.map(esc).join(', ')}</p>` : ''}
+    ${n.models.length ? `<ul class="cl-files">${n.models.map(file).join('')}</ul>` : ''}`;
+}
+
+function clListHtml() {
+  const list = clShown();
+  if (!list.length) return '<p class="cp-help">No template matches.</p>';
+  return list.map(t => `<details class="cl-item" data-cl-name="${esc(t.name)}">
+    <summary><span class="cl-title">${esc(t.title)}</span>
+      <span class="cl-meta">${[t.paid ? 'Paid' : 'Free', t.models.map(esc).join(', '), t.size_gb ? `${t.size_gb} GB of models` : '', t.needs_version ? `needs ${esc(t.needs_version)}` : ''].filter(Boolean).join(' · ')}</span></summary>
+    <div class="cl-body">${t.description ? `<p class="cp-help">${esc(t.description)}</p>` : ''}<div data-cl-needs></div></div></details>`).join('');
+}
+
+function clRender() {
+  const templates = document.getElementById('cl-templates'), models = document.getElementById('cl-models');
+  if (!templates || !models) return;
+  if (!cl.data) {
+    const text = cl.loading ? '<p class="cp-help">Asking ComfyUI...</p>'
+      : `<p class="cp-help">${esc(cl.error)}</p><div class="st-buttons"><button type="button" data-cl-fresh>Try again</button></div>`;
+    templates.innerHTML = models.innerHTML = text;
+    return;
+  }
+  templates.innerHTML = `${clHeadHtml()}
+    ${clSegHtml('kind', 'Kind', [['video', 'Video'], ['image', 'Pictures']])}
+    ${clSegHtml('price', 'Price', [['all', 'All'], ['free', 'Free'], ['paid', 'Paid']])}
+    <input type="search" id="cl-find" aria-label="Find a template" placeholder="Find a template" value="${esc(cl.find)}">
+    <div id="cl-list">${clListHtml()}</div>`;
+  const folders = Object.entries(cl.data.models);
+  models.innerHTML = clHeadHtml() + (folders.length ? folders.map(([name, files]) => `<details class="cl-item">
+    <summary><span class="cl-title">${esc(name)}</span><span class="cl-meta">${files.length} ${files.length === 1 ? 'file' : 'files'}</span></summary>
+    <ul class="cl-files">${files.map(f => `<li><span class="cl-file">${esc(f)}</span></li>`).join('')}</ul></details>`).join('') : '<p class="cp-help">No model files.</p>');
+}
+
+async function clOpenTemplate(item) {
+  const name = item.dataset.clName, t = cl.data.templates.find(x => x.name === name);
+  const show = () => { const el = item.querySelector('[data-cl-needs]'); if (el) el.innerHTML = clNeedsHtml(t); };
+  show();
+  if (cl.needs[name] && !cl.needs[name].error) return;
+  try { cl.needs[name] = await api('GET', `/api/comfy/template?name=${encodeURIComponent(name)}`); }
+  catch (e) { cl.needs[name] = { error: e.message }; }
+  show();
+}
+
+function clInit(body) {
+  body.addEventListener('click', (ev) => {
+    if (ev.target.closest('[data-cl-fresh]')) { clOpen(true); return; }
+    const seg = ev.target.closest('[data-cl-set]');
+    if (!seg) return;
+    cl[seg.dataset.clSet] = seg.dataset.clTo;
+    seg.parentElement.querySelectorAll('button').forEach(b => b.setAttribute('aria-pressed', String(b === seg)));
+    document.getElementById('cl-list').innerHTML = clListHtml();
+  });
+  body.addEventListener('input', (ev) => {
+    if (ev.target.id !== 'cl-find') return;
+    cl.find = ev.target.value;
+    document.getElementById('cl-list').innerHTML = clListHtml();
+  });
+  body.addEventListener('toggle', (ev) => {
+    if (ev.target.matches && ev.target.matches('details[data-cl-name]') && ev.target.open) clOpenTemplate(ev.target);
+  }, true);
 }
 
 function stToggleTip(btn) {
