@@ -2842,7 +2842,7 @@ def h_workflow_files_test(qs, body):
         ds._describe_workflow(body["filename"], type_)["title"]
     with JOBS_LOCK:
         JOBS[job_id]["subject"] = {
-            "number": None, "filename": body["filename"], "workflow": f"{ds.slots_label(ds.workflow_slots(type_, wiring))} · {title}",
+            "number": None, "filename": body["filename"], "workflow": title,
             "title": f"With the script of #{body['number']}" if body.get("number") is not None else ""}
     _WORKFLOW_TESTS[body["filename"]] = {"type": type_, "wiring": wiring, "job_id": job_id, "test_id": test_id}
     return {"job_id": job_id, "test_id": test_id}
@@ -2914,7 +2914,7 @@ def _job_subject(job):
     spec = ds.load_json(data / f"spec_{number:03d}.json", {})
     workflow = ds.chosen_workflow(spec) if job["kind"] in ("generate", "rework") and spec.get("workflow") else None
     return {"number": number, "title": spec.get("title") or "",
-            "workflow": f"{workflow['label']} · {workflow['title']}" if workflow else ""}
+            "workflow": workflow["title"] if workflow else ""}
 
 
 def h_job(qs, body, job_id):
@@ -3460,7 +3460,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.17.1</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.17.2</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
@@ -5154,7 +5154,10 @@ const wfOpenRows = new Set();
 const wfTestVideos = {};    // slots -> this project's videos that have them all
 
 // Also used by the Creative tab and a video's page.
-const wfName = w => `${w.label} · ${w.title}`;
+// By its own name only: the pictures follow from the workflow (v1.17.2).
+const wfName = w => w.title;
+const WF_TAKES = { '': 'It takes no pictures, only the script.', image: 'It takes a first picture.', 'first,last': 'It takes a first and a last picture.',
+  'first,middle,last': 'It takes a first, a middle and a last picture.' };
 const wfTooLong = (w, seconds) => w.max_s && seconds && w.max_s < 0.75 * seconds;
 function wfOptionsHtml(list, value, seconds) {
   const known = list.some(w => w.id === value);
@@ -5203,8 +5206,8 @@ function wfRowHtml(w) {
     : w.ready ? 'Ready' : w.type ? 'Needs a test video' : 'Type unknown';
   const idle = !p || p.stage === 'failed' || p.stage === 'test-failed';
   return `<details class="cl-item" data-wf-file="${esc(w.id)}"${wfOpenRows.has(w.id) ? ' open' : ''}>
-    <summary><span class="cl-title">${esc(w.builtin ? w.label : w.title)}</span><span class="cl-meta">${[w.builtin ? w.title : w.label, state].filter(Boolean).map(esc).join(' · ')}</span></summary>
-    <div class="cl-body">${p ? wfFlowHtml(p, w) : ''}
+    <summary><span class="cl-title">${esc(w.title)}</span><span class="cl-meta">${[w.builtin ? 'Built-in' : '', state].filter(Boolean).map(esc).join(' · ')}</span></summary>
+    <div class="cl-body">${w.type ? `<p class="cp-help">${WF_TAKES[w.slots.join(',')] || ''}</p>` : ''}${p ? wfFlowHtml(p, w) : ''}
       ${!w.type ? '<p class="cp-help">Put t2v, i2v or fml in its file name, then add it again.</p>' : ''}
       ${idle ? `<div class="st-buttons">${w.type ? '<button type="button" data-wf-do="try">Make a test video</button>' : ''}
         ${w.builtin ? '' : '<button type="button" class="st-danger" data-wf-do="remove">Remove</button>'}</div>` : ''}
@@ -10058,7 +10061,7 @@ function renderManageTable() {
     </th>`;
   const textFilter = (col, placeholder) => `<input class="mf-filter" data-col="${col}" placeholder="${esc(placeholder || 'filter...')}">`;
   const typeFilter = `<select class="mf-filter" data-col="type">
-    <option value="">any</option><option value="t2v">Text only</option><option value="i2v">First picture</option><option value="fml">Several pictures</option>
+    <option value="">any</option>${wfOptionsHtml(workflowList(), '')}
   </select>`;
   wrap.innerHTML = `
     <div class="manage-table-scroll"><table class="manage-table">
@@ -10202,7 +10205,7 @@ function applyManageFilters() {
       negative_prompt: getTagsValue(tr, 'negative_prompt').toLowerCase(),
       description: getCellValue(tr, 'description').toLowerCase(),
       tags: getTagsValue(tr, 'tags').toLowerCase(),
-      type: rowWorkflow(tr).type,
+      type: rowWorkflow(tr).id.toLowerCase(),
       note: getCellValue(tr, 'note').toLowerCase(),
     };
     const visible = Object.keys(filters).every(col => {
@@ -10272,7 +10275,7 @@ function applyBulkGraphType() {
     if (!cb || !cb.checked) return;
     if (applyFieldToRow(tr, 'type', value)) applied++;
   });
-  alert(`Set the workflow to "${wfName(workflowById(value) || { label: value, title: '' })}" on ${applied} selected row(s). Click the button below (Auto-generate missing content / Render video) to write it.`);
+  alert(`Set the workflow to "${wfName(workflowById(value) || { title: value })}" on ${applied} selected row(s). Click the button below (Auto-generate missing content / Render video) to write it.`);
 }
 
 // The workflows this project can use, as the server listed them with the
@@ -13202,7 +13205,7 @@ const CP_WEIGHTS = [['first', 'First'], ['middle', 'Middle'], ['last', 'Last']];
 // has a weight for show one.
 function cpWorkflow(id) {
   const d = creativePage.data;
-  return (d.workflows || []).find(w => w.id === (id || d.settings_workflow_id)) || { weights: [], slots: [] };
+  return (d.workflows || []).find(w => w.id === (id || d.settings_workflow_id)) || { title: '', weights: [], slots: [] };
 }
 const CP_CHEVRON = '<svg class="cp-chev" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>';
 const CP_NEXT = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>';

@@ -455,6 +455,31 @@ def workflow_slots(type_, wiring=None):
     return tuple(r for r in FRAME_SLOTS if r in nodes) if nodes else _SLOTS_OF_TYPE[type_]
 
 
+# The rest of a built-in's name, after its model: as ComfyUI names templates.
+_BUILTIN_NAMES = {"t2v": "Text to Video", "i2v": "Image to Video", "fml": "First Middle Last Frame"}
+_MODEL_NAMES = {}   # (file, changed) -> name
+
+
+def workflow_model_name(filename):
+    """The model a workflow loads, short: "LTX-2.3" from the name of its
+    file. "" when that isn't clear."""
+    path = workflow_file(filename)
+    try:
+        key = (str(path), path.stat().st_mtime)
+        if key not in _MODEL_NAMES:
+            nodes = json.loads(path.read_text(encoding="utf-8")).values()
+            files = [n["inputs"][f] for n in nodes for f in ("unet_name", "ckpt_name", "model_name")
+                     if isinstance(n, dict) and isinstance((n.get("inputs") or {}).get(f), str)
+                     and "Upscale" not in n.get("class_type", "")]
+            # The number after the version is the model's size ("22b"), not part of it.
+            found = next((m for f in files if (m := re.match(
+                r"([a-z]+)[-_ ]?v?(\d+(?:[-_.]\d+(?![\db]))?)", re.split(r"[\\/]", f.lower())[-1]))), None)
+            _MODEL_NAMES[key] = f"{found[1].upper()}-{re.sub('[-_]', '.', found[2])}" if found else ""
+        return _MODEL_NAMES[key]
+    except (OSError, ValueError, AttributeError):
+        return ""
+
+
 def slots_label(slots):
     return _SLOT_LABELS.get(tuple(slots)) or ", ".join(s.capitalize() for s in slots)
 
@@ -467,7 +492,9 @@ def _describe_workflow(filename, type_, entry=None):
     weights = entry.get("strengths") if entry.get("fit") else FRAME_SLOTS if builtin and type_ == "fml" \
         else entry.get("strength_nodes")
     name = re.sub(r"^workflow_api_|\.json$", "", filename).replace("_", " ")
-    return {"id": filename, "title": "Built-in" if builtin else entry.get("title") or name, "builtin": builtin,
+    if builtin:
+        name = ": ".join(filter(None, (workflow_model_name(filename), _BUILTIN_NAMES[type_])))
+    return {"id": filename, "title": name if builtin else entry.get("title") or name, "builtin": builtin,
             "type": type_, "workflow": TYPE_TO_WORKFLOW[type_], "slots": list(slots), "label": slots_label(slots),
             "weights": [s for s in slots if s in (weights or ())], "max_s": comfy_wiring.longest(entry)}
 
@@ -479,6 +506,10 @@ def workflow_choices():
     out += [_describe_workflow(f, e["type"], e) for f, e in load_custom_workflows().items()
             if e.get("type") in TYPE_TO_WORKFLOW and not e.get("untested") and f not in BUILTIN_WORKFLOW_FILES.values()
             and workflow_file(f).exists()]
+    taken = {w["title"] for w in out if not w["builtin"]}
+    for w in out:       # an added template of the same name
+        if w["builtin"] and w["title"] in taken:
+            w["title"] += " (built-in)"
     order = list(_SLOT_LABELS.values())
     return sorted(out, key=lambda w: (order.index(w["label"]) if w["label"] in order else 9, not w["builtin"],
                                       w["title"].lower()))

@@ -41,7 +41,7 @@ class SubjectTest(unittest.TestCase):
 
     def test_a_render_names_its_video_and_workflow(self):
         self.assertEqual(self.job(current_number=7),
-                         {"number": 7, "title": "Seven", "workflow": "First, middle, last · Built-in"})
+                         {"number": 7, "title": "Seven", "workflow": "LTX-2.3: First Middle Last Frame"})
         self.assertEqual(self.job(numbers=[7])["title"], "Seven")
 
     def test_nothing_to_name_is_no_error(self):

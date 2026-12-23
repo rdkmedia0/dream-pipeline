@@ -87,6 +87,23 @@ class ListTest(_Case):
         self.assertEqual(found[BUILTIN["fml"]], ("First, middle, last", ["first", "middle", "last"], ["first", "middle", "last"]))
         self.assertEqual(found[TWO], ("First and last", ["first", "last"], []))
 
+    def test_named_by_the_template_not_by_its_pictures(self):
+        titles = {w["id"]: w["title"] for w in ds.workflow_choices()}
+        self.assertEqual([titles[BUILTIN[t]] for t in ("t2v", "i2v", "fml")],
+                         ["LTX-2.3: Text to Video", "LTX-2.3: Image to Video", "LTX-2.3: First Middle Last Frame"])
+        self.assertEqual(titles[TWO], "Two pictures")
+        registry = ds.load_custom_workflows()
+        registry[TWO]["title"] = "LTX-2.3: Image to Video"
+        ds.save_custom_workflows(registry)
+        self.assertEqual(ds.workflow_choice(BUILTIN["i2v"])["title"], "LTX-2.3: Image to Video (built-in)")
+
+    def test_the_models_name_from_its_file(self):
+        for file, name in (("ltx-2-3-22b-dev_fp8.safetensors", "LTX-2.3"), ("ltx-2-19b-dev.safetensors", "LTX-2"),
+                           ("wan2.2_i2v_14B.safetensors", "WAN-2.2"), ("sub\\hunyuan_video.gguf", "")):
+            (self.dir / TEXT).write_text(json.dumps({"1": {"class_type": "UNETLoader", "inputs": {"unet_name": file}}}), encoding="utf-8")
+            ds._MODEL_NAMES.clear()
+            self.assertEqual(ds.workflow_model_name(TEXT), name)
+
     def test_removing_one_that_is_needed_is_refused_with_where(self):
         self.spec(workflow="fml2v", workflow_id=TWO)
         with self.assertRaisesRegex(ValueError, rf"#{N} in {PROJECT}"):
