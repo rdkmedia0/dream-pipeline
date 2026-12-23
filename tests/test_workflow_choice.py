@@ -92,13 +92,13 @@ class ListTest(_Case):
         registry = ds.load_custom_workflows()
         registry[TWO]["title"] = "Words"
         ds.save_custom_workflows(registry)
-        ds.save_config({"video_model": "LTX-2.3", "video_templates": [TEXT]})
+        ds.save_config({"video_workflows": [TEXT]})
         self.assertEqual([ds.workflow_choice(x)["title"] for x in (TEXT, TWO)], ["Words", "Words (earlier version)"])
 
-    def test_only_the_chosen_models_templates_are_offered(self):
+    def test_only_what_is_saved_in_comfyui_is_offered(self):
         offered = lambda: [w["id"] for w in ds.workflow_choices() if w["offered"]]
         self.assertEqual(len(offered()), 5)
-        ds.save_config({"video_model": "LTX-2.3", "video_templates": [TWO]})
+        ds.save_config({"video_workflows": [TWO]})
         self.assertEqual(offered(), [TWO])
         # A video that has another one keeps it, and still renders with it.
         self.assertEqual(ds.chosen_workflow({"workflow": "fp8_t2v", "workflow_id": TEXT})["id"], TEXT)

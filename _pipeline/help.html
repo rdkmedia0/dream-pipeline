@@ -121,19 +121,20 @@
             <td>A story with a clear beginning/turn/end you want to control precisely.</td></tr>
       </table>
 
-      <h3>Video model</h3>
-      <p>Settings → <strong>Video model</strong> lists the models your ComfyUI has templates for,
-         its own and the workflows you saved there, under the same names. Choose a model, then the
-         template new videos start with. Each video can switch to another installed template of that model.</p>
-      <p>If model files are missing, Settings lists them with their folder and, where the template
+      <h3>Video workflows</h3>
+      <p>Settings → <strong>Video workflows</strong> lists the video workflows saved in your ComfyUI, under
+         the same names. To add one, open a template in ComfyUI, save it, then press Check again.
+         Choose the one new videos start with. Each video can switch to another.</p>
+      <p>If a workflow has model files missing, Settings lists them with their folder and, where the workflow
          gives one, a link. Install them on the machine that runs ComfyUI, then press Check again.</p>
+      <p>After you change a workflow in ComfyUI, press Check again. Videos that already use it keep the earlier version.</p>
       <h3>Columns</h3>
       <div class="kv">
         <dt>Title / Premise</dt><dd>Click to expand into a full text box. Premise is an internal summary, not shown publicly.</dd>
         <dt>Positive prompt</dt><dd>The actual animation prompt. Must contain a <code>[Scene Setup]:</code> section and a <code>[Timeline & Audio Sync]:</code> section with at least 2 timestamped beats, each with its own <code>Video:</code> and <code>Audio:</code> lines.</dd>
         <dt>Negative prompt / Tags</dt><dd>Comma-separated, shown as removable pills — type a term and press Enter or comma to add it.</dd>
         <dt>Description</dt><dd>The public-facing YouTube description text.</dd>
-        <dt>Workflow</dt><dd>What makes the video. It decides which pictures the video takes, and the page shows those. New ones start with the project's default (Creative), or the tool's (Settings). The menu lists the installed ComfyUI templates of the model chosen in Settings, under Video model.</dd>
+        <dt>Workflow</dt><dd>What makes the video. It decides which pictures the video takes, and the page shows those. New ones start with the project's default (Creative), or the tool's (Settings). The menu lists the workflows saved in ComfyUI that have all their files. Settings → Video workflows shows the rest.</dd>
         <dt>AI direction</dt><dd>Free-text creative guidance for the AI, used only for fields still blank. Does nothing to fields you've already filled in — see the field-locking rule.</dd>
         <dt>Image(s)</dt><dd>Reference image slot(s) for i2v/fml. Auto-generate missing content only writes each blank slot's <em>prompt</em> text — the actual image (and the video itself) is only produced during Render video, using whatever prompt is saved at that point. A slot with a prompt but no image yet already counts as ready to render.
             Each picture says who drew it: Gemini, ComfyUI, or your own file. A picture that is replaced or removed
@@ -315,7 +316,7 @@
         <dt>Lock chat to this model</dt><dd>When on, chat always uses the Creative model above with no per-message override, and the model picker in chat is hidden.</dd>
         <dt>Vision model</dt><dd>Reviews generated reference images/keyframes for quality.</dd>
         <dt>Graceful stop timeout (s)</dt><dd>How long VRAM guard waits, retrying the unload request, for Ollama to confirm nothing is loaded before giving up.</dd>
-        <dt>Video model</dt><dd>The ComfyUI model that makes the videos, and the template new videos start with. See "Video model" above.</dd>
+        <dt>Video workflows</dt><dd>The workflows saved in ComfyUI, and the one new videos start with. See "Video workflows" above.</dd>
       </div>
     </section>
 

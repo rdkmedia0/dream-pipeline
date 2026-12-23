@@ -300,10 +300,9 @@ DEFAULT_CONFIG = {
     # The workflow new videos start with (its file name), for projects that
     # don't choose their own. Empty: made from the script alone, as before.
     "default_workflow_id": "",
-    # The model chosen in Settings ("LTX-2.3"), and its templates that are
-    # installed, by the file each is kept in.
-    "video_model": "",
-    "video_templates": [],
+    # The workflows saved in ComfyUI that are complete, by the file each is
+    # kept in here. Written when Settings looks at them.
+    "video_workflows": [],
     # Render output size/duration lives in per-project CREATIVE.md
     # (Duration:/Resolution: lines, see project_render_settings())
     # since it's genuinely a per-channel decision, not pipeline-wide.
@@ -474,8 +473,8 @@ def _describe_workflow(filename, type_, entry=None):
 
 def workflow_choices():
     """Every workflow a video can be made with. "offered" are the ones the
-    menus list: the templates of the model chosen in Settings. The rest
-    still make the videos that already have them. Fewest pictures first."""
+    menus list: those saved in ComfyUI. The rest still make the videos that
+    already have them. Fewest pictures first."""
     out = [_describe_workflow(f, t) for t, f in BUILTIN_WORKFLOW_FILES.items()]
     out += [_describe_workflow(f, e["type"], e) for f, e in load_custom_workflows().items()
             if e.get("type") in TYPE_TO_WORKFLOW and not e.get("untested") and f not in BUILTIN_WORKFLOW_FILES.values()
@@ -493,10 +492,10 @@ def workflow_choices():
 
 
 def offered_workflows():
-    """The files of the chosen model's templates. Empty before a model is
-    chosen: then everything there is can be picked, as before v1.18.0."""
+    """The files of the workflows saved in ComfyUI. Empty until Settings has
+    looked at them: then everything this tool has can be picked."""
     known = load_custom_workflows()
-    return {f for f in load_config().get("video_templates") or [] if f in known and workflow_file(f).exists()}
+    return {f for f in load_config().get("video_workflows") or [] if f in known and workflow_file(f).exists()}
 
 
 def workflow_choice(workflow_id):

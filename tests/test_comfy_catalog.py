@@ -1,8 +1,8 @@
-"""What the connected ComfyUI has, and templates made ready to run (F59).
+"""What the connected ComfyUI has, and workflows made ready to run (F59).
 
 Run from the repo root:  python -m unittest discover -s tests
 
-A stand-in ComfyUI answers here with a free template (its nodes in a
+A stand-in ComfyUI answers here with a free workflow (its nodes in a
 subgraph, as ComfyUI's own templates have them) and a paid one.
 """
 import json
@@ -95,27 +95,11 @@ PAID = {
     ],
     "links": [[1, 1, 0, 2, 0, "IMAGE"], [2, 2, 0, 3, 0, "VIDEO"]],
 }
-INDEX = [
-    {"title": "Video", "type": "video", "templates": [
-        {"name": "video_free", "title": "Free one", "mediaType": "image", "tags": ["Text to Video"], "openSource": True,
-         "models": ["LTX-2.5"], "size": 31 * 1024 ** 3, "minComfyUIVersion": "0.32.0"},
-        {"name": "api_paid", "title": "Paid one", "mediaType": "image", "tags": ["API"], "openSource": False, "size": 0,
-         "minComfyUIVersion": "0.60.0"}]},
-    {"title": "More", "type": "audio", "templates": [
-        {"name": "video_free", "title": "Free one", "mediaType": "image"},
-        {"name": "audio_song", "title": "A song", "mediaType": "audio"},
-        {"name": "speaker", "title": "Picture that talks", "mediaType": "image",
-         "io": {"inputs": [{"mediaType": "image"}], "outputs": [{"mediaType": "video"}]}, "tags": ["API"],
-         "minComfyUIVersion": "0.1.0"}]},
-    {"title": "Tools", "type": "video", "templates": [
-        {"name": "edit", "title": "Changes a video", "io": {"inputs": [{"mediaType": "video"}]}},
-        {"name": "lips", "title": "Follows a sound", "io": {"inputs": [{"mediaType": "image"}, {"mediaType": "audio"}]}}]},
-    {"title": "Pictures", "type": "image", "templates": [{"name": "photo", "title": "A picture", "mediaType": "image"}]},
-]
+SAVED = "/userdata?dir=workflows&recurse=true"
 STATS = {"system": {"comfyui_version": "0.49.3"},
          "devices": [{"name": "cuda:0 NVIDIA GeForce RTX 5070 Ti : cudaMallocAsync", "vram_total": 17094475776}]}
-PAGES = {"/system_stats": STATS, "/object_info": TYPES, "/templates/index.json": INDEX,
-         "/templates/video_free.json": FREE, "/templates/api_paid.json": PAID,
+PAGES = {"/system_stats": STATS, "/object_info": TYPES, SAVED: ["video_free.json", "api_paid.json"],
+         "/userdata/workflows%2Fvideo_free.json": FREE, "/userdata/workflows%2Fapi_paid.json": PAID,
          "/models": ["diffusion_models", "loras", "text_encoders"], "/models/loras": [],
          "/models/diffusion_models": ["old.safetensors"], "/models/text_encoders": ["ltx\\t5.safetensors"]}
 
@@ -152,34 +136,18 @@ class LibraryTest(unittest.TestCase):
     def test_version_and_card(self):
         self.assertEqual(cc.about(self.base), {"version": "0.49.3", "card": "NVIDIA GeForce RTX 5070 Ti", "vram_gb": 16})
 
-    def test_only_what_makes_a_video_from_text_or_pictures_is_listed(self):
-        self.assertEqual([t["name"] for t in self.library()["templates"]], ["video_free", "api_paid", "speaker"])
-
-    def test_templates_are_listed_once_with_price_and_version(self):
-        found = {t["name"]: t for t in self.library()["templates"]}
-        self.assertEqual(len(found), len(self.library()["templates"]))
-        self.assertEqual((found["video_free"]["paid"], found["video_free"]["size_gb"]), (False, 31.0))
-        self.assertIsNone(found["video_free"]["needs_version"])
-        self.assertEqual((found["api_paid"]["paid"], found["api_paid"]["needs_version"]), (True, "0.60.0"))
-
-    def test_add_ons_and_saved_workflows_are_listed_too(self):
+    def test_only_saved_workflows_that_make_a_video_are_listed(self):
         sound = {"nodes": [{"id": 1, "type": "LoadAudio"}, *FREE["nodes"]], "links": FREE["links"]}
         self.server.pages.update({
-            "/workflow_templates": {"My-Pack": ["First Middle_Last", "sound"]},
-            "/api/workflow_templates/My-Pack/First%20Middle_Last.json": FREE,
-            "/api/workflow_templates/My-Pack/sound.json": sound,
-            "/userdata?dir=workflows&recurse=true": ["mine/old one.json", "broken.json"],
-            "/userdata/workflows%2Fmine%2Fold%20one.json": PAID,
+            # What ComfyUI and its add-ons bring is not asked for.
+            "/templates/index.json": [{"type": "video", "templates": [{"name": "theirs", "title": "Theirs"}]}],
+            "/workflow_templates": {"My-Pack": ["theirs too"]},
+            SAVED: ["video_free.json", "mine\\old one.json", "sound.json", "picture.json", "broken.json", "notes.txt"],
+            "/userdata/workflows%2Fmine%2Fold%20one.json": PAID, "/userdata/workflows%2Fsound.json": sound,
+            "/userdata/workflows%2Fpicture.json": {"nodes": [{"id": 1, "type": "LoadImage"}], "links": []},
             "/object_info": {**TYPES, "LoadAudio": {"input": {"required": {"audio": [["a.mp3"], {"audio_upload": True}]}}}}})
-        found = self.library()["templates"]
-        self.assertEqual([(t["name"], t["title"], t["source"]) for t in found[:2]],
-                         [("saved/mine/old one", "old one", "Saved in ComfyUI"),
-                          ("addon/My-Pack/First Middle_Last", "First Middle_Last", "My-Pack")])
-        self.assertEqual((found[0]["paid"], found[1]["paid"]), (True, False))
-        self.assertNotIn("sound", [t["title"] for t in found])
-        self.assertEqual(found[2]["name"], "video_free")
-        opened = web_ui.h_comfy_template({"name": ["addon/My-Pack/First Middle_Last"]}, None)
-        self.assertEqual(opened["models"], web_ui.h_comfy_template({"name": ["video_free"]}, None)["models"])
+        self.assertEqual(self.library()["workflows"], [{"name": "saved/mine/old one", "title": "old one"},
+                                                       {"name": "saved/video_free", "title": "video_free"}])
 
     def test_nodes_only_the_page_knows_are_followed_not_missing(self):
         flow = json.loads(json.dumps(PAID))
@@ -192,31 +160,22 @@ class LibraryTest(unittest.TestCase):
         prompt, _ = cc.convert(flow, TYPES)
         self.assertEqual(prompt["3"]["inputs"]["video"], ["2", 0])
         self.assertEqual(set(prompt), {"1", "2", "3"})
-        self.server.pages["/templates/api_paid.json"] = flow
-        self.assertEqual(cc.needs(self.base, "api_paid")["missing_nodes"], [])
-
-    def test_the_model_a_template_is_for(self):
-        known = {"LTX-2", "LTX-2.3", "Wan2.2", "MiniMax H3", "Wan"}
-        for files, title, model in (
-                (["ltx-2-3-22b-dev_fp8.safetensors", "gemma_3_12B.safetensors"], "x", "LTX-2.3"),
-                (["ltx-2-19b-dev.safetensors"], "x", "LTX-2"), (["sub\\wan2.2_t2v_14B.gguf"], "x", "Wan2.2"),
-                (["minimax_h3_dit.safetensors"], "x", "MiniMax H3"), ([], "LTX2.3 T2V GGUF", "LTX-2.3"), (["a.safetensors"], "b", "Other")):
-            self.assertEqual(cc.model_of(files, title, known), model)
-        self.assertEqual(cc._model_tag(["Wan", "Wan2.2"]), "Wan2.2")
+        self.server.pages["/userdata/workflows%2Fapi_paid.json"] = flow
+        self.assertEqual(cc.needs(self.base, "saved/api_paid")["missing_nodes"], [])
 
     def test_a_name_can_not_leave_its_place(self):
-        for name in ("saved/../../x", "addon/a/b/c", "addon/..\\x/y", "a/b", ""):
-            with self.assertRaisesRegex(cc.ComfyError, "No such template"):
+        for name in ("saved/../../x", "saved/..\\x", "saved/", "addon/a/b", "video_free", ""):
+            with self.assertRaisesRegex(cc.ComfyError, "No such workflow"):
                 cc.template(self.base, name)
 
     def test_models_without_empty_folders(self):
         self.assertEqual(self.library()["models"],
                          {"diffusion_models": ["old.safetensors"], "text_encoders": ["ltx\\t5.safetensors"]})
 
-    def test_a_comfyui_without_templates_still_shows_its_models(self):
-        del self.server.pages["/templates/index.json"]
+    def test_a_comfyui_that_keeps_no_workflows_still_shows_its_models(self):
+        del self.server.pages[SAVED]
         out = self.library()
-        self.assertEqual(out["templates"], [])
+        self.assertEqual(out["workflows"], [])
         self.assertTrue(out["models"])
         self.assertEqual(len(out["problems"]), 1)
 
@@ -227,26 +186,26 @@ class LibraryTest(unittest.TestCase):
         self.assertEqual(self.library(fresh="1")["about"]["version"], "0.50.0")
 
     def test_a_template_says_what_is_missing(self):
-        out = web_ui.h_comfy_template({"name": ["video_free"]}, None)
+        out = web_ui.h_comfy_template({"name": ["saved/video_free"]}, None)
         self.assertEqual([(m["name"], m["there"]) for m in out["models"]],
                          [("new.safetensors", False), ("t5.safetensors", True)])
         self.assertEqual((out["missing_nodes"], out["ready"], out["paid"], out["problem"]), ([], False, False, None))
 
     def test_what_comfyui_gave_can_be_looked_at(self):
-        out = web_ui.h_comfy_template({"name": ["api_paid"], "raw": ["1"]}, None)
+        out = web_ui.h_comfy_template({"name": ["saved/api_paid"], "raw": ["1"]}, None)
         self.assertEqual((out["template"], sorted(out["types"])), (PAID, ["LoadImage", "Magi2ImageToVideoApi", "SaveVideo"]))
 
     def test_only_https_links_are_handed_on(self):
-        links = {m["name"]: m["url"] for m in cc.needs(self.base, "video_free")["models"]}
+        links = {m["name"]: m["url"] for m in cc.needs(self.base, "saved/video_free")["models"]}
         self.assertTrue(links["new.safetensors"].startswith("https://"))
         self.assertIsNone(links["t5.safetensors"])
 
     def test_a_missing_add_on_is_named(self):
         self.server.pages["/object_info"] = {k: v for k, v in TYPES.items() if k != "KSampler"}
-        self.assertEqual(web_ui.h_comfy_template({"name": ["video_free"]}, None)["missing_nodes"], ["KSampler"])
+        self.assertEqual(web_ui.h_comfy_template({"name": ["saved/video_free"]}, None)["missing_nodes"], ["KSampler"])
 
     def test_a_paid_template_is_known_by_its_node(self):
-        out = cc.needs(self.base, "api_paid")
+        out = cc.needs(self.base, "saved/api_paid")
         self.assertEqual((out["paid"], out["pictures"], out["ready"]), (True, 1, True))
 
     def test_only_a_template_name_is_asked_for(self):

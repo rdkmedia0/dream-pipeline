@@ -2225,6 +2225,7 @@ a.st-file-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 
 .cl-body button { min-height: 44px; align-self: flex-start; }
 [data-cl-needs] { display: flex; flex-direction: column; gap: 8px; }
 [data-cl-said]:empty { display: none; }
+.cl-install + .st-buttons { margin-top: 12px; }
 .cl-install { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px; }
 .cl-install ol { margin: 0; padding-left: 20px; font-size: 14px; display: flex; flex-direction: column; gap: 4px; }
 .cl-install p { margin: 0; }
