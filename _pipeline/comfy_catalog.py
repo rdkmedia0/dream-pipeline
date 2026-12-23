@@ -9,6 +9,7 @@ ComfyUI on another machine. Nothing here changes anything there.
   GET /system_stats             version, graphics card, memory
   GET /object_info              every node type it has, with its inputs
   GET /models, /models/<folder> the model files it can see
+  GET /templates/index.json     its own templates, only for the models' names
   GET /userdata?dir=workflows   the workflows saved in ComfyUI
   GET /userdata/workflows%2F<file>
 
@@ -17,6 +18,7 @@ server has no converter (its web page does it), so to_api() does it here,
 with the node types' own declarations as the guide, and refuses when the
 result would not be complete.
 """
+import collections
 import concurrent.futures
 import json
 import re
@@ -93,6 +95,45 @@ def node_types(base, force=False):
     return _cached(base, "/object_info", force, timeout=60)
 
 
+# Which model a workflow is for is told by the model files it loads, and named
+# as ComfyUI names it: it tags its own templates ("LTX-2.3").
+
+_VERSIONED = re.compile(r"([a-z]+)[-_ ]?v?(\d+(?:[-_.]\d+(?![\db]))*)")
+
+
+def _model_tag(tags):
+    """The most exact of a template's tags: "Wan2.2", not "Wan"."""
+    return next((t for t in tags or [] if re.search(r"\d", t)), (tags or [""])[0])
+
+
+def _model_key(text):
+    """The same for "LTX-2.3" and "ltx-2-3-22b-dev_fp8.safetensors". The
+    number after the version is the model's size, not part of it."""
+    text = re.split(r"[\\/]", str(text).lower())[-1]
+    found = _VERSIONED.match(text)
+    return f"{found[1]} {re.sub('[-_]', '.', found[2])}" if found else re.sub(r"[^a-z0-9]", "", text)
+
+
+def model_of(files, title, known):
+    # Of several names for one version the plainest wins: "Wan2.2", not "Wan2.2 Animate".
+    keys = {_model_key(k): k for k in sorted(known, key=lambda k: (len(k), k), reverse=True)}
+
+    def match(text):
+        key = _model_key(text)
+        return keys.get(key) or next((keys[k] for k in sorted(keys, key=len, reverse=True)
+                                      if " " not in k and k and key.startswith(k)), None)
+    hits = collections.Counter(filter(None, map(match, files)))
+    return hits.most_common(1)[0][0] if hits else match(title) or "Other"
+
+
+def _model_names(base, force):
+    try:
+        index = _cached(base, "/templates/index.json", force)
+        return {_model_tag(t.get("models")) for c in index for t in c.get("templates") or []} - {""}
+    except (ComfyError, AttributeError, TypeError):
+        return set()        # an older ComfyUI: its workflows are listed all the same
+
+
 def workflows(base, force=False):
     """The workflows saved in ComfyUI that make a video from text or
     pictures. Nothing in ComfyUI's list says what one makes, so each file is
@@ -113,8 +154,15 @@ def workflows(base, force=False):
         return list(_all_nodes(workflow)) if given else []
     with concurrent.futures.ThreadPoolExecutor(8) as pool:
         read_all = list(pool.map(read, found))
-    return [{"name": f"saved/{path}", "title": path.rsplit("/", 1)[-1]}
+    known = _model_names(base, force)
+    return [{"name": f"saved/{path}", "title": path.rsplit("/", 1)[-1], "model": model_of(
+                [v for n in nodes for v in _saved_values(n) if _is_file(v)], path.rsplit("/", 1)[-1], known)}
             for path, nodes in zip(found, read_all) if _makes_our_video(nodes, types)]
+
+
+def _saved_values(node):
+    saved = node.get("widgets_values")
+    return list(saved.values()) if isinstance(saved, dict) else saved or []
 
 
 def _makes_our_video(nodes, types):

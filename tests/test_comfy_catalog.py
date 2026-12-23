@@ -140,14 +140,14 @@ class LibraryTest(unittest.TestCase):
         sound = {"nodes": [{"id": 1, "type": "LoadAudio"}, *FREE["nodes"]], "links": FREE["links"]}
         self.server.pages.update({
             # What ComfyUI and its add-ons bring is not asked for.
-            "/templates/index.json": [{"type": "video", "templates": [{"name": "theirs", "title": "Theirs"}]}],
+            "/templates/index.json": [{"type": "video", "templates": [{"name": "theirs", "title": "Theirs", "models": ["New"]}]}],
             "/workflow_templates": {"My-Pack": ["theirs too"]},
             SAVED: ["video_free.json", "mine\\old one.json", "sound.json", "picture.json", "broken.json", "notes.txt"],
             "/userdata/workflows%2Fmine%2Fold%20one.json": PAID, "/userdata/workflows%2Fsound.json": sound,
             "/userdata/workflows%2Fpicture.json": {"nodes": [{"id": 1, "type": "LoadImage"}], "links": []},
             "/object_info": {**TYPES, "LoadAudio": {"input": {"required": {"audio": [["a.mp3"], {"audio_upload": True}]}}}}})
-        self.assertEqual(self.library()["workflows"], [{"name": "saved/mine/old one", "title": "old one"},
-                                                       {"name": "saved/video_free", "title": "video_free"}])
+        self.assertEqual(self.library()["workflows"], [{"name": "saved/mine/old one", "title": "old one", "model": "Other"},
+                                                       {"name": "saved/video_free", "title": "video_free", "model": "New"}])
 
     def test_nodes_only_the_page_knows_are_followed_not_missing(self):
         flow = json.loads(json.dumps(PAID))
@@ -162,6 +162,15 @@ class LibraryTest(unittest.TestCase):
         self.assertEqual(set(prompt), {"1", "2", "3"})
         self.server.pages["/userdata/workflows%2Fapi_paid.json"] = flow
         self.assertEqual(cc.needs(self.base, "saved/api_paid")["missing_nodes"], [])
+
+    def test_the_model_a_workflow_is_for(self):
+        known = {"LTX-2", "LTX-2.3", "Wan2.2", "MiniMax H3", "Wan", "wan2.2 Animate", "wan2.2"}
+        for files, title, model in (
+                (["ltx-2-3-22b-dev_fp8.safetensors", "gemma_3_12B.safetensors"], "x", "LTX-2.3"),
+                (["ltx-2-19b-dev.safetensors"], "x", "LTX-2"), (["sub\\wan2.2_t2v_14B.gguf"], "x", "Wan2.2"),
+                (["minimax_h3_dit.safetensors"], "x", "MiniMax H3"), ([], "LTX2.3 T2V GGUF", "LTX-2.3"), (["a.safetensors"], "b", "Other")):
+            self.assertEqual(cc.model_of(files, title, known), model)
+        self.assertEqual(cc._model_tag(["Wan", "Wan2.2"]), "Wan2.2")
 
     def test_a_name_can_not_leave_its_place(self):
         for name in ("saved/../../x", "saved/..\\x", "saved/", "addon/a/b", "video_free", ""):

@@ -2560,7 +2560,7 @@ def _comfy_workflow_info(base, listed):
     is listed too, with the reason: it is the user's own, so they'd look for it."""
     import comfy_catalog as cc
     import comfy_wiring as cw
-    info = {"name": listed["name"], "title": listed["title"], "takes": None, "ready": False, "missing": [], "addons": [],
+    info = {"name": listed["name"], "title": listed["title"], "model": listed["model"], "file": None, "takes": None, "ready": False, "missing": [], "addons": [],
             "notes": [], "texts": [], "longest": None, "problem": None}
     try:
         out, _, found = _comfy_workflow_state(base, listed["name"])
@@ -2592,7 +2592,7 @@ def h_video_workflows(qs, body):
     listed, rows, files = cc.workflows(base), [], []
     kept = ds.load_config().get("video_workflows") or []
     for one in listed:
-        row = {**_comfy_workflow_info(base, one), "in_use": False}
+        row = _comfy_workflow_info(base, one)
         rows.append(row)
         if not row["ready"]:
             continue
@@ -2608,7 +2608,7 @@ def h_video_workflows(qs, body):
                     raise
                 row.update(ready=False, problem=str(e))
                 continue
-        row["in_use"] = bool(mine)
+        row["file"] = mine[0] if mine else None
         files += mine
     if files:
         before, registry = ds.settings_default_workflow(), ds.load_custom_workflows()
@@ -3176,7 +3176,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.19.0</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.20.0</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
@@ -4645,10 +4645,9 @@ function stReplaceGeminiKey() {
 }
 
 // Video workflows: those saved in ComfyUI, under their names there. A
-// workflow decides which pictures a video takes. Any complete one can be the
-// default, and each video can switch (v1.19.0).
+// workflow decides which pictures a video takes. Settings picks the default,
+// by model, and says what the one picked needs. Each video can switch.
 let workflowFilesData = null;
-const wfOpenRows = new Set();
 
 // Also used by the Creative tab and a video's page.
 const wfName = w => w.title;
@@ -4666,6 +4665,7 @@ async function loadWorkflowFilesSection() {
   if (!el) return;
   try {
     workflowFilesData = await api('GET', '/api/workflow-files');
+    if (!vm.busy) { vm.look = ''; vm.said = ''; }
     renderWorkflowFilesSection();
   } catch (e) {
     el.innerHTML = `<p class="cp-help">${esc(e.message)}</p>`;
@@ -4679,7 +4679,10 @@ function renderWorkflowFilesSection() {
   stSync();
 }
 
-const vm = { data: null, busy: false, said: '' };
+// look: the workflow picked while it can't be the default yet.
+const vm = { data: null, busy: false, look: '', said: '' };
+const vmShown = () => vm.data && (vm.data.workflows.find(t => t.name === vm.look)
+  || vm.data.workflows.find(t => t.file && t.file === workflowFilesData.default));
 
 // Asks ComfyUI again each time, so what was just saved or installed counts.
 async function vmLoad(more = {}) {
@@ -4689,58 +4692,70 @@ async function vmLoad(more = {}) {
     vm.data = await api('POST', '/api/video-workflows', more);
     workflowFilesData = await api('GET', '/api/workflow-files');
     wfChanged = true;
+    await vmUse();
   } catch (e) { vm.said = e.message; }
   vm.busy = false;
   renderWorkflowFilesSection();
 }
 
+async function vmPick(name) {
+  vm.look = name; vm.busy = true; vm.said = '';
+  renderWorkflowFilesSection();
+  try { await vmUse(); }
+  catch (e) { vm.said = e.message; }
+  vm.busy = false;
+  renderWorkflowFilesSection();
+}
+
+// The one picked becomes the default as soon as it is complete.
+async function vmUse() {
+  const t = vmShown();
+  if (!t || !t.file || t.file === workflowFilesData.default) return;
+  await api('POST', '/api/workflow-files/default', { filename: t.file });
+  workflowFilesData.default = t.file;
+  wfChanged = true;
+}
+
 function vmHtml() {
-  const rows = vm.data ? vm.data.workflows : [];
-  const note = vm.busy ? 'Reading the workflows saved in ComfyUI...' : vm.said
+  const rows = vm.data ? vm.data.workflows : [], t = vmShown(), off = vm.busy ? ' disabled' : '';
+  const note = vm.busy ? 'Asking ComfyUI...' : vm.said
     || (vm.data && !rows.length ? 'No video workflows are saved in ComfyUI. Save one there, then press Check again.' : '');
-  return `${rows.some(t => t.in_use) ? `<label class="cp-field"><span class="cp-label">Default for new videos</span>
-      <select id="wf-default"${vm.busy ? ' disabled' : ''}>${wfOptionsHtml(workflowFilesData.workflows, workflowFilesData.default)}</select></label>` : ''}
+  const menu = (id, label, options) => `<label class="cp-field"><span class="cp-label">${label}</span><select id="${id}"${off}>${t ? '' : '<option value="">Choose one</option>'}${
+    options.map(([value, text, on]) => `<option value="${esc(value)}"${on ? ' selected' : ''}>${esc(text)}</option>`).join('')}</select></label>`;
+  return `${rows.length ? menu('vm-model', 'Default model', [...new Set(rows.map(r => r.model))].map(m => [m, m, t && m === t.model])) : ''}
+    ${t ? menu('vm-workflow', 'Default workflow', rows.filter(r => r.model === t.model).map(r => [r.name, r.title, r === t])) : ''}
     <p class="cp-help" role="status"${note ? '' : ' hidden'}>${esc(note)}</p>
-    ${rows.length ? `<p class="cp-label">Saved in ComfyUI</p><div class="wf-list">${rows.map(vmRowHtml).join('')}</div>` : ''}
-    ${vm.busy ? '' : vmInstallHtml(rows)}
-    <div class="st-buttons"><button type="button" data-vm="again"${vm.busy ? ' disabled' : ''}>Check again</button></div>`;
+    ${t && !vm.busy ? vmStatusHtml(t) : ''}
+    <div class="st-buttons"><button type="button" data-vm="again"${off}>Check again</button></div>`;
+}
+
+// Another model starts with a workflow that takes the same pictures as the
+// one before, if it has one.
+function vmPickModel(model) {
+  const was = vmShown(), of = vm.data.workflows.filter(t => t.model === model);
+  const best = t => (t.file ? 2 : 0) + (was && String(t.takes) === String(was.takes) ? 1 : 0);
+  if (of.length) vmPick(of.reduce((a, b) => best(b) > best(a) ? b : a).name);
 }
 
 const VM_TAKES = { '': 'Makes the video from the script alone.', image: 'Starts from a first picture.', 'first,last': 'Uses a first and a last picture.',
   'first,middle,last': 'Uses a first, a middle and a last picture.' };
-function vmRowHtml(t) {
-  const state = t.problem ? "Can't be used" : t.addons.length ? 'Add-ons missing'
-    : t.missing.length ? `${t.missing.length} ${t.missing.length === 1 ? 'file' : 'files'} missing`
-    : t.in_use ? 'Ready' : 'Needs a choice';
+// What the picked workflow is, or what it still needs, with the links the
+// workflow gives. Installing is done in ComfyUI itself, on its own machine:
+// over the network it doesn't allow it.
+function vmStatusHtml(t) {
+  const needs = t.addons.length || t.missing.length, choose = !t.problem && !needs && !t.file;
+  const state = t.problem ? "Can't be used" : needs ? 'Requires:' : choose ? 'Needs a choice' : 'Installed';
   const facts = [t.problem, t.takes ? VM_TAKES[t.takes.join(',')] : '', t.longest ? `Makes up to ${Math.floor(t.longest)} seconds.` : '', ...t.notes].filter(Boolean);
-  return `<details class="cl-item" data-wf-file="${esc(t.name)}"${wfOpenRows.has(t.name) ? ' open' : ''}>
-    <summary><span class="cl-title">${esc(t.title)}</span><span class="cl-meta">${esc(state)}</span></summary>
-    <div class="cl-body">${facts.length ? `<p class="cp-help">${facts.map(esc).join(' ')}</p>` : ''}
-      ${t.ready && t.texts.length && !t.in_use ? `<fieldset class="cl-texts"><legend class="cp-label">Which text is the script?</legend>
-        ${t.texts.map((x, i) => `<label><input type="radio" name="vm-text" value="${esc(x.id)}"${i ? '' : ' checked'}><span><b>${esc(x.title)}</b> ${esc(x.text || '(empty)')}</span></label>`).join('')}</fieldset>
-        <button type="button" class="btn-primary" data-vm="use">Use it</button>` : ''}</div></details>`;
-}
-
-// Each missing file once, for all the workflows together, with the link the
-// workflow gives. Installing is done in ComfyUI itself, on its own
-// machine: over the network it doesn't allow it.
-function vmInstallHtml(rows) {
-  const files = new Map(), addons = new Map();
-  rows.forEach(t => {
-    t.addons.forEach(a => addons.set(a, [...(addons.get(a) || []), t.title]));
-    t.missing.forEach(f => {
-      const at = f.name.split(/[\\/]/).pop().toLowerCase(), had = files.get(at) || { name: f.name, folder: '', url: '', for: [] };
-      files.set(at, { ...had, folder: had.folder || f.folder, url: had.url || f.url, for: [...had.for, t.title] });
-    });
-  });
-  if (!files.size && !addons.size) return '';
-  return `<div class="cl-install"><p class="cp-label">Missing in ComfyUI</p>
-    ${addons.size ? `<p class="cp-help">Nodes from add-ons, install in ComfyUI's Manager:</p><ul class="cl-files">${[...addons].map(([a, titles]) =>
-      `<li><span class="cl-file">${esc(a)}</span> <span class="cl-where">for ${esc(titles.join('; '))}</span></li>`).join('')}</ul>` : ''}
-    ${files.size ? `<ul class="cl-files">${[...files.values()].map(f => `<li>${f.url
-      ? `<a class="cl-file" href="${esc(f.url)}" target="_blank" rel="noopener">${esc(f.name)}</a>` : `<span class="cl-file">${esc(f.name)}</span>`}
-      <span class="cl-where">${[f.folder ? `models/${esc(f.folder)}` : '', f.url ? '' : 'the workflow gives no link', `for ${esc(f.for.join('; '))}`].filter(Boolean).join(' · ')}</span></li>`).join('')}</ul>
-      <p class="cp-help">Put each file in its folder on the machine that runs ComfyUI.</p>` : ''}</div>`;
+  const now = workflowFilesData.workflows.find(w => w.id === workflowFilesData.default);
+  return `<div class="cl-install" id="vm-status"><p class="cp-label">${state}</p>
+    ${needs ? `<ul class="cl-files">${t.addons.map(a => `<li><span class="cl-file">${esc(a)}</span> <span class="cl-where">node, from ComfyUI's Manager</span></li>`).join('')}${
+      t.missing.map(f => `<li>${f.url ? `<a class="cl-file" href="${esc(f.url)}" target="_blank" rel="noopener">${esc(f.name)}</a>` : `<span class="cl-file">${esc(f.name)}</span>`}
+      <span class="cl-where">${[f.folder ? `models/${esc(f.folder)}` : '', f.url ? '' : 'the workflow gives no link'].filter(Boolean).join(' · ')}</span></li>`).join('')}</ul>` : ''}
+    ${facts.length ? `<p class="cp-help">${facts.map(esc).join(' ')}</p>` : ''}
+    ${choose ? `<fieldset class="cl-texts"><legend class="cp-label">Which text is the script?</legend>
+      ${t.texts.map((x, i) => `<label><input type="radio" name="vm-text" value="${esc(x.id)}"${i ? '' : ' checked'}><span><b>${esc(x.title)}</b> ${esc(x.text || '(empty)')}</span></label>`).join('')}</fieldset>
+      <button type="button" class="btn-primary" data-vm="use">Use it</button>` : ''}
+    ${!t.file && now ? `<p class="cp-help">New videos still use ${esc(wfName(now))}.</p>` : ''}</div>`;
 }
 
 // The page behind Settings shows the new list and default. What was typed
@@ -4768,27 +4783,15 @@ function wfInit(body) {
     const act = ev.target.closest('[data-vm]');
     if (act) {
       if (act.dataset.vm === 'again') vmLoad();
-      if (act.dataset.vm === 'use') {
-        const row = act.closest('[data-wf-file]');
-        vmLoad({ template: row.dataset.wfFile, script: row.querySelector('input[name="vm-text"]:checked').value });
-      }
+      if (act.dataset.vm === 'use') vmLoad({ template: vmShown().name, script: body.querySelector('input[name="vm-text"]:checked').value });
     }
   });
 
-  body.addEventListener('change', async ev => {
+  body.addEventListener('change', ev => {
     const el = ev.target;
-    if (el.id === 'wf-default') {
-      try { await api('POST', '/api/workflow-files/default', { filename: el.value }); workflowFilesData.default = el.value; wfChanged = true; vm.said = ''; }
-      catch (e) { vm.said = e.message; }
-      renderWorkflowFilesSection();
-    }
+    if (el.id === 'vm-workflow') vmPick(el.value);
+    if (el.id === 'vm-model' && el.value) vmPickModel(el.value);
   });
-
-  // Kept open across a redraw.
-  body.addEventListener('toggle', ev => {
-    const row = ev.target.closest && ev.target.closest('[data-wf-file]');
-    if (row && row === ev.target) wfOpenRows[row.open ? 'add' : 'delete'](row.dataset.wfFile);
-  }, true);
 }
 
 // Merged with the old dependencies-only checkDependencies() (removed --

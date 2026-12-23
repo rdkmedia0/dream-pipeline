@@ -2211,8 +2211,7 @@ a.st-file-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 
 .cl-item > summary::-webkit-details-marker { display: none; }
 .cl-item > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 /* The workflows in Settings (F60). */
-.wf-list { margin: 12px 0; border-bottom: 1px solid var(--border-soft); }
-#wf-default, .cl-body select, #cl-type, #cp-workflow { width: 100%; min-height: 44px; }
+#vm-model, #vm-workflow, .cl-body select, #cl-type, #cp-workflow { width: 100%; min-height: 44px; }
 .cl-meta b { font-weight: 600; color: var(--fg); }
 .cl-title { font-weight: 600; font-size: 14px; }
 .cl-item[open] > summary .cl-title { color: var(--accent); }
@@ -2225,7 +2224,7 @@ a.st-file-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 
 .cl-body button { min-height: 44px; align-self: flex-start; }
 [data-cl-needs] { display: flex; flex-direction: column; gap: 8px; }
 [data-cl-said]:empty { display: none; }
-.cl-install + .st-buttons { margin-top: 12px; }
+.cl-install + .st-buttons, #workflow-files-section > .cp-field ~ .cl-install { margin-top: 12px; }
 .cl-install { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px; }
 .cl-install ol { margin: 0; padding-left: 20px; font-size: 14px; display: flex; flex-direction: column; gap: 4px; }
 .cl-install p { margin: 0; }

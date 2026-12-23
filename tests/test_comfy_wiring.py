@@ -222,7 +222,7 @@ class PickTest(unittest.TestCase):
             self.addCleanup(patch.stop)
 
     def saved(self, title):
-        return {"name": f"saved/{title}", "title": title}
+        return {"name": f"saved/{title}", "title": title, "model": "LTX-2.3"}
 
     def lacks(self, name, *files):
         self.missing[name] = [{"name": f, "folder": "vae", "url": f"https://x/{f}", "there": False} for f in files]
@@ -232,15 +232,15 @@ class PickTest(unittest.TestCase):
         return web_ui.h_video_workflows({}, body)["workflows"]
 
     def use(self):
-        self.assertTrue(self.look()[0]["in_use"])
+        self.assertTrue(self.look()[0]["file"])
         filename = self.config["video_workflows"][0]
         return {"type": "t2v", "filename": filename, "wiring": ds.load_custom_workflows()[filename]}
 
     def test_missing_files_are_listed_with_links_and_nothing_changes(self):
         self.lacks("saved/x_i2v", "big.safetensors")
         row = self.look()[0]
-        self.assertEqual((row["title"], row["ready"], row["in_use"], row["missing"]), (
-            "x_i2v", False, False, [{"name": "big.safetensors", "folder": "vae", "url": "https://x/big.safetensors"}]))
+        self.assertEqual((row["title"], row["ready"], row["file"], row["missing"]), (
+            "x_i2v", False, None, [{"name": "big.safetensors", "folder": "vae", "url": "https://x/big.safetensors"}]))
         self.assertEqual((list(self.dir.iterdir()), self.config), ([], {"comfyui_url": "http://x"}))
 
     def test_a_model_for_a_step_that_is_skipped_is_not_needed(self):
@@ -253,7 +253,7 @@ class PickTest(unittest.TestCase):
         self.lacks("saved/short", "big.safetensors")
         with mock.patch.object(cc, "absent_files", return_value=[]):
             rows = self.look()
-        self.assertEqual([(r["title"], r["in_use"]) for r in rows], [("x_i2v", True), ("b_c", True), ("short", False)])
+        self.assertEqual([(r["title"], bool(r["file"])) for r in rows], [("x_i2v", True), ("b_c", True), ("short", False)])
         self.assertEqual(self.config["video_workflows"][0], "workflow_api_template_saved_x__t2v.json")
         self.assertEqual([w["title"] for w in ds.workflow_choices() if w["offered"]], ["b_c", "x_i2v"])
         self.assertIn(self.config["default_workflow_id"], self.config["video_workflows"])
