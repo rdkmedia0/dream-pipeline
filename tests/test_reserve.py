@@ -34,6 +34,7 @@ class FakeRender:
     fails = False
     dies_halfway = False
     take = 0
+    made = {}       # what the video list says it was made with
 
     def __init__(self, cmd, **_kwargs):
         cls = type(self)
@@ -57,7 +58,7 @@ class FakeRender:
         index = [e for e in ds._index_lines() if e["number"] != spec["number"]]
         ds._write_index(index + [{"number": spec["number"], "title": spec["title"], "folder": name,
                                   "published": False, "premise": spec["premise"], "workflow": spec["workflow"],
-                                  "seeds": [cls.take, cls.take * 10], "created_at": f"2026-12-19T{cls.take:02d}:00:00"}])
+                                  "seeds": [cls.take, cls.take * 10], **cls.made, "created_at": f"2026-12-19T{cls.take:02d}:00:00"}])
 
     def __enter__(self):
         return self
@@ -145,6 +146,27 @@ class ReserveTest(unittest.TestCase):
         self.assertEqual(self.spec()["positive_prompt"], "script 2")
         self.assertEqual((self.folder / "2.jpg").read_bytes(), b"picture 2 b")
         self.assertEqual(self.spec()["fml2v_middle_image"], f"{FOLDER}/2.jpg")
+
+    def test_each_video_says_what_it_was_made_with(self):
+        """Two renders of #147 by different workflows looked the same in the list."""
+        self.addCleanup(setattr, FakeRender, "made", {})
+        FakeRender.made = {"workflow_id": "a.json", "workflow_title": "A", "models": ["model-a"], "workflow_settings": {"Steps": 9}}
+        self.render()
+        FakeRender.made = {"workflow_id": "b.json", "workflow_title": "B", "models": ["b-high", "b-low"]}
+        self.render()
+        FakeRender.made = {}        # a video from before the tool wrote this down
+        self.render()
+        now = next(v for v in ds.list_media_folders(PROJECT) if v["folder"] == FOLDER)
+        self.assertEqual(now["made_by"], {"workflow": None, "models": []})
+        self.assertEqual([t["made_by"] for t in now["reserve"]],
+                         [{"workflow": "B", "models": ["b-high", "b-low"]}, {"workflow": "A", "models": ["model-a"]}])
+        # It comes back with its video, and leaves with it.
+        ds.restore_reserve(FOLDER, "active", now["reserve"][1]["id"])
+        line = ds._index_lines()[0]
+        self.assertEqual((line["workflow_title"], line["models"], line["workflow_settings"]), ("A", ["model-a"], {"Steps": 9}))
+        b = next(t for t in ds.list_reserve(self.folder) if t["made_by"]["workflow"] == "B")
+        ds.restore_reserve(FOLDER, "active", b["id"])
+        self.assertNotIn("workflow_settings", ds._index_lines()[0])
 
     def test_the_oldest_goes_when_the_reserve_is_full(self):
         for _ in range(4):

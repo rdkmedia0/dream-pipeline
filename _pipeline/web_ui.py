@@ -3256,7 +3256,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.22.2</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.23.0</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
@@ -6053,17 +6053,27 @@ function fmtWhen(iso) {
   return iso ? new Date(iso).toLocaleString(undefined, { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : 'unknown date';
 }
 
+// What a video was made with: its workflow, model and seeds. Older videos
+// have no record of the first two, and then nothing is said.
+function madeByHtml(v) {
+  const by = (v && v.made_by) || {}, models = by.models || [];
+  return [by.workflow && `Workflow: ${esc(by.workflow)}`,
+          models.length && `Model${models.length > 1 ? 's' : ''}: ${models.map(esc).join(', ')}`,
+          v && v.seeds && `Seeds: ${v.seeds.map(n => esc(String(n))).join(', ')}`]
+    .filter(Boolean).map(line => `<div class="muted text-sm made-by">${line}</div>`).join('');
+}
+
 // The reserve (dream_step.stage_reserve onwards): earlier videos of this
 // Tale that a re-render replaced. The current one heads the list, so
 // "which am I watching" and "what would come back" are answered in one place.
 function reserveHtml(v) {
   if (!v || !(v.reserve || []).length) return '';
   const playing = state.reservePlaying;
-  const row = (id, when, seeds, buttons) => `
+  const row = (id, when, made, buttons) => `
     <li class="reserve-item${(playing || '') === id ? ' selected' : ''}">
       <div class="reserve-what">
         <div>${id ? 'Rendered' : 'Current, rendered'} ${esc(when)}</div>
-        ${seeds ? `<div class="muted text-sm">Seeds: ${seeds.map(n => esc(String(n))).join(', ')}</div>` : ''}
+        ${madeByHtml(made)}
       </div>
       <div class="row">${buttons}</div>
     </li>`;
@@ -6071,8 +6081,8 @@ function reserveHtml(v) {
     <section class="reserve" aria-label="Reserve">
       <h4>Reserve <span class="muted">${v.reserve.length} kept</span></h4>
       <ul>
-        ${row('', fmtWhen(v.rendered_at), null, playing ? '<button data-action="reserve-current">Play</button>' : '')}
-        ${v.reserve.map(r => row(r.id, fmtWhen(r.rendered_at), r.seeds, `
+        ${row('', fmtWhen(v.rendered_at), v, playing ? '<button data-action="reserve-current">Play</button>' : '')}
+        ${v.reserve.map(r => row(r.id, fmtWhen(r.rendered_at), r, `
           <button data-action="reserve-play" data-id="${esc(r.id)}">Play</button>
           <button data-action="reserve-restore" data-id="${esc(r.id)}">Restore</button>
           <button data-action="reserve-delete" data-id="${esc(r.id)}" aria-label="Remove the video rendered ${esc(fmtWhen(r.rendered_at))}">Remove</button>`)).join('')}
@@ -6108,7 +6118,7 @@ function renderPlayerCard() {
       <button data-action="delete" class="btn-danger">Delete</button>
     </div>
     ${selectedVideo() && selectedVideo().number_owner ? `<p class="muted text-sm">#${selectedVideo().number}'s row is now titled ${esc(selectedVideo().number_owner)}, so this video can't be uploaded or rendered again under it. Rename it if it is the same Tale with a corrected title; Renumber it if the row now holds another idea.</p>` : ''}
-    ${selectedVideo() && selectedVideo().seeds ? `<p class="muted text-sm" title="The seeds this video was rendered with.">Seeds: ${selectedVideo().seeds.map(n => esc(String(n))).join(', ')}</p>` : ''}
+    ${selectedVideo() && !(selectedVideo().reserve || []).length ? madeByHtml(selectedVideo()) : ''}
     ${reserveHtml(selectedVideo())}` : '';
   const { topLine, bar, feedbackInline, feedbackBanner } = buildFsOverlayHtml();
 

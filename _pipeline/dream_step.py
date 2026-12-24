@@ -5074,10 +5074,9 @@ def list_media_folders(project_name):
     pattern = re.compile(rf"^{re.escape(label)} #(\d+) (.+)$")
     entries = []
     spec_titles = {}
-    # The seeds each video was rendered with, shown in the player so two
-    # takes can be told apart (see render_seed_args).
-    seeds_by_folder = {e.get("folder"): e.get("seeds") for e in _index_lines()
-                       if isinstance(e.get("seeds"), list) and e.get("seeds")}
+    # What each video was rendered with, shown in the player so two takes
+    # can be told apart (see render_seed_args).
+    lines = {e.get("folder"): e for e in _index_lines()}
 
     def number_owner(number, folder_name):
         """The title of the Tale that now owns this number, when it isn't
@@ -5125,7 +5124,7 @@ def list_media_folders(project_name):
                 "video_file": video_file,
                 "rendered_at": _rendered_at(folder / video_file) if video_file else None,
                 "number_owner": number_owner(number, folder.name) if number is not None else None,
-                "seeds": seeds_by_folder.get(folder.name),
+                **_made_by(lines.get(folder.name)),
                 "reserve": list_reserve(folder),
             })
     entries.sort(key=lambda e: (e["number"] is None, e["number"] or 0, e["title"]))
@@ -5803,13 +5802,24 @@ def _rendered_at(video):
     return datetime.fromtimestamp(video.stat().st_mtime, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _made_by(line):
+    """What the player says a video was made with, from its line in the video
+    list. Older lines lack the workflow (before v1.17.0) or the model
+    (before v1.23.0): the workflow may load another one by now, so nothing is
+    filled in for them."""
+    line = line or {}
+    seeds = line.get("seeds")
+    return {"seeds": seeds if isinstance(seeds, list) and seeds else None,
+            "made_by": {"workflow": line.get("workflow_title"), "models": line.get("models") or []}}
+
+
 def list_reserve(folder):
     """What the player shows for each kept take of a render folder."""
     out = []
     for take in _reserve_takes(folder):
         info = load_json(take / "take.json", {})
         out.append({"id": take.name, "rendered_at": _rendered_at(take / "video.mp4"),
-                    "seeds": (info.get("line") or {}).get("seeds"),
+                    **_made_by(info.get("line")),
                     "has_pictures": (take / MADE_WITH_DIR / "spec.json").is_file()})
     return out
 
@@ -5992,14 +6002,12 @@ def restore_reserve(folder_name, location, take_id):
     index = _index_lines()
     old_line = info.get("line") or {}
     # The Tale's own facts stay; what belongs to the video comes from its line.
-    new_line = {"premise": spec.get("premise", ""), **line, "number": number,
+    # A line from before v1.17.0 names no workflow, and the replaced video's isn't this one's.
+    of_the_video = ("workflow_id", "workflow_title", "workflow_settings", "models")
+    new_line = {"premise": spec.get("premise", ""), **{k: v for k, v in line.items() if k not in of_the_video}, "number": number,
                 "title": spec.get("title", ""), "folder": folder_name, "published": False,
                 **{k: old_line.get(k) for k in ("workflow", "seeds", "created_at")},
-                **{k: old_line[k] for k in ("workflow_id", "workflow_title") if k in old_line}}
-        # A line from before v1.17.0 names none, and the replaced video's isn't this one's.
-    if "workflow_id" not in old_line:
-        new_line.pop("workflow_id", None)
-        new_line.pop("workflow_title", None)
+                **{k: old_line[k] for k in of_the_video if k in old_line}}
     index = [e for e in index if e.get("number") != number] + [new_line]
     _write_index(sorted(index, key=lambda e: e.get("number") or 0))
     shutil.rmtree(take)

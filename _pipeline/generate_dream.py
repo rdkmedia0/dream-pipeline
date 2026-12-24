@@ -1333,7 +1333,7 @@ def write_txt(dest_path, spec, final_negative_prompt, keyframe_prompts=None):
     dest_path.write_text("".join(sections), encoding="utf-8")
 
 
-def update_index(spec, folder_name, workflow_name, used_seeds=None, workflow_id=None, settings=None):
+def update_index(spec, folder_name, workflow_name, used_seeds=None, workflow_id=None, settings=None, models=None):
     index = json.loads(INDEX_PATH.read_text(encoding="utf-8")) if INDEX_PATH.exists() else []
     entry = {
         "number": spec["number"],
@@ -1350,6 +1350,8 @@ def update_index(spec, folder_name, workflow_name, used_seeds=None, workflow_id=
         entry.update(workflow_id=chosen["id"], workflow_title=chosen["title"])
     if settings:    # what differed from the workflow's own values
         entry["workflow_settings"] = settings
+    if models:      # the files it loaded: the workflow can load others later
+        entry["models"] = models
     # Replace any existing entry for this number (e.g. a re-render) instead of
     # appending a duplicate.
     index = [e for e in index if e.get("number") != spec["number"]]
@@ -1604,6 +1606,9 @@ def _render(args, result):
     import comfy_wiring
     settings = dream_step.render_workflow_settings(spec, workflow_id)
 
+    as_sent = copy.deepcopy(template)
+    comfy_wiring.apply_controls(as_sent, workflow_cfg, settings)
+
     def changed():
         return comfy_wiring.apply_controls(copy.deepcopy(template), workflow_cfg, settings)
     if changed():
@@ -1629,7 +1634,8 @@ def _render(args, result):
                     tmp_video_path.unlink(missing_ok=True)
             write_txt(dest_txt, spec, spec["negative_prompt"],
                       keyframe_prompts=spec.get("fml2v_keyframe_prompts") if is_fml2v else None)
-            update_index(spec, folder_name_safe, workflow_name, used_seeds, workflow_id, changed())
+            update_index(spec, folder_name_safe, workflow_name, used_seeds, workflow_id, changed(),
+                         comfy_wiring.model_files(as_sent))
             result.update({"ok": True, "path": str(dest_mp4), "duration": duration,
                            "attempt": attempt, "workflow": workflow_name, "seeds": used_seeds})
             return

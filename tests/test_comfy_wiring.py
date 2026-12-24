@@ -426,5 +426,14 @@ class PickTest(unittest.TestCase):
             gd.load_workflow_template("fp8_t2v", filename)
 
 
+class ModelFilesTest(unittest.TestCase):
+    def test_only_what_makes_the_video_is_named(self):
+        steps = {"1": {"unet_name": "wan\\high.safetensors"}, "2": {"unet_name": "low.gguf"}, "3": {"ckpt_name": "all.ckpt"},
+                 "4": {"vae_name": "vae.safetensors"}, "5": {"lora_name": "l.safetensors", "model": ["1", 0]},
+                 "6": {"clip_name": "clip.safetensors"}, "7": {"model_name": "upscaler.safetensors"}, "8": {"model": "kj.safetensors"},
+                 "9": {"unet_name": "low.gguf"}, "10": {"model": "seedance-pro"}}
+        self.assertEqual(cw.model_files({k: {"inputs": v} for k, v in steps.items()}), ["high", "low", "all", "kj"])
+
+
 if __name__ == "__main__":
     unittest.main()

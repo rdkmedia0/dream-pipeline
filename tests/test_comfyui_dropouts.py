@@ -270,6 +270,8 @@ class TriesTest(_Case):
         self.assertTrue(result["ok"])
         self.assertEqual(code, 0)
         self.assertEqual(tries, [([43, 42], False), ([43, 42], False)])
+        # The model file is written down with the video.
+        self.assertEqual(ds._index_lines()[0]["models"], ["ltx-2-3-22b-dev_transformer_only_fp8_input_scaled"])
 
     def test_only_an_unusable_video_gets_new_seeds(self):
         tries, log, _, _ = self.main(gd.UnusableVideo("too short"), None)

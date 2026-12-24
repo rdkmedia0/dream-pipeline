@@ -512,6 +512,19 @@ def _file_label(name):
     return re.split(r"[\\/]", str(name))[-1].rsplit(".", 1)[0]
 
 
+def model_files(prompt):
+    """The model files a workflow loads to make the video, without their
+    folder and ending. The files around them (VAE, text encoder, LoRAs) have
+    other names there, so they stay out."""
+    out = []
+    for node in prompt.values():
+        for field, value in node["inputs"].items():
+            if _last(field) in ("unet_name", "ckpt_name", "model") and isinstance(value, str) \
+                    and value.lower().endswith((".safetensors", ".gguf", ".ckpt", ".pt", ".pth", ".sft")) and _file_label(value) not in out:
+                out.append(_file_label(value))
+    return out
+
+
 def _used_places(wiring):
     """What this tool fills in itself: script, pictures, seeds, size, length, weights."""
     knobs = [k for v in (wiring.get("size") or {}).values() for k in v] + (wiring.get("ratios") or []) \
