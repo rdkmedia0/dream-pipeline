@@ -130,6 +130,9 @@
       <p>Below the menus it says whether the workflow you picked is installed. If model files are missing, they are listed with their folder and, where the workflow
          gives one, a link. Install them on the machine that runs ComfyUI, then press Check again.</p>
       <p>After you change a workflow in ComfyUI, press Check again. Videos that already use it keep the earlier version.</p>
+      <p><strong>Find the joke first</strong>, under Genre in Creative, is for funny channels. The AI thinks of six jokes for the video, picks one and
+         writes the script around it. The log shows the joke it picked. It follows the genre until you change it. With Gemini, each script takes two more
+         short billed requests.</p>
       <p><strong>Advanced</strong>, under the default workflow in Creative, lists the settings this tool found in the workflow: memory,
          LoRAs, model file and look. They count for every video of the project made with that workflow. A video's page has the same list
          for that video only. Press ? next to a setting to read what it does. ComfyUI's own file isn't changed.</p>
@@ -307,14 +310,25 @@
 
     <section id="upload">
       <h2>YouTube upload</h2>
-      <p>Uploading needs a one-time OAuth "Desktop app" client, set up once in Settings under
-         "YouTube credentials" — shared across every project. Each project then gets its own
-         <code>token.json</code>, but its first upload reuses whatever session Settings' connection
-         check already verified (or any other project's prior upload) automatically — no extra
-         browser step for it. A real "Allow" click in a browser is only ever needed once overall,
-         the very first time this app is authorized on this Google account at all (via Settings'
-         "Save"/"Reauthorize", or a project's first upload if that hasn't happened yet) — this
-         step can't be automated or skipped, but it never repeats after that.</p>
+      <h3 id="setup-youtube">Get the YouTube app file</h3>
+      <ol>
+        <li>In <a href="https://console.cloud.google.com/" target="_blank" rel="noopener">Google Cloud</a>, open your project and turn on
+            the YouTube Data API v3 and the YouTube Analytics API.</li>
+        <li>Under <strong>Google Auth Platform</strong>, open <strong>Clients</strong> and create a client of the type
+            <strong>Web application</strong>.</li>
+        <li>Under <strong>Authorized redirect URIs</strong>, add the address shown in Settings, <strong>YouTube app file</strong>.
+            It ends in <code>/youtube-sign-in</code>.</li>
+        <li>Download the JSON file, choose it in Settings and press Save.</li>
+      </ol>
+      <p>After you allow access, Google then comes back to this tool by itself. If the tool has no https
+         address, create a <strong>Desktop app</strong> client instead. That one comes back by itself only
+         on the computer the tool runs on; elsewhere you copy the address the sign-in ends on.</p>
+      <p>Channels that are signed in stay signed in when you change the file, as long as the old client
+         still exists in Google Cloud. While the app's status there is <strong>Testing</strong>, Google ends
+         every sign-in after 7 days. <strong>Publish app</strong>, under Audience, stops that.</p>
+      <p>All projects share the file. Each project signs in to its own channel, on <strong>Publish</strong>, and
+         several can be signed in at the same time. The tool refuses a sign-in to another channel than the
+         one the project names.</p>
       <p><strong>Every upload credits the tool by default.</strong> The description gets two
         lines after your footer -- <em>Made with Dream Pipeline, a free open-source AI video
         workflow built on ComfyUI and the &lt;model&gt; video model.</em> and the link

@@ -116,6 +116,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import jokes
 import vram_guard
 
 # Vision-model review text routinely contains characters (em dashes, curly
@@ -1349,6 +1350,12 @@ def _video_defaults():
     return raw if isinstance(raw, dict) else {}
 
 
+def project_jokes():
+    """Whether this project's scripts start from a joke (see jokes.py): the
+    Creative tab's switch, which follows the genre until someone sets it."""
+    return jokes.wanted(_video_defaults().get("jokes"), project_genre_and_styles()[0])
+
+
 def project_default_choice():
     """The workflow a new video of this project starts with: the project's
     own, or the one in Settings. A project saved before v1.17.0 has only the
@@ -1500,6 +1507,8 @@ def creative_fields():
         "style1": styles[0] if len(styles) > 0 else "",
         "style2": styles[1] if len(styles) > 1 else "",
         "guide_strengths": project_guide_strengths(),
+        "jokes": project_jokes(),
+        "jokes_follow_genre": _video_defaults().get("jokes") is None,
         "workflow_settings": project_workflow_settings(),
         "default_workflow": project_default_workflow(),
         "default_workflow_id": project_default_workflow_id(),
@@ -2146,6 +2155,45 @@ def _text_only_refusal(number, blank):
             f"use \"Auto-generate missing content\" to have the AI write it.")
 
 
+def add_joke(number, payload, verbose=False):
+    """For a project that wants jokes, finds this video's joke before its
+    script is asked for and puts it in the script's request (jokes.py says
+    why). Works the same on the local model and on Gemini, where it is two
+    more short requests. A script being revised keeps its own joke and only
+    gets the method; a script a person wrote is left alone. Without a usable
+    joke the script is still written, and the log says so."""
+    if "positive_prompt" not in payload["schema_hint"] or not project_jokes():
+        return payload
+    payload["joke_method"] = jokes.METHOD
+    if payload.get("existing_content"):
+        return payload
+    rules = project_rules_text("scripts")
+    context = {k: payload[k] for k in ("human_direction", "master_list_entry", "locked_fields") if payload.get(k)}
+    prompt = "\n\n".join(part for part in (
+        rules and f"=== THIS PROJECT'S RULES (they decide what the video is and what it may say) ===\n{rules}",
+        f"=== TASK ===\n{jokes.ideas_task()}",
+        f"Context (JSON):\n{json.dumps(context, indent=2)}",
+        "Reply with ONLY a JSON object of this shape, no prose, no markdown fences:\n"
+        f"{json.dumps(jokes.IDEAS_SCHEMA)}") if part)
+    try:
+        ideas = jokes.read_ideas(_creative_completion(prompt)[0])
+        if not ideas:
+            raise RuntimeError("the answer held no joke with both a picture and a last line")
+        joke = ideas[0] if len(ideas) == 1 else jokes.read_pick(_creative_completion(jokes.pick_prompt(ideas))[0], ideas)
+        if joke is None:
+            raise RuntimeError("the answer chose none of the jokes")
+    except RuntimeError as e:
+        print(f"[dream_step] #{number}: no joke found first ({e}). Writing the script without one.", flush=True)
+        return payload
+    if verbose:
+        for idea in ideas:
+            print(f"[dream_step] #{number}: joke idea ({idea['shape']}): {idea['we_see']} \"{idea['last_line']}\"")
+    print(f"[dream_step] #{number}: joke chosen from {len(ideas)}: {joke['we_see']} \"{joke['last_line']}\"", flush=True)
+    payload["joke"] = joke
+    payload["instructions"] += " " + jokes.script_note()
+    return payload
+
+
 def write_row_spec(number, workflow, fields, note, verbose=False, show_existing_for_note=False,
                    text_only=False, workflow_id=None):
     """One manage-table row's spec write -- fields is every editable base
@@ -2217,6 +2265,7 @@ def write_row_spec(number, workflow, fields, note, verbose=False, show_existing_
         # were actually touched) -- either way, 100% human-authored.
         do_write_spec(number, json.dumps(spec), positive_prompt_is_human=True, negative_is_human=True)
         return
+    add_joke(number, payload, verbose=verbose)
     # One prompt for every Tale: until v1.11.0 a Tale with nothing filled
     # in got the project's editable template instead, so the same Tale was
     # asked for differently depending on which boxes were empty.
@@ -2283,6 +2332,7 @@ def generate_feedback_revision(number, workflow, fields, note, verbose=False, ma
                                      slots=frame_slots(code_owned))
     if payload is None:
         return None, model_label
+    add_joke(number, payload, verbose=verbose)
     field_schema_hint = payload["schema_hint"]
     payload["schema_hint"] = {
         "response_type": (
@@ -7816,6 +7866,11 @@ def save_creative_page(project_name, fields, sections, guide_strengths, workflow
         defaults = {"default_workflow": settings_default_workflow()["workflow"], "default_workflow_id": ""}
     elif fields.get("default_workflow"):
         defaults = {"default_workflow": clean_default_workflow(fields["default_workflow"])}
+    # Kept only where it differs from what the genre says, so a later change
+    # of genre still moves the switch. Not sent: it stays as it was.
+    choice = fields["jokes"] if isinstance(fields.get("jokes"), bool) else _video_defaults().get("jokes")
+    if choice is not None and choice != jokes.wanted(None, genre):
+        defaults["jokes"] = choice
     (DATA_DIR / "CREATIVE.md").write_text(
         compose_creative_md(project_name, genre, styles, duration_s, resolution,
                             fields.get("concept_directive")), encoding="utf-8")
@@ -9069,7 +9124,7 @@ def _interactive_spec(s):
             print(f"[dream_step] >>> #{number}: {error} Skipping for now.")
             continue
 
-        payload = build_spec_request_payload(number, note, workflow=workflow)
+        payload = add_joke(number, build_spec_request_payload(number, note, workflow=workflow))
         _generate_and_write_spec(number, _render_creative_prompt(payload, rules_for="scripts"), code_owned)
 
 
@@ -9275,6 +9330,7 @@ def _render_creative_prompt(payload, rules_for="scripts"):
     see write_row_spec's locked_fields / positive_prompt_is_human."""
     shape = "array" if isinstance(payload.get("schema_hint"), list) else "object"
     instructions = payload.pop("instructions")
+    joke_method = payload.pop("joke_method", None)     # see add_joke
     payload.pop("creative_guidance", None)   # older payload shape: now in the rules section
     sections = []
     rules = project_rules_text(rules_for) if rules_for else ""
@@ -9284,6 +9340,8 @@ def _render_creative_prompt(payload, rules_for="scripts"):
     if rules_for == "scripts":
         sections.append("=== SCRIPT FORMAT (the tool's own, the same for every project) ===\n"
                         + script_format_text())
+    if joke_method:
+        sections.append("=== HOW A JOKE WORKS (where this project's rules say otherwise, they win) ===\n" + joke_method)
     sections.append(f"=== TASK ===\n{instructions}")
     sections.append(f"Context (JSON):\n{json.dumps(payload, indent=2)}")
     sections.append(

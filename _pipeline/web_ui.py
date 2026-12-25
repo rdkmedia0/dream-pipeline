@@ -181,7 +181,9 @@ def _hostname_of(value):
 # its OWN independent auth job -- two separate browser windows fighting
 # each other. Holds the in-flight job's id so a second call while one is
 # already running returns that SAME job_id instead of starting a new one.
-_YOUTUBE_AUTH_JOB_ID = None
+# One per project (None: the key in Settings), so two channels can be
+# connected side by side and neither gets the other's sign-in.
+_YOUTUBE_AUTH_JOBS = {}
 
 # Pending redirect-based OAuth flows (see upload_dream.build_redirect_flow) --
 # state -> {"event": threading.Event, "code": str|None, "error": str|None}.
@@ -858,6 +860,7 @@ def h_creative_fields_get(qs, body):
     return {
         **fields,
         "genre_options": list(ds.GENRE_OPTIONS),
+        "funny_genres": list(ds.jokes.FUNNY_GENRES),
         "style_options": list(ds.STYLE_OPTIONS),
         "duration_options": list(ds.DURATION_OPTIONS),
         "resolution_options": list(ds.RESOLUTION_OPTIONS),
@@ -1891,10 +1894,9 @@ def _load_youtube_test_creds():
 def h_youtube_client_secret_save(qs, body):
     """Body: {content: <raw client_secret.json text>} -- validated as
     real JSON with the shape Google's OAuth client download actually
-    has (an "installed" key, since this pipeline uses the Desktop app
-    flow -- see upload_dream.build_redirect_flow's docstring for how
-    that still works headless, via a pasted-back URL instead of a real
-    redirect) before being encrypted and saved, so a wrong/garbled paste
+    has ("web" for a key Google returns to this tool with, "installed"
+    for a Desktop app one, which works headless through a pasted-back URL,
+    see upload_dream.return_address) before being encrypted and saved, so a wrong/garbled paste
     fails clearly here rather than silently breaking the next upload
     attempt. The plaintext is never written to disk at any point --
     only ever held in memory for this one request. A different client
@@ -1902,14 +1904,19 @@ def h_youtube_client_secret_save(qs, body):
     that cache is dropped here -- the auth+verify job this kicks off
     (see web_ui.js's saveYoutubeClientSecret) repopulates it fresh."""
     import secret_store
+    import upload_dream
     content = body.get("content") or ""
     try:
         parsed = json.loads(content)
     except Exception as e:
         raise ValueError(f"not valid JSON: {e}")
-    if "installed" not in parsed:
-        raise ValueError('missing "installed" key -- make sure this is a Desktop app '
-                          'OAuth client JSON from Google Cloud Console, not a Web app one.')
+    if not isinstance(parsed, dict) or not upload_dream._client_block(parsed):
+        raise ValueError("This is not the file Google gives for an OAuth client.")
+    if parsed.get("web"):
+        try:
+            upload_dream.return_address(parsed, body.get("origin"))
+        except upload_dream.ChannelProblem as e:   # says which address is missing
+            raise ValueError(str(e)) from e
     path = _client_secret_enc_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     secret_store.write_encrypted(path, content)
@@ -2035,7 +2042,53 @@ def h_gemini_text_models(qs, body):
         return {"ok": False, "error": str(e), "models": []}
 
 
-def _authorize_and_test_job(job_id):
+def _google_consent(job_id, origin):
+    """Has a human allow access in their browser, and waits for it: (flow,
+    code). The code comes back by itself where Google can return to this tool
+    (upload_dream.return_address), else as the address the human pastes."""
+    import secret_store
+    import upload_dream
+    path = _client_secret_enc_path()
+    if not path.is_file():
+        raise RuntimeError("No YouTube app file is saved yet. Add it in Settings first.")
+    client_config = json.loads(secret_store.decrypt_text(path.read_bytes()))
+    address = upload_dream.return_address(client_config, origin)
+    flow, auth_url, state = upload_dream.build_redirect_flow(client_config, address)
+    pending = {"event": threading.Event(), "code": None, "error": None, "job_id": job_id}
+    with _PENDING_YT_OAUTH_LOCK:
+        _PENDING_YT_OAUTH[state] = pending
+    try:
+        with JOBS_LOCK:
+            JOBS[job_id].update(auth_url=auth_url, auth_returns=bool(address))
+        print(f"Open this URL in your browser to authorize: {auth_url}")
+        if not pending["event"].wait(timeout=_YT_OAUTH_TIMEOUT_S):
+            raise RuntimeError("Google's answer did not come in time. Try again.")
+    finally:
+        with _PENDING_YT_OAUTH_LOCK:
+            _PENDING_YT_OAUTH.pop(state, None)
+    if pending["error"]:
+        raise RuntimeError("Access was not allowed." if pending["error"] == "access_denied"
+                           else f"Google reported an error: {pending['error']}")
+    return flow, pending["code"]
+
+
+def _google_answer(q):
+    """Google's answer (the query it adds to the return address) goes to the
+    sign-in waiting for it. Returns that job's id. Only an answer with the
+    state of a sign-in started here is taken, and only once."""
+    state, code, error = ((q.get(k) or [None])[0] for k in ("state", "code", "error"))
+    if not state or not (code or error):
+        raise ValueError("That address has no answer from Google in it. Copy the whole address.")
+    with _PENDING_YT_OAUTH_LOCK:
+        pending = _PENDING_YT_OAUTH.pop(state, None)
+    if pending is None:
+        raise ValueError("This sign-in has ended or took too long. Start it again in Dream Pipeline.")
+    pending.update(code=code, error=error)
+    pending["event"].set()
+    return pending["job_id"]
+
+
+def _authorize_and_test_job(job_id, origin=None):
     """Runs in the background job thread -- generates a Google consent
     URL and BLOCKS waiting for the human to paste back the URL Google
     redirects their browser to after clicking Allow (see
@@ -2051,43 +2104,19 @@ def _authorize_and_test_job(job_id):
     cached session yet to reuse. Persists the resulting credentials
     (_save_youtube_test_creds) on success so a later "Test connection"
     click -- even after a server restart -- can skip the browser
-    entirely. Always clears _YOUTUBE_AUTH_JOB_ID when it finishes
+    entirely. Always clears its entry in _YOUTUBE_AUTH_JOBS when it finishes
     (success or failure) so the NEXT click starts a fresh job instead of
     being permanently deduped onto this now-finished one -- see
     h_youtube_client_secret_test()'s dedup guard."""
-    global _YOUTUBE_AUTH_JOB_ID
-    state = None
+    import upload_dream
     try:
-        import secret_store
-        import upload_dream
-        path = _client_secret_enc_path()
-        if not path.is_file():
-            raise RuntimeError("no client_secret.json saved yet -- save one first")
-        client_config = json.loads(secret_store.decrypt_text(path.read_bytes()))
-        flow, auth_url, state = upload_dream.build_redirect_flow(client_config)
-        event = threading.Event()
-        with _PENDING_YT_OAUTH_LOCK:
-            _PENDING_YT_OAUTH[state] = {"event": event, "code": None, "error": None}
-        with JOBS_LOCK:
-            JOBS[job_id]["auth_url"] = auth_url
-        print(f"Open this URL in your browser to authorize: {auth_url}")
-        got_it = event.wait(timeout=_YT_OAUTH_TIMEOUT_S)
-        with _PENDING_YT_OAUTH_LOCK:
-            pending = _PENDING_YT_OAUTH.pop(state, None)
-            state = None
-        if not got_it or pending is None:
-            raise RuntimeError("timed out waiting for authorization in the browser -- try again")
-        if pending["error"]:
-            raise RuntimeError(f"Google reported an error: {pending['error']}")
-        creds, result = upload_dream.finish_client_secret_authorization(flow, pending["code"])
+        flow, code = _google_consent(job_id, origin)
+        creds, result = upload_dream.finish_client_secret_authorization(flow, code)
         _save_youtube_test_creds(creds)
         print(f"Connected as channel: {result['channel_title']}")
         print(f"Granted scopes: {', '.join(result['authorized_scopes'])}")
     finally:
-        if state is not None:
-            with _PENDING_YT_OAUTH_LOCK:
-                _PENDING_YT_OAUTH.pop(state, None)
-        _YOUTUBE_AUTH_JOB_ID = None
+        _YOUTUBE_AUTH_JOBS.pop(None, None)
 
 
 def _current_client_id_and_secret():
@@ -2176,7 +2205,6 @@ def h_youtube_client_secret_test(qs, body):
     Test connection while Reauthorize's job hadn't finished yet would
     otherwise independently start a SECOND browser window) reuse that
     same job_id instead of starting another."""
-    global _YOUTUBE_AUTH_JOB_ID
     import upload_dream
     force = bool(body.get("force"))
     creds = None
@@ -2197,22 +2225,22 @@ def h_youtube_client_secret_test(qs, body):
         # run_local_server()/opening a browser.
         return {"ok": False, "immediate": True, "error": "no working session yet -- click Reauthorize"}
     # Reserve the job slot ATOMICALLY inside the lock -- checking-then-
-    # setting _YOUTUBE_AUTH_JOB_ID as two separate steps (even both
+    # setting _YOUTUBE_AUTH_JOBS as two separate steps (even both
     # individually lock-guarded) still races: two near-simultaneous
     # requests can both see "nothing in flight" before either has
     # actually recorded its own job_id, so both would start a job
-    # anyway. Registering the JOBS entry and _YOUTUBE_AUTH_JOB_ID
+    # anyway. Registering the JOBS entry and _YOUTUBE_AUTH_JOBS
     # together in one locked block, before the thread even starts,
     # closes that window.
     with JOBS_LOCK:
-        in_flight = _YOUTUBE_AUTH_JOB_ID
+        in_flight = _YOUTUBE_AUTH_JOBS.get(None)
         if in_flight and JOBS.get(in_flight, {}).get("status") in ("queued", "running"):
             return {"immediate": False, "job_id": in_flight}
         job_id = uuid.uuid4().hex[:12]
         JOBS[job_id] = {"status": "queued", "log": [], "error": None,
                          "project": None, "kind": "youtube_client_secret_test", "numbers": None}
-        _YOUTUBE_AUTH_JOB_ID = job_id
-    threading.Thread(target=_run_job, args=(job_id, _authorize_and_test_job, job_id),
+        _YOUTUBE_AUTH_JOBS[None] = job_id
+    threading.Thread(target=_run_job, args=(job_id, _authorize_and_test_job, job_id, body.get("origin")),
                       daemon=True).start()
     return {"immediate": False, "job_id": job_id}
 
@@ -2238,7 +2266,7 @@ def h_youtube_project_channel_status(qs, body):
     return status
 
 
-def _connect_project_channel_job(youtube_dir, job_id):
+def _connect_project_channel_job(youtube_dir, job_id, project, expected_handle, origin=None):
     """Runs in the background job thread -- generates a Google consent
     URL and BLOCKS waiting for the human to paste back the redirected URL,
     same reason _authorize_and_test_job can't run inline (see that
@@ -2248,58 +2276,36 @@ def _connect_project_channel_job(youtube_dir, job_id):
     project's token, unlike get_authenticated_service's own fallback) --
     this is the explicit "no, let me pick the right channel myself"
     action."""
-    global _YOUTUBE_AUTH_JOB_ID
-    state = None
+    import upload_dream
     try:
-        import secret_store
-        import upload_dream
-        client_secret_path = _client_secret_enc_path()
-        if not client_secret_path.is_file():
-            raise RuntimeError("no client_secret.json saved yet -- add one via Settings first")
-        client_config = json.loads(secret_store.decrypt_text(client_secret_path.read_bytes()))
-        flow, auth_url, state = upload_dream.build_redirect_flow(client_config)
-        event = threading.Event()
-        with _PENDING_YT_OAUTH_LOCK:
-            _PENDING_YT_OAUTH[state] = {"event": event, "code": None, "error": None}
-        with JOBS_LOCK:
-            JOBS[job_id]["auth_url"] = auth_url
-        print(f"Open this URL in your browser to authorize: {auth_url}")
-        got_it = event.wait(timeout=_YT_OAUTH_TIMEOUT_S)
-        with _PENDING_YT_OAUTH_LOCK:
-            pending = _PENDING_YT_OAUTH.pop(state, None)
-            state = None
-        if not got_it or pending is None:
-            raise RuntimeError("timed out waiting for authorization in the browser -- try again")
-        if pending["error"]:
-            raise RuntimeError(f"Google reported an error: {pending['error']}")
-        result = upload_dream.finish_project_channel_connect(flow, pending["code"], youtube_dir)
+        flow, code = _google_consent(job_id, origin)
+        result = upload_dream.finish_project_channel_connect(flow, code, youtube_dir, expected_handle)
         print(f"Connected as channel: {result['channel_title']} "
               f"({result.get('channel_handle') or 'no handle set on this channel'})")
     finally:
-        if state is not None:
-            with _PENDING_YT_OAUTH_LOCK:
-                _PENDING_YT_OAUTH.pop(state, None)
-        _YOUTUBE_AUTH_JOB_ID = None
+        _YOUTUBE_AUTH_JOBS.pop(project, None)
 
 
 def h_youtube_project_channel_connect(qs, body):
     """Body: {project}. Same single-flight job pattern as
     h_youtube_client_secret_test's force=True path (one browser consent
-    window at a time, concurrent clicks reuse the in-flight job_id) --
-    see that function's docstring for the race this guards against."""
-    global _YOUTUBE_AUTH_JOB_ID
+    window at a time per project, concurrent clicks reuse the in-flight
+    job_id) -- see that function's docstring for the race this guards
+    against."""
     project = _project_from_body(body)
     youtube_dir = ds.DATA_DIR / "youtube"
+    template, _template_error = ds.load_upload_template()
+    expected_handle = (template or {}).get("channel_handle")
     with JOBS_LOCK:
-        in_flight = _YOUTUBE_AUTH_JOB_ID
+        in_flight = _YOUTUBE_AUTH_JOBS.get(project)
         if in_flight and JOBS.get(in_flight, {}).get("status") in ("queued", "running"):
             return {"immediate": False, "job_id": in_flight}
         job_id = uuid.uuid4().hex[:12]
         JOBS[job_id] = {"status": "queued", "log": [], "error": None,
                          "project": project, "kind": "youtube_project_channel_connect", "numbers": None}
-        _YOUTUBE_AUTH_JOB_ID = job_id
-    threading.Thread(target=_run_job, args=(job_id, _connect_project_channel_job, youtube_dir, job_id),
-                      daemon=True).start()
+        _YOUTUBE_AUTH_JOBS[project] = job_id
+    threading.Thread(target=_run_job, args=(job_id, _connect_project_channel_job, youtube_dir, job_id,
+                                            project, expected_handle, body.get("origin")), daemon=True).start()
     return {"immediate": False, "job_id": job_id}
 
 
@@ -2316,31 +2322,40 @@ def h_youtube_oauth_submit(qs, body):
     no Google Cloud Console changes, works identically whether their
     browser is on this machine or a completely different one."""
     raw = (body.get("redirected_url") or "").strip()
-    if not raw:
-        raise ValueError("paste the URL your browser was redirected to (even though the "
-                          "page itself failed to load)")
-    parsed = urllib.parse.urlparse(raw)
-    q = urllib.parse.parse_qs(parsed.query)
-    state = (q.get("state") or [None])[0]
-    code = (q.get("code") or [None])[0]
-    error = (q.get("error") or [None])[0]
-    if not state:
-        raise ValueError("couldn't find a \"state\" value in that URL -- make sure you "
-                          "pasted the FULL address bar contents")
-    with _PENDING_YT_OAUTH_LOCK:
-        pending = _PENDING_YT_OAUTH.get(state)
-    if pending is None:
-        raise ValueError("this authorization attempt has expired or already finished -- "
-                          "click Reauthorize/Connect channel again")
-    if error:
-        pending["error"] = error
-    elif not code:
-        raise ValueError("couldn't find a \"code\" value in that URL -- make sure you "
-                          "pasted the FULL address bar contents")
-    else:
-        pending["code"] = code
-    pending["event"].set()
+    _google_answer(urllib.parse.parse_qs(urllib.parse.urlparse(raw).query))
     return {"ok": True}
+
+
+# Shown in the tab Google returns to. It asks the job how it went, since the
+# channel is only checked after this page is there.
+_SIGN_IN_PAGE = r"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"><meta name="referrer" content="no-referrer">
+<title>YouTube sign-in</title><style>:root{color-scheme:light dark}body{font:16px/1.5 system-ui,sans-serif;max-width:30rem;margin:20vh auto 0;padding:0 1.25rem;text-align:center}h1{font-size:1.35rem}</style></head>
+<body><h1 id="t" role="status">__TITLE__</h1><p id="p">__TEXT__</p><script>
+const job = '__JOB__';
+history.replaceState(null, '', location.pathname);
+async function look() {
+  let j;
+  try { j = await (await fetch('/api/job/' + job)).json(); } catch (e) { setTimeout(look, 1500); return; }
+  if (j.status === 'done') {
+    document.getElementById('t').textContent = (/Connected as channel: (.*)/.exec(j.log) || ['', 'YouTube'])[1] + ' is connected';
+    document.getElementById('p').textContent = 'You can close this tab and go back to Dream Pipeline.';
+  } else if (j.status === 'failed' || j.error) {
+    document.getElementById('t').textContent = 'Not connected';
+    document.getElementById('p').textContent = j.error || 'Try again in Dream Pipeline.';
+  } else setTimeout(look, 800);
+}
+if (job) look();
+</script></body></html>"""
+
+
+def _sign_in_page(q):
+    import html
+    try:
+        job, title, text = _google_answer(q), "Checking the channel", "This takes a few seconds."
+    except ValueError as e:
+        job, title, text = "", "Not connected", str(e)
+    return (_SIGN_IN_PAGE.replace("__TITLE__", title).replace("__TEXT__", html.escape(text)).replace("__JOB__", job))
 
 
 def _token_enc_path():
@@ -2793,7 +2808,7 @@ def h_job(qs, body, job_id):
         raise ValueError("unknown job id")
     result = dict(job)
     result["log"] = "\n".join(job["log"])
-    if job["started_at"] is not None:
+    if job.get("started_at") is not None:
         result["elapsed_s"] = int(time.time() - job["started_at"])
     result.update(_comfyui_progress())
     try:
@@ -3233,6 +3248,16 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(page)
             return
 
+        if parsed.path == "/youtube-sign-in" and method == "GET":   # upload_dream.RETURN_PATH
+            page = _sign_in_page(qs).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(page)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(page)
+            return
+
         m = re.match(r"^/static/([a-z0-9_-]+\.css)$", parsed.path)
         if method == "GET" and m:
             self._serve_static(m.group(1))
@@ -3305,7 +3330,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.24.0</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.25.0</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
@@ -4016,7 +4041,7 @@ async function saveYoutubeClientSecret() {
   if (!content) { alert('Choose the client_secret.json file first.'); return; }
   setYoutubeStatus('Saving...');
   try {
-    await api('POST', '/api/youtube/client-secret', { content });
+    await api('POST', '/api/youtube/client-secret', { content, origin: location.origin });
     pendingClientSecretContent = null;
     document.getElementById('yt-client-secret-loaded').textContent = '';
     setYoutubeStatus('Saved. Signing in and checking it...');
@@ -4055,13 +4080,25 @@ async function clearYoutubeClientSecret() {
 // until the "Allow" click happens.
 async function startYoutubeReauthorize(afterSave) {
   try {
-    const data = await api('POST', '/api/youtube/client-secret/test', { force: true });
+    const data = await api('POST', '/api/youtube/client-secret/test', { force: true, origin: location.origin });
     // force:true always returns a job_id (never an immediate cached
     // result) -- see h_youtube_client_secret_test()'s docstring.
     pollYoutubeClientSecretTest(data.job_id, afterSave);
   } catch (e) {
     setYoutubeStatus(`ERROR: ${esc(e.message)}`);
   }
+}
+
+// auth_returns: Google comes back to this tool by itself, and the job then
+// ends. Otherwise the address it ended on has to be pasted.
+function googleSignInHtml(job, jobId, channel) {
+  const open = `<a href="${esc(job.auth_url)}" target="_blank" rel="noopener">Open Google's sign-in</a>${channel ? `, choose <b>${esc(channel)}</b>` : ''} and allow access.`;
+  if (job.auth_returns) return `<div class="pb-oauth"><p class="cp-help">${open} This page then updates by itself.</p></div>`;
+  return `<div class="pb-oauth">
+        <p class="cp-help">${open} The page it ends on won't load: copy its address and paste it here.</p>
+        <input type="text" class="yt-oauth-paste-input" placeholder="The address it ended on" autocapitalize="off" spellcheck="false">
+        <button type="button" onclick="submitYoutubeOauthCode(this, '${jobId}')">Connect</button>
+        <span class="yt-oauth-paste-result"></span></div>`;
 }
 
 // Shared by both YouTube auth jobs (client-secret test/reauthorize and
@@ -4123,13 +4160,8 @@ async function pollYoutubeClientSecretTest(jobId, afterSave) {
     // a page that fails to load -- the human pastes that page's address
     // bar URL into the input this renders, which is what actually
     // delivers the code back to this job (see h_youtube_oauth_submit).
-    if (job.auth_url && !document.querySelector('.yt-oauth-paste-input')) {
-      setYoutubeStatus(
-        `<a href="${esc(job.auth_url)}" target="_blank" rel="noopener">click here to authorize</a>, ` +
-        `then paste the URL your browser gets redirected to below (that page will fail to load -- that's expected, just copy its address bar URL):<br>` +
-        `<input type="text" class="w-60 yt-oauth-paste-input" placeholder="paste the redirected URL here">` +
-        `<button type="button" onclick="submitYoutubeOauthCode(this, '${jobId}')">Submit</button>` +
-        `<span class="yt-oauth-paste-result"></span>`);
+    if (job.auth_url && !_youtubeStatusEls().some(el => el.querySelector('.pb-oauth'))) {
+      setYoutubeStatus(googleSignInHtml(job, jobId));
     } else if (!job.auth_url) {
       setYoutubeStatus('starting authorization...');
     }
@@ -4503,6 +4535,7 @@ function settingsFormHtml(config) {
           ${button('Remove', 'clearYoutubeClientSecret()', ' id="yt-client-secret-remove-btn" class="st-danger"')}
         </div>
         <p id="yt-client-secret-loaded" class="cp-help"></p>
+        ${/^(localhost|127\.0\.0\.1)$/.test(location.hostname) ? '' : `<p class="cp-help">With a "Web application" file, Google comes back here by itself. Give it this address: <code class="st-address">${esc(location.origin)}/youtube-sign-in</code></p>`}
         ${stHelpLink('setup-youtube', 'get the file from Google')}`, true)}
     </section>
 
@@ -8828,7 +8861,7 @@ async function compareWithYouTube(btn) {
 // Number, text and date of these videos, from here to YouTube.
 async function sendToYouTube(numbers, r) {
   const lines = [...r.renumbered, ...r.differs].filter(x => numbers.includes(x.number)).map(x =>
-    `- ${x.live_number ? `#${x.live_number} becomes #${x.number}` : `#${x.number}`}${x.want_publish_at ? `, goes out ${fmtWhen(x.want_publish_at)}` : ''}`);
+    `- ${x.live_number ? `"${x.title}": #${x.live_number} becomes #${x.number}` : x.title}${x.want_publish_at ? `, goes out ${fmtWhen(x.want_publish_at)}` : ''}`);
   if (!await confirmModal(`Update ${numbers.length} on YouTube? The title, description and tags are sent too. Nothing is deleted or uploaded again.\n\n${lines.join('\n')}`, 'Update YouTube')) return;
   publishPage.showResults = Date.now();
   showResult('<span class="badge">working</span> updating YouTube…');
@@ -9142,7 +9175,8 @@ function pbChannelState(data) {
   const expected = data.expected_handle ? `@${String(data.expected_handle).replace(/^@/, '')}` : 'the channel';
   if (data.problem === 'unknown') return { cls: 'is-warn', text: `Not checked: ${data.error}`, short: 'not checked', act: 'Check again', fn: 'loadProjectChannelStatus()' };
   if (data.problem === 'expired') return { cls: 'is-bad', text: `Sign-in expired for ${expected}`, short: 'sign-in expired', act: 'Reconnect', fn: 'startConnectProjectChannel()' };
-  if (!data.connected || data.matches === false) return { cls: 'is-bad', text: `Not connected. It expects ${expected}.`, short: 'not connected', act: 'Connect', fn: 'startConnectProjectChannel()' };
+  if (data.connected && data.matches === false) return { cls: 'is-bad', text: `Signed in to @${String(data.channel_handle).replace(/^@/, '')}. This project needs ${expected}.`, short: 'signed in to another channel', act: 'Connect', fn: 'startConnectProjectChannel()' };
+  if (!data.connected) return { cls: 'is-bad', text: `Not connected. It expects ${expected}.`, short: 'not connected', act: 'Connect', fn: 'startConnectProjectChannel()' };
   const actual = data.channel_handle ? `@${String(data.channel_handle).replace(/^@/, '')}` : data.channel_title;
   return { cls: 'is-ok', text: `${actual}, connected${data.channel_title && data.channel_title !== actual ? ` (${data.channel_title})` : ''}`, short: `${actual} connected`, act: 'Reconnect', fn: 'startConnectProjectChannel()' };
 }
@@ -9171,7 +9205,7 @@ async function startConnectProjectChannel() {
   if (publishPage.view !== 'settings' && document.getElementById('upload-tab-content')) { publishPage.view = 'settings'; renderPublish(); window.scrollTo(0, 0); }
   const el = document.getElementById('yt-project-channel-status');
   try {
-    const data = await api('POST', '/api/youtube/project-channel-connect', { project: state.project });
+    const data = await api('POST', '/api/youtube/project-channel-connect', { project: state.project, origin: location.origin });
     pollConnectProjectChannel(data.job_id);
   } catch (e) {
     if (el) el.textContent = `Could not connect: ${e.message}`;
@@ -9192,12 +9226,8 @@ async function pollConnectProjectChannel(jobId) {
     // The same paste-back as pollYoutubeClientSecretTest (see
     // submitYoutubeOauthCode), drawn once so a repeat poll doesn't wipe
     // what has been typed.
-    if (job.auth_url && !el.querySelector('.yt-oauth-paste-input')) {
-      el.innerHTML = `<div class="pb-oauth">
-        <p class="cp-help"><a href="${esc(job.auth_url)}" target="_blank" rel="noopener">Open Google's sign-in</a> and allow access. The page it ends on won't load: copy its address and paste it here.</p>
-        <input type="text" class="yt-oauth-paste-input" placeholder="The address it ended on" autocapitalize="off" spellcheck="false">
-        <button type="button" onclick="submitYoutubeOauthCode(this, '${jobId}')">Connect</button>
-        <span class="yt-oauth-paste-result"></span></div>`;
+    if (job.auth_url && !el.querySelector('.pb-oauth')) {
+      el.innerHTML = googleSignInHtml(job, jobId, (publishPage.template || {}).channel_handle);
     } else if (!job.auth_url) {
       el.textContent = 'Starting the sign-in…';
     }
@@ -13190,6 +13220,7 @@ function cpLooksTidy() {
 // the AI draft reads too, so the two never say different things.
 const CP_TIPS = {
   genre: 'The kind of channel in a word or two, such as comedy or cooking. Sent with every idea and script.',
+  jokes: 'For funny channels. Before each script the AI thinks of six jokes, picks one, and writes the script around it. That is two more short requests per script, billed if you write with Gemini. Until you change it, it follows the genre.',
   looks: 'How the videos look. Each video gets one at random. Sent with every idea, script and picture description.',
   directive: "What each idea needs, such as one animal and one problem it can't fix. Sent with every idea and script. If empty, ideas follow only the genre and rules.",
   length: 'How long each video is. Scripts are timed to it, and each finished video is checked against it.',
@@ -13271,6 +13302,9 @@ function creativePageHtml(d) {
       <div class="cp-field">
         <div class="cp-label-row"><label class="cp-label" for="cp-genre">Genre</label>${cpQ('genre', 'Genre')}</div>${cpTip('genre', CP_TIPS.genre)}
         <input id="cp-genre" value="${esc(d.genre || '')}" list="cp-genre-options" autocomplete="off"></div>
+      <div class="cp-field">
+        <div class="cp-label-row"><label class="cp-label" for="cp-jokes">Find the joke first</label>${cpQ('jokes', 'Find the joke first')}<input type="checkbox" role="switch" class="pb-switch cp-switch" id="cp-jokes"${d.jokes ? ' checked' : ''} oninput="creativePage.jokesSet = true"></div>${cpTip('jokes', CP_TIPS.jokes)}
+      </div>
       <datalist id="cp-genre-options">${(d.genre_options || []).map(g => `<option value="${esc(g)}">`).join('')}</datalist>
       <div class="cp-field" role="group" aria-labelledby="cp-looks-label">
         <div class="cp-label-row"><span class="cp-label" id="cp-looks-label">Looks</span>${cpQ('looks', 'Looks')}</div>${cpTip('looks', CP_TIPS.looks)}
@@ -13363,6 +13397,7 @@ function renderCreativePage(d, keep) {
   creativePage.emptyReasons = {};
   creativePage.settings = JSON.parse(JSON.stringify(d.workflow_settings || {}));
   creativePage.advancedFor = null;
+  creativePage.jokesSet = false;
   creativePage.lastLength = Number(d.duration_s) || 24;
   window.__grWordLimit = d.word_limit || 1000;
   window.__grSectionDefs = d.section_defs || [];
@@ -13474,6 +13509,7 @@ function cpCollect() {
   return {
     fields: {
       genre: q('#cp-genre').value.trim(),
+      jokes: q('#cp-jokes').checked,
       styles: [...root.querySelectorAll('#cp-looks textarea')].map(t => t.value.replace(/\s+/g, ' ').trim()).filter(Boolean),
       concept_directive: q('#cp-directive').value,
       duration_s,
@@ -13520,7 +13556,7 @@ function cpSetSetting(key, value) {
 function cpChanges(now, was) {
   const f = now.fields, g = was.fields;
   const pairs = [
-    [f.genre, g.genre], [f.styles.join('\n'), g.styles.join('\n')],
+    [f.genre, g.genre], [f.jokes, g.jokes], [f.styles.join('\n'), g.styles.join('\n')],
     [f.concept_directive.trim(), g.concept_directive.trim()],
     [f.duration_s, g.duration_s], [f.resolution, g.resolution], [f.default_workflow_id, g.default_workflow_id],
     ...CP_WEIGHTS.map(([k]) => [now.guide_strengths[k], was.guide_strengths[k]]),
@@ -13550,6 +13586,11 @@ function updateCreativeState() {
   const root = document.getElementById('creative-editor-content');
   if (!root || !creativePage.saved || !document.getElementById('cp-save')) return;
   const d = creativePage.data;
+  // A project that never set the switch has it follow the genre being typed.
+  if (d.jokes_follow_genre && !creativePage.jokesSet) {
+    const genre = document.getElementById('cp-genre').value.toLowerCase();
+    document.getElementById('cp-jokes').checked = (d.funny_genres || []).some(w => genre.includes(w));
+  }
   const now = cpCollect();
   CP_WEIGHTS.forEach(([k]) => { document.getElementById(`cp-w-${k}-out`).textContent = now.guide_strengths[k].toFixed(2); });
   const wf = cpWorkflow(now.fields.default_workflow_id), wfNote = document.getElementById('cp-workflow-note');

@@ -149,6 +149,132 @@ class SignInTest(_Case):
         status = upload_dream.check_project_channel(self.folder, "chataimals")
         self.assertEqual((status["connected"], status["problem"]), (False, "expired"))
 
+    def borrowed(self, handle):
+        """This project's sign-in has expired; another project's works."""
+        self.state(refresh=RefreshError("invalid_grant"))
+        folder = upload_dream._secrets_base_dir() / "youtube"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "client_secret.json.enc").write_bytes(b"{}")
+        other = types.SimpleNamespace(to_json=lambda: "{}")
+        self.patch(upload_dream, "_find_reusable_credentials", lambda _c: other)
+        self.patch(upload_dream, "query_channel", lambda _c: {"channel_title": "T", "channel_handle": handle})
+        self.saved = []
+        self.patch(upload_dream.secret_store, "write_encrypted", lambda *a: self.saved.append(a))
+
+    def test_another_projects_sign_in_does_not_turn_the_light_green(self):
+        self.borrowed("@other")
+        self.assertEqual(upload_dream.sign_in_state(self.folder), "expired")
+        status = upload_dream.check_project_channel(self.folder, "@mine")
+        self.assertEqual((status["connected"], status["problem"], self.saved), (False, "expired", []))
+
+    def test_a_borrowed_sign_in_for_the_right_channel_is_kept(self):
+        self.borrowed("@Mine")
+        status = upload_dream.check_project_channel(self.folder, "mine")
+        self.assertEqual((status["connected"], status["matches"], len(self.saved)), (True, True, 1))
+
+    def test_an_upload_with_an_expired_sign_in_says_what_to_do(self):
+        self.state(refresh=RefreshError("invalid_grant"), valid=False)
+        with self.assertRaisesRegex(upload_dream.ChannelProblem, "for @mine has expired. Connect the channel again"):
+            upload_dream.get_authenticated_service(self.folder, "mine")
+
+    def test_an_upload_never_goes_to_another_channel(self):
+        self.state()
+        self.patch(upload_dream, "build", lambda *_a, **_k: "client")
+        self.patch(upload_dream, "query_channel", lambda _c: {"channel_title": "T", "channel_handle": "@other"})
+        with self.assertRaisesRegex(upload_dream.ChannelProblem, "is for @other, and this project needs @mine"):
+            upload_dream.get_authenticated_service(self.folder, "@mine")
+        self.assertEqual(upload_dream.get_authenticated_service(self.folder, "@Other"), "client")
+
+    def test_connecting_the_wrong_channel_keeps_the_old_sign_in(self):
+        self.borrowed("@other")
+        self.patch(upload_dream, "finish_redirect_flow", lambda *_a: types.SimpleNamespace(to_json=lambda: "{}"))
+        with self.assertRaises(upload_dream.ChannelProblem):
+            upload_dream.finish_project_channel_connect(None, "c", self.folder, "@mine")
+        self.assertEqual(self.saved, [])
+        upload_dream.finish_project_channel_connect(None, "c", self.folder, "@other")
+        self.assertEqual(len(self.saved), 1)
+
+
+@unittest.skipIf(upload_dream is None, "needs the google packages")
+class GoogleReturnsTest(_Case):
+    """Google comes back to the tool after Allow, where the key lets it."""
+    HERE = "https://dream.example/youtube-sign-in"
+
+    def test_which_keys_return_here(self):
+        back = upload_dream.return_address
+        web = {"web": {"redirect_uris": [self.HERE]}}
+        self.assertEqual(back(web, "https://dream.example"), self.HERE)
+        for origin in ("http://10.0.0.5:8420", None, "javascript:x"):
+            with self.assertRaisesRegex(upload_dream.ChannelProblem, "redirect URIs"):
+                back(web, origin)
+        self.assertEqual(back({"installed": {}}, "http://localhost:8424"), "http://localhost:8424/youtube-sign-in")
+        self.assertIsNone(back({"installed": {}}, "https://dream.example"))
+
+    def test_a_key_without_this_address_is_not_saved(self):
+        web = {"web": {"client_id": "a", "redirect_uris": ["https://other.example/x"]}}
+        with self.assertRaisesRegex(ValueError, self.HERE):
+            web_ui.h_youtube_client_secret_save({}, {"content": json.dumps(web), "origin": "https://dream.example"})
+        with self.assertRaisesRegex(ValueError, "not the file"):
+            web_ui.h_youtube_client_secret_save({}, {"content": "{}"})
+        self.assertFalse(web_ui._client_secret_enc_path().is_file())
+
+    def sign_in(self, answer):
+        folder = web_ui._client_secret_enc_path()
+        folder.parent.mkdir(parents=True, exist_ok=True)
+        folder.write_bytes(b"x")
+        self.patch(upload_dream.secret_store, "decrypt_text", lambda _b: json.dumps({"web": {
+            "client_id": "a", "client_secret": "b", "auth_uri": "https://g.example/a", "token_uri": "https://g.example/t",
+            "redirect_uris": [self.HERE]}}))
+        got = []
+        self.patch(upload_dream, "finish_project_channel_connect",
+                   lambda flow, code, _dir, handle: got.append((flow.redirect_uri, code)) or {"channel_title": "Mine"})
+        job = web_ui.h_youtube_project_channel_connect({}, {"project": "A", "origin": "https://dream.example"})["job_id"]
+        self.wait(lambda: web_ui.JOBS[job].get("auth_url"))
+        self.assertTrue(web_ui.JOBS[job]["auth_returns"])
+        state = [k for k, p in web_ui._PENDING_YT_OAUTH.items() if p["job_id"] == job][0]
+        page = web_ui._sign_in_page({"state": [state], **answer})
+        self.wait(lambda: web_ui.JOBS[job]["status"] in ("done", "failed"))
+        self.assertIn(f"'{job}'", page)
+        self.assertIn("has ended", web_ui._sign_in_page({"state": [state], **answer}))   # only once
+        return web_ui.JOBS[job], got
+
+    def wait(self, ready):
+        for _ in range(300):
+            if ready():
+                return
+            time.sleep(.01)
+        self.fail("waited too long")
+
+    def test_allow_is_enough(self):
+        job, got = self.sign_in({"code": ["c"]})
+        self.assertEqual((job["status"], got), ("done", [(self.HERE, "c")]))
+
+    def test_saying_no_ends_it(self):
+        job, got = self.sign_in({"error": ["access_denied"]})
+        self.assertEqual((job["status"], got), ("failed", []))
+        self.assertIn("not allowed", job["error"])
+
+    def test_an_answer_nobody_asked_for_is_refused(self):
+        page = web_ui._sign_in_page({"state": ["<b>x"], "code": ["c"]})
+        self.assertIn("Not connected", page)
+        self.assertNotIn("<b>x", page)
+
+
+class ConnectTwoTest(_Case):
+    def test_each_project_gets_its_own_sign_in(self):
+        started = []
+        self.patch(web_ui, "_run_job", lambda job, _f, folder, *a: started.append((job, folder.parent.parent.name, a[1])))
+        web_ui._YOUTUBE_AUTH_JOBS.clear()
+        self.addCleanup(web_ui._YOUTUBE_AUTH_JOBS.clear)
+        a, b, again = [web_ui.h_youtube_project_channel_connect({}, {"project": p})["job_id"] for p in ("A", "B", "A")]
+        self.assertNotEqual(a, b)
+        self.assertEqual(a, again)
+        for _ in range(100):
+            if len(started) == 2:
+                break
+            time.sleep(.01)
+        self.assertEqual(sorted(started), sorted([(a, "A", "A"), (b, "B", "B")]))
+
 
 class JobsEndTest(_Case):
     def job(self, fn):

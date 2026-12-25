@@ -387,6 +387,27 @@ class DeleteReplacedTest(Fixture):
 
 
 @unittest.skipIf(upload_dream is None, "needs the google packages")
+class ScheduledConflictTest(Fixture):
+    def test_a_scheduled_video_missing_from_the_channels_list_is_found(self):
+        ds.swap_numbers(5, 2)
+        frog = live(FROG_ID, f"Tale #2 {FROG}", 2)
+
+        def answer(value):
+            return types.SimpleNamespace(execute=lambda: value)
+        youtube = types.SimpleNamespace(videos=lambda: types.SimpleNamespace(
+            list=lambda part, id: answer({"items": [frog] if FROG_ID in id.split(",") else []})))
+        out = io.StringIO()
+        argv = ["upload_dream.py", "--project", PROJECT, "--number", "2", "--find-conflicts"]
+        import youtube_analytics
+        with mock.patch.object(sys, "argv", argv), contextlib.redirect_stdout(out), self.assertRaises(SystemExit), \
+                mock.patch.object(youtube_analytics, "list_all_channel_video_ids", lambda _y: []), \
+                mock.patch.object(upload_dream, "get_authenticated_service", lambda *a: youtube):
+            upload_dream.main()
+        found = json.loads(out.getvalue().splitlines()[-1])["conflicts"]
+        self.assertEqual([(c["id"], c["here"], c["new_date"]) for c in found], [(FROG_ID, 5, date(5))])
+
+
+@unittest.skipIf(upload_dream is None, "needs the google packages")
 class RenumberTest(Fixture):
     """upload_dream.py itself, with a stand-in for YouTube."""
 

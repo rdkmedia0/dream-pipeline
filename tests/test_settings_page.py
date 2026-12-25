@@ -68,7 +68,7 @@ def run_js(functions, consts, setup, expr):
 
 FORM_FUNCS = ["stQ", "stTip", "stLabel", "stSwitch", "stSeg", "stRow", "stHelpLink", "settingsFormHtml"]
 FORM_CONSTS = ["ST_TIPS", "ST_THEMES"]
-LOCAL = "const localStorage = { getItem: () => 'forest' };\n"
+LOCAL = "const localStorage = { getItem: () => 'forest' };\nconst location = { hostname: 'x.example', origin: 'https://x.example' };\n"
 
 
 @unittest.skipUnless(shutil.which("node"), "needs Node")

@@ -150,7 +150,34 @@ def _client_id_and_secret(client_config):
 _LOOPBACK_REDIRECT_URI = "http://localhost:8420/"
 
 
-def build_redirect_flow(client_config):
+# Where Google sends the browser back to when the tool itself can take the
+# answer. The page is served by web_ui.py.
+RETURN_PATH = "/youtube-sign-in"
+
+
+def return_address(client_config, origin):
+    """The tool's own address for Google to return to, or None when only the
+    pasted address works. origin is what the browser has the tool open at.
+
+    A "Web application" key returns to the addresses entered with it. A
+    "Desktop app" key returns to this computer only, on any port and path, so
+    that is enough when the tool is opened as localhost."""
+    from urllib.parse import urlsplit
+    parts = urlsplit(origin or "")
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        origin = ""
+    address = f"{parts.scheme}://{parts.netloc}{RETURN_PATH}" if origin else None
+    if client_config.get("web"):
+        if address not in (client_config["web"].get("redirect_uris") or []):
+            raise ChannelProblem(
+                f"The YouTube app file doesn't list this address. In Google Cloud, add "
+                f"{address or 'the address of this tool with ' + RETURN_PATH} to the key's authorized "
+                f"redirect URIs, then save the new file in Settings.")
+        return address
+    return address if address and parts.hostname in ("localhost", "127.0.0.1") else None
+
+
+def build_redirect_flow(client_config, redirect_uri=None):
     """A manual OAuth flow using a loopback redirect_uri nothing actually
     listens on (_LOOPBACK_REDIRECT_URI) -- lets the actual "click Allow"
     step happen in a human's browser on a DIFFERENT machine than this
@@ -170,8 +197,11 @@ def build_redirect_flow(client_config):
     Returns (flow, auth_url, state) -- caller shows auth_url to the
     human and later calls finish_redirect_flow(flow, code) once the
     pasted-back URL delivers the code (state pairs a submission back to
-    the right `flow` -- see web_ui.py's _PENDING_YT_OAUTH)."""
-    flow = Flow.from_client_config(client_config, SCOPES, redirect_uri=_LOOPBACK_REDIRECT_URI)
+    the right `flow` -- see web_ui.py's _PENDING_YT_OAUTH).
+
+    With a redirect_uri (see return_address) Google returns to the tool
+    itself, and nothing has to be copied."""
+    flow = Flow.from_client_config(client_config, SCOPES, redirect_uri=redirect_uri or _LOOPBACK_REDIRECT_URI)
     auth_url, state = flow.authorization_url(
         access_type="offline", include_granted_scopes="true", prompt="consent")
     return flow, auth_url, state
@@ -195,14 +225,16 @@ def finish_client_secret_authorization(flow, code):
     return creds, query_channel(creds)
 
 
-def finish_project_channel_connect(flow, code, youtube_dir):
+def finish_project_channel_connect(flow, code, youtube_dir, expected_channel_handle=None):
     """Step 2 of the redirect-based flow for the Upload tab's 'Connect
     channel' button -- always a fresh consent for THIS project specifically,
     persists the result as this project's own token.json.enc -- but
     completing a flow that build_redirect_flow() started instead of
-    blocking on run_local_server()."""
+    blocking on run_local_server(). A sign-in to another channel is
+    refused before anything is saved, so the one there was stays."""
     creds = finish_redirect_flow(flow, code)
     result = query_channel(creds)
+    _refuse_other_channel(result, expected_channel_handle)
     youtube_dir.mkdir(parents=True, exist_ok=True)
     secret_store.write_encrypted(youtube_dir / "token.json.enc", creds.to_json())
     return result
@@ -253,6 +285,23 @@ def _find_reusable_credentials(client_config):
     return None
 
 
+class ChannelProblem(RuntimeError):
+    """The sign-in can't be used for this project's channel. The message is
+    for the person: it names the channel and what to do."""
+
+
+def _at(handle):
+    return "@" + handle.strip().lstrip("@") if handle else "this project"
+
+
+def _refuse_other_channel(result, expected_handle):
+    actual = result.get("channel_handle")
+    if actual and expected_handle and not _handles_match(actual, expected_handle):
+        raise ChannelProblem(
+            f"That sign-in is for {_at(actual)}, and this project needs {_at(expected_handle)}. "
+            f"Connect again under Publish and choose {_at(expected_handle)}.")
+
+
 def _handles_match(a, b):
     if not a or not b:
         return False
@@ -275,11 +324,9 @@ def get_authenticated_service(youtube_dir, expected_channel_handle=None, return_
     # another project's token could get a project
     # with no token of its own permanently wired to a
     # different, wrong real channel with no error anywhere in the call
-    # chain. Whenever a token is newly ADOPTED here (reused from
-    # elsewhere, or freshly consented), it's verified with a real API
-    # call against expected_channel_handle before being trusted -- an
-    # already-established, already-verified token for THIS project
-    # isn't re-checked on every call, only at the moment of adoption.
+    # chain. So the channel behind the token is checked with a real API
+    # call against expected_channel_handle, this project's own token too:
+    # connecting did not use to check which channel had been picked.
     token_path = youtube_dir / "token.json.enc"
     client_secret_path = _secrets_base_dir() / "youtube" / "client_secret.json.enc"
     secret_store.migrate_plaintext_if_present(youtube_dir / "token.json", token_path)
@@ -293,7 +340,14 @@ def get_authenticated_service(youtube_dir, expected_channel_handle=None, return_
             json.loads(secret_store.decrypt_text(token_path.read_bytes())), SCOPES)
     if not creds or not creds.valid:
         if creds and creds.expired and creds.refresh_token:
-            creds.refresh(Request())
+            try:
+                creds.refresh(Request())
+            except RefreshError as e:
+                if getattr(e, "retryable", False):
+                    raise
+                raise ChannelProblem(
+                    f"The YouTube sign-in for {_at(expected_channel_handle)} has expired. "
+                    f"Connect the channel again under Publish, then try again.") from e
         else:
             if not client_secret_path.exists():
                 raise SystemExit(
@@ -315,19 +369,10 @@ def get_authenticated_service(youtube_dir, expected_channel_handle=None, return_
                       flush=True)
             newly_adopted = True
 
-    if newly_adopted and expected_channel_handle:
-        result = query_channel(creds)
-        actual_handle = result.get("channel_handle")
-        if actual_handle and not _handles_match(actual_handle, expected_channel_handle):
-            raise SystemExit(
-                f"[upload_dream] refusing to upload to the wrong channel: this session is "
-                f"authorized for {actual_handle!r} ({result['channel_title']}), but this "
-                f"project's upload_template.json expects {expected_channel_handle!r}. "
-                f"Connect THIS project's own channel from the Upload tab's 'Connect channel' "
-                f"button (opens a real consent screen -- sign into the correct Google account "
-                f"there), or fix channel_handle in the upload template if it's simply wrong.")
-        print(f"[upload_dream] verified: authorized for "
-              f"{result.get('channel_handle') or result['channel_title']}.", flush=True)
+    # Asked every time, for one quota unit (an upload costs 1600): nothing
+    # else stops a sign-in to another channel from getting this one's videos.
+    if expected_channel_handle:
+        _refuse_other_channel(query_channel(creds), expected_channel_handle)
 
     if newly_adopted:
         secret_store.write_encrypted(token_path, creds.to_json())
@@ -338,9 +383,11 @@ def get_authenticated_service(youtube_dir, expected_channel_handle=None, return_
 def _project_credentials(youtube_dir):
     """The credentials that reach this project's channel, without ever
     opening a browser: (credentials or None, whether they were borrowed from
-    another session, problem or None). problem is "not_connected" (nobody
-    signed in yet), "expired" (Google no longer accepts the sign-in, so a
-    human must connect again) or "unknown" (Google could not be asked).
+    another session, problem or None). problem is what is wrong with this
+    project's own sign-in: "not_connected" (nobody signed in yet), "expired"
+    (Google no longer accepts it, so a human must connect again) or "unknown"
+    (Google could not be asked). It is given with borrowed credentials too:
+    they may well be for another project's channel.
 
     Until December 2026 an expired sign-in read as "no channel connected
     yet", and the channel's numbers stood still for 66 days before anyone
@@ -374,7 +421,7 @@ def _project_credentials(youtube_dir):
         client_config = json.loads(secret_store.decrypt_text(client_secret_path.read_bytes()))
         creds = _find_reusable_credentials(client_config)
         if creds is not None:
-            return creds, True, None
+            return creds, True, problem
     return None, False, problem
 
 
@@ -388,7 +435,8 @@ _SIGN_IN_PROBLEMS = {
 def sign_in_state(youtube_dir):
     """"ok", "expired", "not_connected" or "unknown", for the light in the
     page's header. Costs no YouTube quota: it only asks Google to renew the
-    sign-in."""
+    sign-in. Another project's sign-in doesn't count: in December 2026 it
+    kept the light green while every upload here failed."""
     return _project_credentials(youtube_dir)[2] or "ok"
 
 
@@ -426,6 +474,9 @@ def check_project_channel(youtube_dir, expected_channel_handle):
 
     actual_handle = result.get("channel_handle")
     matches = _handles_match(actual_handle, expected_channel_handle) if expected_channel_handle else None
+    if newly_adopted and matches is False:
+        return {"connected": False, "expected_handle": expected_channel_handle,
+                "problem": problem, "error": _SIGN_IN_PROBLEMS[problem]}
     if newly_adopted and matches:
         secret_store.write_encrypted(token_path, creds.to_json())
     return {"connected": True, "channel_title": result["channel_title"],
@@ -941,9 +992,10 @@ def verify_upload(youtube, video_id, expected_body):
 
 
 def channel_videos(youtube, extra_ids=()):
-    """Every video on the signed-in channel as videos.list items, scheduled
-    ones included; about one quota unit per 25 videos. extra_ids are looked
-    up as well: the channel's own list can be late to show an upload."""
+    """The signed-in channel's videos as videos.list items; about one quota
+    unit per 25 videos. extra_ids are looked up as well, and are the only
+    way to get scheduled ones: the channel's own list leaves those out (116
+    of 141 videos on 25 December 2026)."""
     from youtube_analytics import list_all_channel_video_ids
     ids = list(dict.fromkeys([*list_all_channel_video_ids(youtube), *extra_ids]))
     items = []
@@ -1066,8 +1118,11 @@ def main():
     if args.find_conflicts:
         try:
             ds.resolve_project_globals(args.project)
-            old = [entry["replaced_youtube_id"]] if entry.get("replaced_youtube_id") else []
-            live = channel_videos(get_authenticated_service(youtube_dir, template.get("channel_handle")), old)
+            # Every video linked here is looked up by its id: the channel's
+            # own list has no scheduled ones. On 25 December 2026 that let two
+            # videos have the same date.
+            linked = [e[key] for e in index for key in ("youtube_video_id", "replaced_youtube_id") if e.get(key)]
+            live = channel_videos(get_authenticated_service(youtube_dir, template.get("channel_handle")), linked)
             found = ds.upload_conflicts([args.number], live, lambda n: compute_publish_at(n, template))
             print(json.dumps({"ok": True, "conflicts": found.get(args.number, [])}))
             sys.exit(0)

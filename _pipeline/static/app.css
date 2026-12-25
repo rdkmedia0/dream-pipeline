@@ -2095,6 +2095,7 @@ body.new-shell:not(.chat-open) .sidebar { display: none; }
 .pb-status-text { flex: 1 1 12rem; min-width: 0; display: inline-flex; align-items: center; gap: 8px; overflow-wrap: anywhere; }
 .pb-status > button { width: auto; min-height: 44px; padding: 0 16px; border-radius: 8px; font-size: 14px; }
 .pb-status-note { flex-basis: 100%; }
+.st-address { overflow-wrap: anywhere; user-select: all; }
 .pb-oauth { display: flex; flex-direction: column; gap: 8px; width: 100%; }
 .pb-oauth button { align-self: flex-start; width: auto; min-height: 44px; padding: 0 16px; }
 .pb-stack { display: flex; flex-direction: column; gap: 18px; }
@@ -2114,6 +2115,7 @@ body.new-shell:not(.chat-open) .sidebar { display: none; }
 .pb-next[hidden] { display: none; }
 .pb-switch-row { min-height: 44px; }
 .pb-switch-row .pb-switch[type="checkbox"] { margin-left: auto; }
+.cp-label-row .cp-switch[type="checkbox"] { margin-left: auto; }
 .pb-switch-label { display: inline-flex; align-items: center; gap: 10px; min-height: 44px; margin: 0; font-size: 14px; font-weight: 600; color: var(--muted-fg); cursor: pointer; }
 /* An on/off switch, from a checkbox, so it stays a form control to the
    keyboard and a screen reader. [type] outranks the plain checkbox rule. */
