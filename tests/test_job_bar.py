@@ -64,6 +64,17 @@ class PageTest(unittest.TestCase):
         self.assertIn("env(safe-area-inset-bottom, 0px) + var(--job-bars, 0px))", css)
         self.assertIn("body:has(.tl-pickbar) #job-bars {", css)
 
+    def test_a_running_bar_folds_into_a_disc(self):
+        """The user (25 December 2026): an arrow that collapses it into a floating rotating disc, a click expands it again."""
+        code = PAGE.replace("\r\n", "\n")
+        show = code[code.index("function showJobBar("):code.index("// Opens the page of the video a job bar is about.")]
+        # Folding must not also open the video, so it is looked at first.
+        self.assertLess(show.index("foldJobBars(true, bar.id); return;"), show.index("if (bar.goTo) openJobPage(bar);"))
+        self.assertLess(show.index("foldJobBars(false, bar.id); return;"), show.index("if (bar.goTo) openJobPage(bar);"))
+        # Only running work: how it ended is never hidden.
+        self.assertIn("if (st === 'running' && jobBarsFolded()) {", show)
+        self.assertIn("${st === 'running' ? '<button type=\"button\" class=\"job-bar-fold\"", show)
+
 
 if __name__ == "__main__":
     unittest.main()

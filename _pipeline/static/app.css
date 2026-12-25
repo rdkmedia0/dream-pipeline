@@ -1859,6 +1859,19 @@ body.new-shell:not(.chat-open) .sidebar { display: none; }
 .job-bar.is-failed .job-bar-icon { background: var(--danger); }
 .job-bar.is-partial, .job-bar.is-failed { border-color: color-mix(in srgb, var(--warning) 60%, var(--border)); }
 .job-bar-close { flex: none; min-height: 0; padding: 0 4px; border: 0; background: none; box-shadow: none; color: var(--muted-fg); font-size: 20px; line-height: 1; }
+/* Folded (v1.26.0): the arrow makes running work a small turning disc, a tap opens it again. */
+.job-bar .job-bar-fold { flex: none; display: grid; place-items: center; width: 44px; height: 44px; min-height: 0; margin: -12px -14px -8px -8px; padding: 0; border: 0; background: none; box-shadow: none; color: var(--muted-fg); transform: none; }
+.job-bar.is-folded { justify-self: end; padding: 0; border-radius: 50%; }
+.job-bar .job-bar-disc { position: relative; display: grid; place-items: center; width: 52px; height: 52px; min-height: 0; padding: 0; border: 0; border-radius: 50%; background: none; box-shadow: none; color: inherit; transform: none; }
+.job-bar-ring { position: absolute; inset: 3px; border-radius: 50%; border: 3px solid var(--border); border-top-color: var(--accent); animation: job-bar-turn 1.4s linear infinite; }
+.job-bar-num { font-size: 13px; font-weight: 700; font-variant-numeric: tabular-nums; }
+.job-bar .job-bar-fold:focus-visible, .job-bar .job-bar-disc:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+@media (hover: hover) and (pointer: fine) { .job-bar .job-bar-fold:hover { color: var(--fg); } .job-bar.is-folded:hover { border-color: var(--accent); } }
+@keyframes job-bar-turn { to { transform: rotate(360deg); } }
+/* Slower, not still: the turning is what says it is working. */
+@media (prefers-reduced-motion: reduce) { .job-bar-ring { animation-duration: 4s; } }
+/* Bottom right on a wide screen too, above a video page's button bar: at the top it would cover the buttons there. */
+@media (min-width: 901px) { #job-bars:has(.is-folded) { top: auto; bottom: 76px; } }
 @media (max-width: 900px) {
   #job-bars { top: auto; left: 12px; right: 12px; width: auto; bottom: calc(72px + env(safe-area-inset-bottom)); }
   /* Above the buttons for ticked videos, not over them. */
