@@ -134,5 +134,27 @@ class OnlyTheNewVideoTest(unittest.TestCase):
         self.assertIn("if (old) { loaded.delete(v.getAttribute('src')); v.replaceWith(old); }", code)
 
 
+class FullLogTest(unittest.TestCase):
+    """The user (25 December 2026): the Detailed log box had to be ticked before
+    anything went wrong. Now everything is recorded, and folded away."""
+    def test_there_is_no_box_and_nothing_asks_for_it(self):
+        self.assertNotIn("manage-verbose", PAGE)
+        self.assertNotIn("Detailed log", PAGE)
+
+    def test_a_render_records_its_command_and_script(self):
+        with mock.patch.object(web_ui, "_start_job", return_value="j") as start, \
+                mock.patch.object(web_ui, "_project_from_body", return_value="P"), \
+                mock.patch.object(web_ui.ds, "parse_number_spec", return_value=[1]), \
+                mock.patch.object(web_ui.ds, "compute_status", return_value={"specced": [1], "rendered": [1]}):
+            web_ui.h_generate_or_rework({}, {"project": "P", "numbers": "1"}, "rework")
+        self.assertIs(start.call_args.kwargs["verbose"], True)
+
+    def test_a_save_says_how_it_went_and_folds_the_log(self):
+        code = PAGE.replace("\r\n", "\n")
+        part = code[code.index("function saveResultsHtml("):code.index("function logHtml(")]
+        self.assertIn("renderFailureCallout(", part)
+        self.assertIn("logHtml('own', 'Log', log)", part)
+
+
 if __name__ == "__main__":
     unittest.main()

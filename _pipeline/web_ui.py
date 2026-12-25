@@ -402,7 +402,7 @@ def _run_feedback_queue():
         job_id = uuid.uuid4().hex[:12]
         _start_job(item["project"], "feedback-rework", [item["number"]],
                    ds.with_vram_guard, ds.do_rework, [item["number"]],
-                   randomize_seeds=False, type_arg=None, verbose=False, job_id=job_id,
+                   randomize_seeds=False, type_arg=None, verbose=True, job_id=job_id,
                    cancel_check=lambda j=job_id: JOBS.get(j, {}).get("cancelled", False))
         while True:
             with JOBS_LOCK:
@@ -1121,7 +1121,7 @@ def h_chat_confirm_action(qs, body):
         cancel_check = lambda: JOBS.get(job_id, {}).get("cancelled", False)
         job_id = _start_job(project, "rework", [number], ds.with_vram_guard,
                              ds.do_rework, [number], randomize_seeds=False, type_arg=None,
-                             verbose=False, cancel_check=cancel_check, job_id=job_id)
+                             verbose=True, cancel_check=cancel_check, job_id=job_id)
         return {"ok": True, "message": f"Render started for #{number} (job {job_id}).", "job_id": job_id}
     raise ValueError(f"unknown pending action type: {action}")
 
@@ -1321,7 +1321,6 @@ def h_generate_or_rework(qs, body, is_rework):
         return {"job_id": None}
     type_choice = (body.get("type") or "keep").strip().lower()
     type_arg = None if type_choice in ("keep", "default", "") else type_choice
-    verbose = bool(body.get("verbose"))
 
     # Pre-generated (rather than letting _start_job mint one) so this
     # closure can be handed to do_generate/do_rework as their
@@ -1334,12 +1333,12 @@ def h_generate_or_rework(qs, body, is_rework):
     if is_rework:
         job_id = _start_job(project, kind, numbers, ds.with_vram_guard,
                              ds.do_rework, numbers, randomize_seeds=bool(body.get("new_seed")), type_arg=type_arg,
-                             verbose=verbose, cancel_check=cancel_check, job_id=job_id,
+                             verbose=True, cancel_check=cancel_check, job_id=job_id,
                              # Absent = nobody was asked, see ds.wants_reserve.
                              keep_reserve=bool(body["keep_reserve"]) if "keep_reserve" in body else None)
     else:
         job_id = _start_job(project, kind, numbers, ds.with_vram_guard,
-                             ds.do_generate, numbers, type_arg, verbose=verbose,
+                             ds.do_generate, numbers, type_arg, verbose=True,
                              cancel_check=cancel_check, job_id=job_id)
     return {"job_id": job_id}
 
@@ -1618,10 +1617,8 @@ def _capture(fn, *args, **kwargs):
         return True, log.getvalue()
     except SystemExit as e:
         # Returning str(e) alone would discard everything already printed
-        # to `log` (e.g. verbose's per-attempt raw model responses) -- the
-        # browser's Verbose checkbox would appear to do nothing on failure
-        # because the very output it asked for was captured then thrown
-        # away right before the response was built.
+        # to `log`, such as what the AI answered on each attempt: just what
+        # is needed when it failed.
         captured = log.getvalue()
         return False, (captured + str(e)) if captured else str(e)
     finally:
@@ -1656,7 +1653,7 @@ def h_spec_row_save(qs, body):
     return {"ok": ok, "log": log}
 
 
-def _write_scripts_job(job_id, rows, verbose):
+def _write_scripts_job(job_id, rows):
     """Writes several Tales' scripts one after another, as Auto-generate
     does row by row, but on the server: it keeps going when the page is
     closed or the phone sleeps, and the page can show how far it is and
@@ -1677,9 +1674,9 @@ def _write_scripts_job(job_id, rows, verbose):
             workflow, workflow_id = _workflow_of(row, ds.project_default_choice())
             if row.get("spec", True):
                 ds.write_row_spec(number, workflow, row.get("fields") or {},
-                                  (row.get("note") or "").strip() or None, verbose=verbose, workflow_id=workflow_id)
+                                  (row.get("note") or "").strip() or None, verbose=True, workflow_id=workflow_id)
             if row.get("keyframes"):
-                ds.write_row_keyframes(number, workflow, row.get("kf_fields") or {}, verbose=verbose,
+                ds.write_row_keyframes(number, workflow, row.get("kf_fields") or {}, verbose=True,
                                        keep_pictures=row.get("keep_pictures") or (), workflow_id=workflow_id)
         except (Exception, SystemExit) as e:
             error = str(e).replace("[dream_step] ", "").strip() or type(e).__name__
@@ -1713,8 +1710,7 @@ def h_write_scripts(qs, body):
     if busy:
         raise ValueError(f"#{', '.join(map(str, busy))} {'is' if len(busy) == 1 else 'are'} already being written.")
     job_id = uuid.uuid4().hex[:12]
-    _start_job(project, "write", numbers, _write_scripts_job, job_id, rows, bool(body.get("verbose")),
-               job_id=job_id)
+    _start_job(project, "write", numbers, _write_scripts_job, job_id, rows, job_id=job_id)
     return {"ok": True, "job_id": job_id, "numbers": numbers}
 
 
@@ -10007,9 +10003,6 @@ function renderManageTable() {
       <p id="tp-yt-offline" class="muted text-sm m-0" hidden>Reconnect YouTube to change the video there.</p>
       <button id="manage-clear-btn" class="btn-danger" onclick="runManageClearContent()">Clear script</button>
       <span class="mf-help" title="Deletes the script. The idea stays.">?</span>
-      <label class="w-auto gap-3 ml-auto row" title="Shows every step in the results.">
-        <input type="checkbox" id="manage-verbose" class="w-auto">Detailed log
-      </label>
     </div>
     <div id="manage-results"></div>`;
   updateManagePrimaryButton();
@@ -11163,7 +11156,7 @@ if (state.manageRowSnapshots === undefined) state.manageRowSnapshots = {};
 // every caller can fold it into its own results display.
 // keepPictures: the slots whose picture stays although its words changed
 // (askAboutPictures; every caller asks first).
-async function saveManageRowContent(row, tr, verbose, keepPictures = []) {
+async function saveManageRowContent(row, tr, keepPictures = []) {
   const results = [];
   const current = readManageRow(tr);
   if (specNeedsSave(row, current) || kfNeedsSave(row, current)) {
@@ -11175,10 +11168,10 @@ async function saveManageRowContent(row, tr, verbose, keepPictures = []) {
     try {
       const r = await api('POST', '/api/manage/spec', {
         project: state.project, number: current.number, type: current.type, workflow_id: current.workflow_id,
-        fields: current.fields, note: current.note, verbose,
+        fields: current.fields, note: current.note, verbose: true,
       });
-      results.push(`#${current.number} spec: ${r.ok ? (r.log || 'done') : 'FAILED - ' + r.log}`);
-    } catch (e) { results.push(`#${current.number} spec: ERROR - ${e.message}`); }
+      results.push({ ok: r.ok, what: `#${current.number} script`, log: r.log || '' });
+    } catch (e) { results.push({ ok: false, what: `#${current.number} script`, log: e.message }); }
   }
   if (current.type !== 't2v') {
     // kfNeedsSave: text actually changed from what's on disk, OR a slot
@@ -11187,10 +11180,10 @@ async function saveManageRowContent(row, tr, verbose, keepPictures = []) {
       try {
         const r = await api('POST', '/api/manage/keyframes', {
           project: state.project, number: current.number, type: current.type, workflow_id: current.workflow_id,
-          fields: current.kfFields, verbose, keep_pictures: keepPictures,
+          fields: current.kfFields, verbose: true, keep_pictures: keepPictures,
         });
-        results.push(`#${current.number} keyframes: ${r.ok ? (r.log || 'done') : 'FAILED - ' + r.log}`);
-      } catch (e) { results.push(`#${current.number} keyframes: ERROR - ${e.message}`); }
+        results.push({ ok: r.ok, what: `#${current.number} pictures`, log: r.log || '' });
+      } catch (e) { results.push({ ok: false, what: `#${current.number} pictures`, log: e.message }); }
     }
   }
   return results;
@@ -11323,7 +11316,6 @@ async function runManageSave(selected) {
   const keep = await askAboutPictures(selected);
   if (!keep) return;
   const btn = document.getElementById('manage-run-video-btn');
-  const verbose = document.getElementById('manage-verbose').checked;
   // Several rows: one job on the server, followed by the status bar
   // (trackWriteJob), so it keeps going if the page closes and shows how
   // far it is. One row stays a plain request, as before.
@@ -11343,7 +11335,7 @@ async function runManageSave(selected) {
       return;
     }
     try {
-      const job = await api('POST', '/api/manage/write-scripts', { project: state.project, rows, verbose });
+      const job = await api('POST', '/api/manage/write-scripts', { project: state.project, rows });
       trackWriteJob(job.job_id, job.numbers, state.project);
     } catch (e) {
       showJobBar({ state: 'failed', title: 'Scripts not started', detail: e.message });
@@ -11359,7 +11351,7 @@ async function runManageSave(selected) {
   try {
     for (const row of selected) {
       const tr = document.querySelector(`tr[data-number="${row.number}"]`);
-      results.push(...await saveManageRowContent(row, tr, verbose, keep[row.number]));
+      results.push(...await saveManageRowContent(row, tr, keep[row.number]));
     }
   } finally {
     btn.disabled = false;
@@ -11372,8 +11364,7 @@ async function runManageSave(selected) {
   // AFTER that reload, not before, or the reload immediately wipes it.
   await loadManageTable();
   const resultsEl = document.getElementById('manage-results');
-  if (resultsEl) resultsEl.innerHTML =
-    `<div class="card"><pre>${esc(results.length ? results.join('\n\n') : 'Nothing changed -- no rows needed a save.')}</pre></div>`;
+  if (resultsEl) resultsEl.innerHTML = saveResultsHtml(results);
   state.status = await api('GET', `/api/status?project=${encodeURIComponent(state.project)}`);
 }
 
@@ -11855,7 +11846,7 @@ async function runManageVideoGen(selected) {
     for (const number of dirtyNumbers) {
       const row = selected.find(r => r.number === number);
       const tr = document.querySelector(`tr[data-number="${number}"]`);
-      try { await saveManageRowContent(row, tr, false, keep[number]); } catch (e) {
+      try { await saveManageRowContent(row, tr, keep[number]); } catch (e) {
         btn.disabled = false;
         btn.textContent = originalLabel;
         alert(`Saving #${number} failed, render was not started: ${e.message}`);
@@ -11867,13 +11858,12 @@ async function runManageVideoGen(selected) {
   document.getElementById('manage-results').innerHTML =
     `<div class="card"><span class="mf-spinner"></span><span class="badge">working</span> starting render(s)...</div>`;
   const numbersStr = numbers.join(',');
-  const verbose = document.getElementById('manage-verbose').checked;
   // New videos and re-renders are two jobs; each route takes the numbers
   // that are its own and answers without a job when there are none.
   const jobIds = [], refused = [];
   for (const [route, options] of [['generate', {}], ['rework', { new_seed: newSeed, keep_reserve: keepReserve }]]) {
     try {
-      const { job_id } = await api('POST', `/api/${route}`, { project: state.project, numbers: numbersStr, type: '', verbose, ...options });
+      const { job_id } = await api('POST', `/api/${route}`, { project: state.project, numbers: numbersStr, type: '', ...options });
       if (job_id) jobIds.push(job_id);
     } catch (e) { refused.push(e.message); }
   }
@@ -11958,6 +11948,25 @@ function renderFailureCallout(log, error) {
   </div>`;
 }
 
+// What a save did: the outcome, and the log folded under it. The log holds
+// everything sent to the AI and its answers, so it is there after a failure
+// without asking for it beforehand.
+function saveResultsHtml(results) {
+  if (!results.length) return '<div class="card">Nothing changed.</div>';
+  const failed = results.filter(r => !r.ok);
+  const log = results.map(r => r.log).filter(Boolean).join('\n\n');
+  return `<div class="card">
+    <div class="row"><span class="badge ${failed.length ? 'badge-danger' : 'badge-ok'}">${failed.length ? 'failed' : 'done'}</span>
+      <span class="muted">${esc((failed.length ? failed : results).map(r => r.what).join(', '))}</span></div>
+    ${failed.length ? renderFailureCallout(failed.map(r => r.log).join('\n'), 'See log above') : ''}
+    ${logHtml('own', 'Log', log)}
+  </div>`;
+}
+
+function logHtml(which, name, text, open = false) {
+  return text ? `<details class="mf-log mf-log-${which}"${open ? ' open' : ''}><summary>${name}</summary><pre>${esc(text)}</pre></details>` : '';
+}
+
 // Scrolls a manage-table row into view and briefly highlights it -- the
 // generic fallback action every failure callout can offer even when
 // there's no one-click fix, since "go look here" is still real help.
@@ -11982,14 +11991,12 @@ async function generateKeyframesForRow(number) {
   tr.scrollIntoView({behavior: 'smooth', block: 'center'});
   const row = state.manageRows.find(r => r.number === number);
   if (!row) return;
-  const verbose = document.getElementById('manage-verbose')?.checked;
   const keep = await askAboutPictures([row]);
   if (!keep) return;
-  const results = await saveManageRowContent(row, tr, verbose, keep[number]);
+  const results = await saveManageRowContent(row, tr, keep[number]);
   await loadManageTable();
   const resultsEl = document.getElementById('manage-results');
-  if (resultsEl) resultsEl.innerHTML =
-    `<div class="card"><pre>${esc(results.length ? results.join('\n\n') : 'Nothing changed.')}</pre></div>`;
+  if (resultsEl) resultsEl.innerHTML = saveResultsHtml(results);
 }
 
 // One combined card/log instead of one per job (generate + rework are
@@ -12092,14 +12099,11 @@ async function pollManageJobs(jobIds, btn, originalLabel) {
   const statusBadgeClass = overallStatus === 'done' ? 'badge-ok'
     : overallStatus === 'failed' ? 'badge-danger' : 'badge-warn';
   const failureCallout = overallStatus === 'failed' ? renderFailureCallout(combinedLog, combinedError) : '';
-  // The raw log is for Detailed log; otherwise it sits closed under "Log".
   const resultsEl = document.getElementById('manage-results');
-  const pre = `<pre>${esc(combinedLog)}${combinedError ? '\n\nERROR:\n' + esc(combinedError) : ''}</pre>`;
   const isOpen = cls => !!(resultsEl && resultsEl.querySelector(`details.${cls}[open]`));
   const comfyLog = [...new Set(jobs.map(j => j.comfy_log).filter(Boolean))].join('\n');
-  const logBlock = (document.getElementById('manage-verbose')?.checked ? pre
-    : `<details class="mf-log mf-log-own"${isOpen('mf-log-own') ? ' open' : ''}><summary>Log</summary>${pre}</details>`)
-    + (comfyLog ? `<details class="mf-log mf-log-comfy"${isOpen('mf-log-comfy') ? ' open' : ''}><summary>ComfyUI log</summary><pre>${esc(comfyLog)}</pre></details>` : '');
+  const logBlock = logHtml('own', 'Log', combinedLog + (combinedError ? `\n\nERROR:\n${combinedError}` : ''), isOpen('mf-log-own'))
+    + logHtml('comfy', 'ComfyUI log', comfyLog, isOpen('mf-log-comfy'));
   const html = `<div class="card">
     <div class="row">${spinner}<span class="badge ${statusBadgeClass}">${esc(overallStatus)}</span>${waiting || comfy ? `<span class="muted">${esc(waiting || comfy)}</span>` : ''}${elapsedText ? `<span class="muted">${esc(elapsedText)}</span>` : ''}</div>
     ${progressBar}
