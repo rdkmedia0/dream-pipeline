@@ -76,5 +76,63 @@ class PageTest(unittest.TestCase):
         self.assertIn("${st === 'running' ? '<button type=\"button\" class=\"job-bar-fold\"", show)
 
 
+class ConsoleTest(unittest.TestCase):
+    """The user (25 December 2026): "should we not be intercepting the same console log from comfyui"."""
+    def job(self):
+        return {"status": "running", "log": [], "comfy_since": "2026-12-25T10:00:00", "comfy_read": 0, "comfy_raw": ""}
+
+    def test_only_what_came_since_the_job_started(self):
+        entries = [{"t": "2026-12-25T10:00:00", "m": "the render before\n"}, {"t": "2026-12-25T10:00:05", "m": "Prompt "}]
+        with mock.patch.dict(web_ui.JOBS, {"j": self.job()}), \
+                mock.patch.object(web_ui, "_comfy_log_entries", side_effect=lambda: list(entries)):
+            web_ui._update_comfy_log("j", final=True)
+            entries.append({"t": "2026-12-25T10:00:06", "m": "executed\n"})
+            web_ui._update_comfy_log("j")               # too soon after the last look
+            self.assertEqual(web_ui.JOBS["j"]["comfy_raw"], "Prompt ")
+            web_ui._update_comfy_log("j", final=True)
+            web_ui._update_comfy_log("j", final=True)   # nothing twice
+            self.assertEqual(web_ui.JOBS["j"]["comfy_raw"], "Prompt executed\n")
+
+    def test_the_job_shows_it_and_nothing_internal(self):
+        job = {**self.job(), "comfy_raw": "loading\n", "project": None, "kind": "generate", "numbers": [1], "started_at": None}
+        with mock.patch.dict(web_ui.JOBS, {"j": job}), mock.patch.object(web_ui, "_comfyui_progress", return_value={}), \
+                mock.patch.object(web_ui, "_comfy_log_entries", return_value=[]):
+            out = web_ui.h_job({}, None, "j")
+        self.assertEqual(out["comfy_log"], "loading")
+        self.assertFalse([k for k in out if k.startswith("comfy_") and k != "comfy_log"])
+
+    def test_a_comfyui_without_it_is_no_error(self):
+        with mock.patch.object(web_ui.urllib.request, "urlopen", side_effect=OSError("404")):
+            self.assertEqual(web_ui._comfy_log_entries(), [])
+
+    def test_a_progress_bar_is_one_line(self):
+        self.assertEqual(web_ui._console_text("a\r\n\x1b[32m 33%|#\x1b[0m\r 66%|##\r100%|###\nb\n"), "a\n100%|###\nb")
+
+    def test_the_node_that_runs_is_named(self):
+        queue = {"queue_running": [[0, "id", {"5:1": {"class_type": "VAEDecodeTiled", "_meta": {"title": "Decode"}}}]]}
+        reply = mock.MagicMock()
+        reply.__enter__.return_value.read.return_value = json.dumps(queue).encode()
+        with mock.patch.object(web_ui.urllib.request, "urlopen", return_value=reply), \
+                mock.patch.dict(web_ui._COMFYUI_LAST_PROGRESS, {"percent": None, "node": "5:1"}):
+            out = web_ui._comfyui_progress()
+        self.assertEqual(out["node"], "Decode")
+        self.assertNotIn("percent", out)
+
+
+class OnlyTheNewVideoTest(unittest.TestCase):
+    def test_a_finished_render_leaves_the_rest_alone(self):
+        """The user (25 December 2026): "We only need to refresh the one new generated video not the whole page."""
+        code = PAGE.replace("\r\n", "\n")
+        follow = code[code.index("async function followRenderJobs("):code.index("function setRenderBusy(")]
+        self.assertIn("await renderLanded(", follow)
+        self.assertNotIn("reloadTalesRows", follow)
+        # Declared inside the loop, the jobs were gone by the time it refreshed.
+        self.assertLess(follow.index("let jobs;"), follow.index("for (;;)"))
+        end = code[code.index("async function pollManageJobs("):code.index("function applyResultsHtmlFollowingLogTail(")]
+        self.assertIn("await renderLanded(", end)
+        self.assertIn("await loadManageTable({ quiet: true });", end)
+        self.assertIn("if (old) { loaded.delete(v.getAttribute('src')); v.replaceWith(old); }", code)
+
+
 if __name__ == "__main__":
     unittest.main()

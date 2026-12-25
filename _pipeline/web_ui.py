@@ -316,10 +316,15 @@ def _run_job(job_id, fn, *args, **kwargs):
         # gap instead of misleadingly stale numbers.
         with _COMFYUI_PROGRESS_LOCK:
             _COMFYUI_LAST_PROGRESS.update(
-                {"percent": None, "step": None, "total_steps": None, "updated_at": 0.0})
+                {"percent": None, "step": None, "total_steps": None, "node": None, "updated_at": 0.0})
+    if kind in ("generate", "rework", "feedback-rework"):
+        before = _comfy_log_entries()
+        with JOBS_LOCK:
+            JOBS[job_id].update(comfy_since=before[-1]["t"] if before else "", comfy_read=time.time(), comfy_raw="")
     _STDOUT_ROUTER.set_target(_LiveLog(job_id))
     try:
         result = fn(*args, **kwargs)
+        _update_comfy_log(job_id, final=True)
         with JOBS_LOCK:
             # A cancelled batch returns normally, like a finished one. The
             # "cancelled" flag is set by h_cancel_job BEFORE it stops
@@ -336,6 +341,7 @@ def _run_job(job_id, fn, *args, **kwargs):
         # SystemExit too: it is how dream_step refuses things, and a job
         # that ended with one stayed "running" forever.
         why = str(e)
+        _update_comfy_log(job_id, final=True)
         if not isinstance(e, (SystemExit, RuntimeError, ValueError)):
             traceback.print_exc(file=sys.stdout)  # a fault in the tool: the log says where
             why = f"{type(e).__name__}: {e}"
@@ -583,7 +589,7 @@ def h_cancel_job(qs, body, job_id):
     return {"ok": True}
 
 
-_COMFYUI_LAST_PROGRESS = {"percent": None, "step": None, "total_steps": None, "updated_at": 0.0}
+_COMFYUI_LAST_PROGRESS = {"percent": None, "step": None, "total_steps": None, "node": None, "updated_at": 0.0}
 _COMFYUI_PROGRESS_LOCK = threading.Lock()
 
 
@@ -639,14 +645,17 @@ def _comfyui_progress_listener():
                             # has this taken so far," monotonically, without needing to
                             # fake a percentage.
                             nodes = data.get("data", {}).get("nodes", {})
-                            running = [n for n in nodes.values() if n.get("state") == "running"]
+                            running = [{"id": i, **n} for i, n in nodes.items() if n.get("state") == "running"]
                             with _COMFYUI_PROGRESS_LOCK:
                                 if running:
                                     node = max(running, key=lambda n: n.get("value") or 0)
                                     step, total = node.get("value") or 0, node.get("max") or 0
+                                    # One step only (loading a model, turning the frames
+                                    # into a video) is no progress to show: 0% for minutes
+                                    # looked stuck. Its name says what it is at.
                                     _COMFYUI_LAST_PROGRESS.update({
-                                        "percent": int(step / total * 100) if total else 0,
-                                        "step": step, "total_steps": total,
+                                        "percent": int(step / total * 100) if total > 1 else None,
+                                        "step": step, "total_steps": total, "node": node["id"],
                                         "updated_at": time.time(),
                                     })
                                 # else: a genuine brief gap between nodes (nothing
@@ -714,7 +723,55 @@ def _comfyui_progress():
             result["percent"] = progress["percent"]
             result["step"] = progress["step"]
             result["total_steps"] = progress["total_steps"]
+        # What the workflow itself calls the node that is running.
+        try:
+            node = data["queue_running"][0][2].get(progress["node"]) or {}
+            result["node"] = (node.get("_meta") or {}).get("title") or node.get("class_type")
+        except (LookupError, TypeError, AttributeError):    # between two nodes, or another ComfyUI
+            pass
     return result
+
+
+# ComfyUI's own console, beside ours: it says which models load, how fast a
+# step is and, when a render hangs, where. /internal/logs/raw is what its own
+# log panel reads. It is not a promised address, so a ComfyUI without it
+# just shows no second log.
+_COMFY_LOG_LINES = 400
+_COMFY_LOG_EVERY_S = 3
+
+
+def _comfy_log_entries():
+    """ComfyUI's last console output, oldest first: [{"t": time, "m": text}]."""
+    try:
+        with urllib.request.urlopen(f"{ds.load_config()['comfyui_url']}/internal/logs/raw", timeout=5) as resp:
+            entries = json.loads(resp.read().decode("utf-8"))["entries"]
+        return [e for e in entries if isinstance(e.get("t"), str) and isinstance(e.get("m"), str)]
+    except Exception:
+        return []
+
+
+def _console_text(text):
+    """Console output as it reads on screen: a progress bar writes itself
+    over and over on one line, and only its last state counts."""
+    text = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", text).replace("\r\n", "\n")
+    lines = [next((part for part in reversed(line.split("\r")) if part.strip()), "") for line in text.split("\n")]
+    return "\n".join(lines[-_COMFY_LOG_LINES:]).strip("\n")
+
+
+def _update_comfy_log(job_id, final=False):
+    """Adds what ComfyUI wrote since the last look to the job. Told apart by
+    ComfyUI's own times: its clock need not agree with ours."""
+    with JOBS_LOCK:
+        job = JOBS.get(job_id)
+        if not job or "comfy_since" not in job or not final and time.time() - job["comfy_read"] < _COMFY_LOG_EVERY_S:
+            return
+        job["comfy_read"] = time.time()
+    entries = _comfy_log_entries()
+    with JOBS_LOCK:
+        new = [e for e in entries if e["t"] > job["comfy_since"]]
+        if new:
+            job["comfy_since"] = new[-1]["t"]
+            job["comfy_raw"] = (job["comfy_raw"] + "".join(e["m"] for e in new))[-200_000:]
 
 
 # ---------------------------------------------------------------------------
@@ -2831,8 +2888,11 @@ def h_job(qs, body, job_id):
         job = JOBS.get(job_id)
     if job is None:
         raise ValueError("unknown job id")
-    result = dict(job)
+    if job["status"] == "running":
+        _update_comfy_log(job_id)
+    result = {k: v for k, v in job.items() if not k.startswith("comfy_")}
     result["log"] = "\n".join(job["log"])
+    result["comfy_log"] = _console_text(job.get("comfy_raw") or "")
     if job.get("started_at") is not None:
         result["elapsed_s"] = int(time.time() - job["started_at"])
     result.update(_comfyui_progress())
@@ -7814,6 +7874,7 @@ function renderTalesList() {
       <span class="tl-need-text"><strong>Set up from the channel</strong><span class="muted">Brings in its videos and numbers and suggests the settings, to make new videos here.</span></span>
       <button type="button" class="btn-primary" data-tl-setup>Set up</button>
     </div>` : '';
+  const loaded = new Map([...body.querySelectorAll('video.tl-thumb')].map(v => [v.getAttribute('src'), v]));
   body.innerHTML = `${needHtml}${importHtml}
     <div class="tl-section-row"><h3 class="tl-section">${managing ? 'On YouTube' : t.filter === 'todo' ? 'The plan' : esc((TALE_FILTERS.find(f => f[0] === t.filter) || [, ''])[1])}</h3>${pickBtn || planNote}</div>${fillNote}
     ${t.ideaNote ? `<p class="tl-fill-note muted" role="status">${esc(t.ideaNote)}</p>` : ''}
@@ -7848,6 +7909,12 @@ function renderTalesList() {
       ${ideasCardHtml()}
       <button type="button" onclick="openConceptListModal()">Edit the concept list</button>
     </details>`;
+  // A picture already loaded moves over to the new list: drawn afresh, every
+  // one went blank for a moment whenever one video changed.
+  body.querySelectorAll('video.tl-thumb').forEach(v => {
+    const old = loaded.get(v.getAttribute('src'));
+    if (old) { loaded.delete(v.getAttribute('src')); v.replaceWith(old); }
+  });
 }
 
 app.addEventListener('input', (ev) => {
@@ -8468,6 +8535,28 @@ async function refreshTales() {
   renderTalesList();
   const row = state.tales.open && state.tales.rows.find(r => r.number === state.tales.open);
   if (row) { refreshTaleHead(row); refreshTaleVideo(row); }
+}
+
+// After a render: only the videos it made are fetched and drawn again. The
+// rest of the list, the player and the editor stay as they are.
+async function renderLanded(numbers, project) {
+  const t = state.tales;
+  if (!t || !t.rows || !numbers.length || project !== state.project || state.view !== 'tales' || !document.getElementById('tales')) return;
+  const made = () => { const v = taleVideo(t.open); return v ? `${v.location}/${v.video_file}/${v.rendered_at}` : ''; };
+  const before = made();
+  const res = takeWorkflows(await api('GET', `/api/manage-rows?project=${encodeURIComponent(project)}&numbers=${numbers.join(',')}`));
+  if (state.tales !== t || project !== state.project) return;
+  await reloadVideos();
+  for (const fresh of res.rows || []) {
+    const i = t.rows.findIndex(r => r.number === fresh.number);
+    if (i >= 0) t.rows[i] = fresh;
+  }
+  if (isPlayerFull(document.getElementById('player-fs-wrap'))) return;   // caught up on leaving it
+  renderTalesList();
+  const row = numbers.includes(t.open) && t.rows.find(r => r.number === t.open);
+  if (!row) return;
+  refreshTaleHead(row);
+  if (made() !== before) refreshTaleVideo(row);
 }
 
 // Prev/Next in full screen may have moved on to another Tale: on leaving
@@ -9438,7 +9527,7 @@ async function reloadTalesRows() {
 // choice in localStorage -- so switching tabs, reloading the page, or
 // restarting the server doesn't drop back to an empty Manage tab every
 // time, same as the last-selected-project persistence.
-async function loadManageTable() {
+async function loadManageTable({ quiet = false } = {}) {
   // On a Tale's page there is no numbers box: the editor holds that Tale.
   const numbersInput = document.getElementById('manage-numbers');
   const taleMode = !numbersInput && state.view === 'tales' && !!(state.tales && state.tales.open);
@@ -9460,7 +9549,7 @@ async function loadManageTable() {
   // undoes that clamp; a no-op on the very first load, since scrollY is
   // already 0 then.
   const scrollY = window.scrollY;
-  wrap.innerHTML = '<div class="muted">loading...</div>';
+  if (!quiet) wrap.innerHTML = '<div class="muted">loading...</div>';
   try {
     // Checked once, cached -- whether a Gemini key is saved and on. Not
     // re-checked on every table reload; Settings' own Save/Remove
@@ -11447,7 +11536,7 @@ function renderBarFrom(jobs) {
     const time = el ? `, ${Math.floor(el.elapsed_s / 60)}:${String(el.elapsed_s % 60).padStart(2, '0')}` : '';
     const pj = jobs.find(j => j.comfyui === 'rendering' && j.percent !== undefined && j.percent !== null);
     const step = active.some(j => j.stage === 'waiting for ComfyUI') ? 'Waiting for the video server. '
-      : pj ? `This stage ${pj.percent}% done. ` : active.every(j => j.status === 'queued') ? 'Queued. ' : 'Starting. ';
+      : pj ? `This stage ${pj.percent}% done. ` : jobs.some(j => j.node) ? 'Rendering. ' : active.every(j => j.status === 'queued') ? 'Queued. ' : 'Starting. ';
     showJobBar({ id: 'render-bar', state: 'running', title: `Rendering ${cur !== undefined ? `#${cur}` : which}${time}`,
       about: [subject.title, subject.workflow], goTo, detail: `${step}You can leave this page.` });
   } else if (failed.some(j => j.error === 'Cancelled by user')) {
@@ -11465,15 +11554,15 @@ const followedRenders = new Set();
 async function followRenderJobs(ids) {
   if (ids.every(id => followedRenders.has(id))) return;
   ids.forEach(id => followedRenders.add(id));
+  let jobs;
   for (;;) {
-    let jobs;
     try { jobs = await Promise.all(ids.map(id => api('GET', `/api/job/${id}`))); }
     catch (e) { await new Promise(r => setTimeout(r, 4000)); continue; }
     renderBarFrom(jobs);
     if (!jobs.some(j => j.status === 'queued' || j.status === 'running')) break;
     await new Promise(r => setTimeout(r, 3000));
   }
-  if (state.view === 'tales') { try { await reloadTalesRows(); } catch (e) { /* the next load shows it */ } }
+  try { await renderLanded(jobs.flatMap(j => j.numbers || []), (jobs[0] || {}).project); } catch (e) { /* the next load shows it */ }
 }
 
 // While a render runs, the buttons that would start another one or wipe
@@ -11955,8 +12044,8 @@ async function pollManageJobs(jobIds, btn, originalLabel) {
   // it resetting per stage (same as ComfyUI's own display does) isn't
   // mistaken for the render restarting -- elapsedText below is what
   // actually answers "how far in am I," monotonically.
-  // j.stage: which GRAPH is actually queued right now (t2i for a
-  // reference-image sub-stage, or the workflow name for the main video) --
+  // j.stage: which GRAPH is actually queued right now (drawing a picture,
+  // or making the video, with the workflow's name) --
   // see _LiveLog.write()'s "[generate_dream] stage: ..." parsing. Pulled
   // out to ONE shared value (not embedded per-job before the dedup below)
   // -- "Render video" dispatches both a generate AND a rework job for the
@@ -11965,7 +12054,6 @@ async function pollManageJobs(jobIds, btn, originalLabel) {
   // identical comfy strings differ by just this, so the same status
   // printed twice instead of deduping into one line.
   const stage = jobs.map(j => j.stage).find(Boolean);
-  const stageText = stage ? ` [${stage}]` : '';
   // current_number: which Tale in a multi-number batch is actually being
   // worked on right now (see _LiveLog.write()'s "[dream_step] rendering
   // #N via render_dream.py" parsing) -- j.numbers is the whole batch and
@@ -11975,9 +12063,10 @@ async function pollManageJobs(jobIds, btn, originalLabel) {
   const numberText = currentNumber !== undefined ? `#${currentNumber}: ` : '';
   const comfy = [...new Set(jobs.map(j => {
     if (!j.comfyui || j.comfyui === 'idle' || j.comfyui === 'unknown') return '';
-    const step = j.comfyui === 'rendering' && j.percent !== undefined
-      ? ` -- current stage: ${j.percent}% (step ${j.step}/${j.total_steps})` : '';
-    return `${numberText}ComfyUI: ${j.comfyui}${stageText}${step}${j.queue_pending ? ` (${j.queue_pending} queued)` : ''}`;
+    const step = j.percent !== undefined ? `${j.percent}% (step ${j.step} of ${j.total_steps})` : '';
+    const now = j.comfyui === 'rendering' ? [j.node, step].filter(Boolean).join(', ') : '';
+    const what = stage ? stage[0].toUpperCase() + stage.slice(1) : `ComfyUI: ${j.comfyui}`;
+    return `${numberText}${what}.${now ? ` Now: ${now}.` : ''}${j.queue_pending ? ` ${j.queue_pending} queued.` : ''}`;
   }).filter(Boolean))].join(' | ');
   // While ComfyUI is down its own status is "unknown", which shows nothing.
   const waiting = active.some(j => j.stage === 'waiting for ComfyUI')
@@ -12006,9 +12095,11 @@ async function pollManageJobs(jobIds, btn, originalLabel) {
   // The raw log is for Detailed log; otherwise it sits closed under "Log".
   const resultsEl = document.getElementById('manage-results');
   const pre = `<pre>${esc(combinedLog)}${combinedError ? '\n\nERROR:\n' + esc(combinedError) : ''}</pre>`;
-  const logOpen = !!(resultsEl && resultsEl.querySelector('details.mf-log[open]'));
-  const logBlock = document.getElementById('manage-verbose')?.checked ? pre
-    : `<details class="mf-log"${logOpen ? ' open' : ''}><summary>Log</summary>${pre}</details>`;
+  const isOpen = cls => !!(resultsEl && resultsEl.querySelector(`details.${cls}[open]`));
+  const comfyLog = [...new Set(jobs.map(j => j.comfy_log).filter(Boolean))].join('\n');
+  const logBlock = (document.getElementById('manage-verbose')?.checked ? pre
+    : `<details class="mf-log mf-log-own"${isOpen('mf-log-own') ? ' open' : ''}><summary>Log</summary>${pre}</details>`)
+    + (comfyLog ? `<details class="mf-log mf-log-comfy"${isOpen('mf-log-comfy') ? ' open' : ''}><summary>ComfyUI log</summary><pre>${esc(comfyLog)}</pre></details>` : '');
   const html = `<div class="card">
     <div class="row">${spinner}<span class="badge ${statusBadgeClass}">${esc(overallStatus)}</span>${waiting || comfy ? `<span class="muted">${esc(waiting || comfy)}</span>` : ''}${elapsedText ? `<span class="muted">${esc(elapsedText)}</span>` : ''}</div>
     ${progressBar}
@@ -12032,11 +12123,22 @@ async function pollManageJobs(jobIds, btn, originalLabel) {
       btn.disabled = false; btn.textContent = originalLabel; delete btn.dataset.activeJobIds;
       btn.classList.remove('btn-danger'); btn.classList.add('btn-primary');
     }
-    state.status = await api('GET', `/api/status?project=${encodeURIComponent(state.project)}`);
-    renderSidebar();
-    // loadManageTable() rebuilds #manage-results too -- reapply the final
-    // job outcome after the reload so it isn't wiped by it.
-    await loadManageTable();
+    await refreshStatusCounts();
+    const numbers = jobs.flatMap(j => j.numbers || []);
+    const open = state.tales && state.tales.open;
+    if (state.view === 'tales' && inNewShell()) {
+      try { await renderLanded(numbers, (jobs[0] || {}).project); } catch (e) { /* the next load shows it */ }
+      // The editor shows what the render drew, unless it is another video's
+      // by now, or holds an edit not saved yet.
+      if (!document.getElementById('manage-table-wrap') || manageEditedNumbers().length
+          || (open !== 'review' && !numbers.includes(open))) return;
+      await loadManageTable({ quiet: true });
+    } else {
+      renderSidebar();
+      // loadManageTable() rebuilds #manage-results too -- reapply the final
+      // job outcome after the reload so it isn't wiped by it.
+      await loadManageTable();
+    }
     const finalEl = document.getElementById('manage-results');
     applyResultsHtmlFollowingLogTail(finalEl, html);
   }
@@ -12056,13 +12158,15 @@ function applyResultsHtmlFollowingLogTail(container, html) {
   // down through it." Track the <pre>'s own scrollTop instead, same
   // tail-following logic, just against the element that actually
   // scrolls.
-  const prevPre = container.querySelector('pre');
-  const wasAtBottom = !prevPre ||
-    (prevPre.scrollHeight - prevPre.scrollTop - prevPre.clientHeight < 40);
-  const prevScrollTop = prevPre ? prevPre.scrollTop : 0;
+  // Each log on its own: ours and ComfyUI's.
+  const key = pre => pre.closest('.mf-log-comfy') ? 'comfy' : 'own';
+  const was = {};
+  container.querySelectorAll('pre').forEach(p => {
+    was[key(p)] = { bottom: p.scrollHeight - p.scrollTop - p.clientHeight < 40, top: p.scrollTop };
+  });
   container.innerHTML = html;
-  const newPre = container.querySelector('pre');
-  if (newPre) {
+  for (const newPre of container.querySelectorAll('pre')) {
+    const { bottom: wasAtBottom, top: prevScrollTop } = was[key(newPre)] || { bottom: true, top: 0 };
     // innerHTML replace always creates a brand new <pre> element, which
     // defaults to scrollTop 0 regardless of where the OLD one was -- not
     // just "at the bottom" case needs handling, every case does: restore

@@ -1097,7 +1097,7 @@ def generate_one_keyframe_attempt(role, prompt_text, dest_path, comfyui_base=Non
     workflow_cfg, template = load_workflow_template("t2i_i2i")
     prompt, _ = build_prompt(template, workflow_cfg, prompt_text, None,
                               randomize_seeds=True, image_filename=reference_filename)
-    set_stage(f"t2i ({ROLE_NAMES[role]})")
+    set_stage(f"drawing {ROLE_NAMES[role]}")
     start = time.monotonic()
     comfyui_base = comfyui_base or find_comfyui_base_url()
     history_entry = run_job(comfyui_base, prompt)
@@ -1619,12 +1619,15 @@ def _render(args, result):
         return comfy_wiring.apply_controls(copy.deepcopy(template), workflow_cfg, settings)
     if changed():
         print(f"[generate_dream] workflow settings: {', '.join(f'{k} {v}' for k, v in changed().items())}", flush=True)
+    # The name shown everywhere else: a workflow of the user's own still has
+    # the type (fp8_t2v) of a workflow it isn't.
+    made_with = (dream_step.chosen_workflow(spec) or {}).get("title") or workflow_name
     reroll = False
     failures = []
     for attempt in range(1, MAX_ATTEMPTS + 1):
         started = time.monotonic()
         try:
-            set_stage(f"{workflow_name} (video)")
+            set_stage(f"making the video with {made_with}")
             tmp_video_path, duration, used_seeds = run_once(
                 spec, template, workflow_cfg, comfyui_base, args.comfyui_output_dir,
                 None if reroll else seeds, args.randomize_seeds or reroll,
