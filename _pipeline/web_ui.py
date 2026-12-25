@@ -1643,18 +1643,42 @@ def _workflow_of(sent, default=None):
     return (family, None) if family else (default["workflow"], default["id"]) if default else ("fp8_t2v", None)
 
 
+def _refuse_while_rendering(project, number):
+    """A render writes its video under the title it started with."""
+    with JOBS_LOCK:
+        busy = any(j.get("status") in ("queued", "running") and j.get("project") == project
+                   and j.get("kind") != "write" and number in (j.get("numbers") or []) for j in JOBS.values())
+    with FEEDBACK_QUEUE_LOCK:
+        busy = busy or any(i["project"] == project and i["number"] == number for i in FEEDBACK_QUEUE)
+    if busy:
+        raise SystemExit(f"#{number} is being rendered. Change its title when that is done.")
+
+
+def h_title_change(qs, body):
+    """What to ask before this number gets this title: see ds.title_change."""
+    _project_from_qs(qs)
+    return {"question": ds.title_change(int(qs["number"][0]), qs.get("title", [""])[0])}
+
+
 def h_spec_row_save(qs, body):
     """Writes this row's spec -- non-blank fields save verbatim, any
     blank required field is composed by AI automatically (see
     write_row_spec). text_only is the Manage table's "Save text": the AI
-    is never called, and a blank field is refused instead."""
-    _project_from_body(body)
+    is never called, and a blank field is refused instead. title_choice:
+    what happens to the video there when the title is new."""
+    project = _project_from_body(body)
     number = int(body["number"])
     workflow, workflow_id = _workflow_of(body)
     fields = body.get("fields") or {}
     note = (body.get("note") or "").strip() or None
     verbose = bool(body.get("verbose"))
-    ok, log = _capture(ds.write_row_spec, number, workflow, fields, note, verbose=verbose,
+    if body.get("title_choice"):
+        try:
+            _refuse_while_rendering(project, number)
+        except SystemExit as e:
+            return {"ok": False, "log": str(e)}
+    ok, log = _capture(ds.write_row_with_title, number, workflow, fields, note, verbose=verbose,
+                       title_choice=body.get("title_choice"),
                        text_only=bool(body.get("text_only")), workflow_id=workflow_id,
                        script_format=body.get("script_format"), script_source=body.get("script_source"))
     return {"ok": ok, "log": log}
@@ -1688,9 +1712,12 @@ def _write_scripts_job(job_id, rows):
             # None sent: the project's default workflow (Creative tab).
             workflow, workflow_id = _workflow_of(row, ds.project_default_choice())
             if row.get("spec", True):
-                ds.write_row_spec(number, workflow, row.get("fields") or {},
+                if row.get("title_choice"):
+                    _refuse_while_rendering(JOBS[job_id]["project"], number)
+                ds.write_row_with_title(number, workflow, row.get("fields") or {},
                                   (row.get("note") or "").strip() or None, verbose=True, workflow_id=workflow_id,
-                                  script_format=row.get("script_format"), script_source=row.get("script_source"))
+                                  script_format=row.get("script_format"), script_source=row.get("script_source"),
+                                  title_choice=row.get("title_choice"))
             if row.get("keyframes"):
                 ds.write_row_keyframes(number, workflow, row.get("kf_fields") or {}, verbose=True,
                                        keep_pictures=row.get("keep_pictures") or (), workflow_id=workflow_id)
@@ -3081,6 +3108,7 @@ ROUTES = {
     ("POST", "/api/youtube/analytics-ai-review"): h_youtube_analytics_ai_review,
     ("POST", "/api/youtube/judge-best-by"): h_judge_best_by,
     ("GET", "/api/manage-rows"): h_manage_rows,
+    ("GET", "/api/manage/title-change"): h_title_change,
     ("POST", "/api/manage/spec"): h_spec_row_save,
     ("POST", "/api/manage/write-scripts"): h_write_scripts,
     ("POST", "/api/manage/switch-format"): h_switch_format,
@@ -3428,7 +3456,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.28.1</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.29.0</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
@@ -8212,9 +8240,7 @@ async function moveToNumber(row, other, end) {
     `<p class="tp-move-what">${esc(what)}</p>${warn ? `<p class="mf-choice-note is-warn">${esc(warn)}</p>` : ''}`,
     other ? 'Exchange' : 'Move');
   if (!answer) return;
-  // Windows won't rename a folder while its video is open in the player.
-  const playing = document.querySelector('#tale-page video');
-  if (playing) { playing.pause(); playing.removeAttribute('src'); playing.load(); await new Promise(done => setTimeout(done, 300)); }
+  await releaseTalePlayer();
   try {
     const r = await api('POST', '/api/numbers/swap', { project: state.project, number: n, with: other ? other.number : null });
     // Every row and video is read again, and the page follows the video.
@@ -10892,6 +10918,82 @@ async function askAboutPictures(rows, when = 'the next render draws') {
   return Object.fromEntries(affected.map(a => [a.number, answer === 'keep' ? a.slots : []]));
 }
 
+// A new title on a video that exists already: asks what happens to that
+// video and its earlier versions. {number: 'rename' | 'move' | 'delete'}
+// for the save to carry out, or null when cancelled.
+async function askAboutTitles(rows) {
+  const answers = {};
+  for (const row of rows) {
+    const tr = document.querySelector(`tr[data-number="${row.number}"]`);
+    const title = tr ? readManageRow(tr).fields.title.trim() : (row.title || '').trim();
+    if (title === (row.title || '').trim()) continue;
+    let q;
+    try {
+      q = (await api('GET', `/api/manage/title-change?project=${encodeURIComponent(state.project)}&number=${row.number}&title=${encodeURIComponent(title)}`)).question;
+    } catch (e) { await noticeModal(e.message); return null; }
+    if (!q) continue;
+    const them = q.earlier ? `the video and its ${q.earlier} earlier version${q.earlier === 1 ? '' : 's'}` : 'the video';
+    const Them = them.charAt(0).toUpperCase() + them.slice(1), get = q.earlier ? 'get' : 'gets', move = q.earlier ? 'move' : 'moves';
+    const options = [
+      ['rename', 'Rename', `Same video. ${Them} ${get} the new title.`],
+      ['move', `Move to #${q.end}`, `New video. ${Them} ${move} to #${q.end} with the old script and pictures.`],
+      ['delete', 'Delete', `New video. Deletes ${them}. This can't be undone.`],
+    ];
+    const chosen = overlay => (overlay.querySelector('input[name="title-choice"]:checked') || {}).value;
+    const answer = await pbSheet(`What happens to the current video of #${q.number}?`,
+      `<p class="tp-move-what">${title ? `New title: <b>${esc(title)}</b><br>Now: ${esc(q.old_title)}` : `AI will write a new title. Now: ${esc(q.old_title)}`}</p>
+       <fieldset class="cp-field cp-set tp-title-choice" aria-label="What happens to it">
+         ${options.map(([v, label, what]) => `<label class="np-kind-opt"><input type="radio" name="title-choice" value="${v}"${q.refused[v] ? ' disabled' : ''}><span><b>${esc(label)}</b><span class="muted text-sm">${esc(q.refused[v] ? `Not possible: ${q.refused[v]}` : what)}</span></span></label>`).join('')}
+       </fieldset>`,
+      'Continue', overlay => chosen(overlay) || { error: 'Choose one.' }, overlay => {
+        const ok = overlay.querySelector('[data-act="ok"]'), v = chosen(overlay);
+        overlay.querySelector('.cp-sheet-error').hidden = true;
+        ok.textContent = { rename: 'Rename', move: 'Move', delete: 'Delete' }[v] || 'Continue';
+        ok.classList.toggle('btn-danger', v === 'delete');
+        ok.classList.toggle('btn-primary', v !== 'delete');
+      });
+    if (!answer) return null;
+    answers[row.number] = answer;
+  }
+  // Windows won't rename a folder while its video is open in the player.
+  if (Object.keys(answers).length) await releaseTalePlayer();
+  return answers;
+}
+
+async function releaseTalePlayer() {
+  const playing = document.querySelector('#tale-page video');
+  if (!playing) return;
+  playing.pause(); playing.removeAttribute('src'); playing.load();
+  await new Promise(done => setTimeout(done, 300));
+}
+
+// A new video starts without the old one's pictures, so only the others
+// are asked about them.
+const sameVideo = (rows, titles) => rows.filter(r => !['move', 'delete'].includes(titles[r.number]));
+
+// What the save did with them, for its result line.
+function titleChoicesText(titles, saved) {
+  return Object.entries(titles).filter(([n]) => saved.includes(Number(n))).map(([n, did]) => {
+    if (did === 'rename') return `The video of #${n} has the new title.`;
+    return did === 'delete' ? `The old video of #${n} was deleted.` : `The old video of #${n} moved to the end of the plan.`;
+  }).join(' ');
+}
+
+// The page, the list and the videos after a save that renamed, moved or
+// deleted some.
+async function showTitleChoices(titles) {
+  const numbers = Object.keys(titles).map(Number);
+  if (!numbers.length) return;
+  // Undoing the save would write the old script back beside its own video.
+  numbers.forEach(n => { if (titles[n] !== 'rename') delete state.manageRowSnapshots[n]; });
+  updateManageRevertButtons();
+  await refreshStatusCounts();
+  await reloadVideos();
+  await reloadTalesRows();
+  const row = state.tales && state.tales.rows && state.tales.rows.find(r => r.number === state.tales.open);
+  if (row && numbers.includes(row.number)) { refreshTaleHead(row); refreshTaleVideo(row); }
+}
+
 // Reassigns an already-existing fml2v keyframe image to a DIFFERENT
 // slot -- e.g. reusing a 'middle' pose that already matches the new
 // story's 'first' beat instead of spending a fresh AI image generation
@@ -11284,8 +11386,8 @@ if (state.manageRowSnapshots === undefined) state.manageRowSnapshots = {};
 // (0-2 lines: spec/keyframes) rather than printing anywhere itself, so
 // every caller can fold it into its own results display.
 // keepPictures: the slots whose picture stays although its words changed
-// (askAboutPictures; every caller asks first).
-async function saveManageRowContent(row, tr, keepPictures = []) {
+// (askAboutPictures; every caller asks first). titleChoice: askAboutTitles.
+async function saveManageRowContent(row, tr, keepPictures = [], titleChoice = null) {
   const results = [];
   const current = readManageRow(tr);
   if (specNeedsSave(row, current) || kfNeedsSave(row, current)) {
@@ -11298,8 +11400,10 @@ async function saveManageRowContent(row, tr, keepPictures = []) {
       const r = await api('POST', '/api/manage/spec', {
         project: state.project, number: current.number, type: current.type, workflow_id: current.workflow_id,
         fields: current.fields, note: current.note, verbose: true, script_format: current.script_format, script_source: current.script_source,
+        title_choice: titleChoice,
       });
       results.push({ ok: r.ok, what: `#${current.number} script`, log: r.log || '' });
+      if (!r.ok && titleChoice) return results;   // the pictures would go to the old video
     } catch (e) { results.push({ ok: false, what: `#${current.number} script`, log: e.message }); }
   }
   if (current.type !== 't2v') {
@@ -11422,6 +11526,7 @@ async function restoreManageRowSnapshot(number, snapshot, tr) {
       // text_only: an undo must never be answered with a fresh AI draft.
       const post = async (path, postFields) => {
         const r = await api('POST', path, { project: state.project, number, type, workflow_id: (workflowById(wf.id) || {}).id, fields: postFields, note: '', text_only: true, script_format: snapshot.script_format, script_source: snapshot.script_source,
+          title_choice: 'rename',   // an undo is the same video
           keep_pictures: ['image', ...FML2V_SLOTS] });
         if (!r.ok) throw new Error(r.log);
       };
@@ -11441,7 +11546,9 @@ async function restoreManageRowSnapshot(number, snapshot, tr) {
 }
 
 async function runManageSave(selected) {
-  const keep = await askAboutPictures(selected);
+  const titles = await askAboutTitles(selected);
+  if (!titles) return;
+  const keep = await askAboutPictures(sameVideo(selected, titles));
   if (!keep) return;
   const btn = document.getElementById('manage-run-video-btn');
   // Several rows: one job on the server, followed by the status bar
@@ -11454,8 +11561,8 @@ async function runManageSave(selected) {
       const spec = specNeedsSave(row, current);
       const keyframes = current.type !== 't2v' && kfNeedsSave(row, current);
       if (!spec && !keyframes) continue;
-      state.manageRowSnapshots[row.number] = row;
-      rows.push({ number: current.number, type: current.type, workflow_id: current.workflow_id, fields: current.fields, note: current.note,
+      if (!titles[row.number]) state.manageRowSnapshots[row.number] = row;
+      rows.push({ number: current.number, title_choice: titles[row.number], type: current.type, workflow_id: current.workflow_id, fields: current.fields, note: current.note,
         script_format: current.script_format, script_source: current.script_source, spec, keyframes, kf_fields: current.kfFields, keep_pictures: keep[row.number] || [] });
     }
     if (!rows.length) {
@@ -11479,7 +11586,7 @@ async function runManageSave(selected) {
   try {
     for (const row of selected) {
       const tr = document.querySelector(`tr[data-number="${row.number}"]`);
-      results.push(...await saveManageRowContent(row, tr, keep[row.number]));
+      results.push(...await saveManageRowContent(row, tr, keep[row.number], titles[row.number]));
     }
   } finally {
     btn.disabled = false;
@@ -11490,6 +11597,7 @@ async function runManageSave(selected) {
   // content -- see updateManagePrimaryButton at the end of
   // renderManageTable) from fresh disk state -- set the summary message
   // AFTER that reload, not before, or the reload immediately wipes it.
+  await showTitleChoices(titles);
   await loadManageTable();
   const resultsEl = document.getElementById('manage-results');
   if (resultsEl) resultsEl.innerHTML = saveResultsHtml(results);
@@ -11776,15 +11884,10 @@ async function saveManageText(numbers) {
     return { number, row, current, kfDirty: kfFieldsDirty(row, current) };
   });
   // Neither of these is obvious from a button called "Save text".
-  const keep = await askAboutPictures(jobs.map(j => j.row));
+  const titles = await askAboutTitles(jobs.map(j => j.row));
+  if (!titles) return;
+  const keep = await askAboutPictures(sameVideo(jobs.map(j => j.row), titles));
   if (!keep) return;
-  const warnings = [];
-  jobs.forEach(({ number, row, current }) => {
-    if (row.rendered && (row.title || '') !== current.fields.title) {
-      warnings.push(`#${number}: its finished video is filed under the old title, so the tool will no longer find it to upload.`);
-    }
-  });
-  if (warnings.length && !await confirmModal(`${warnings.join(' ')} Save anyway?`)) return;
 
   const buttons = [...document.querySelectorAll('.mf-save-text-btn, #manage-save-text-btn')];
   buttons.forEach(b => { b.disabled = true; });
@@ -11795,7 +11898,7 @@ async function saveManageText(numbers) {
       let error = '', wrote = false;
       try {
         if (specFieldsDirty(row, current)) {
-          const r = await api('POST', '/api/manage/spec', { ...body, fields: current.fields, note: '', script_format: current.script_format, script_source: current.script_source });
+          const r = await api('POST', '/api/manage/spec', { ...body, fields: current.fields, note: '', script_format: current.script_format, script_source: current.script_source, title_choice: titles[number] });
           if (r.ok) wrote = true; else error = r.log;
         }
         if (!error && kfDirty) {
@@ -11817,9 +11920,10 @@ async function saveManageText(numbers) {
     updateManagePrimaryButton();
     updateManageRevertButtons();
   }
+  await showTitleChoices(titles);
   const onYouTube = saved.filter(n => state.manageRows.find(r => r.number === n).uploaded);
   document.getElementById('manage-results').innerHTML = `<div class="card">
-    ${saved.length ? `<div>Saved #${fmtRanges(saved)}. Nothing was rendered and the AI was not used.</div>` : ''}
+    ${saved.length ? `<div>Saved #${fmtRanges(saved)}. Nothing was rendered and the AI was not used. ${esc(titleChoicesText(titles, saved))}</div>` : ''}
     ${onYouTube.length ? `<div class="muted mt-2">#${fmtRanges(onYouTube)} ${onYouTube.length === 1 ? 'is' : 'are'} already on YouTube. ${document.getElementById('tp-yt-update') && !document.getElementById('tp-yt-update').hidden ? 'Update YouTube sends the change there.' : 'To change the text there too, use Update metadata in the Upload tab.'}</div>` : ''}
     ${failed.map(f => `<div class="mt-2">${esc(f)}</div>`).join('')}
   </div>`;
@@ -11934,9 +12038,11 @@ async function runManageVideoGen(selected) {
   // ones that overwrite something.
   if (!await comfyuiReady('A render waits up to 10 minutes for it, and carries on when it is back.',
                           document.getElementById('manage-run-video-btn'))) return;
-  const keep = await askAboutPictures(selected, 'this render draws');
+  const titles = await askAboutTitles(selected);
+  if (!titles) return;
+  const keep = await askAboutPictures(sameVideo(selected, titles), 'this render draws');
   if (!keep) return;
-  const alreadyRendered = selected.filter(r => r.rendered).map(r => r.number);
+  const alreadyRendered = sameVideo(selected, titles).filter(r => r.rendered).map(r => r.number);
   const saveNote = dirtyNumbers.length
     ? ` (unsaved edits to #${fmtRanges(dirtyNumbers)} are saved first)`
     : '';
@@ -11975,13 +12081,17 @@ async function runManageVideoGen(selected) {
     for (const number of dirtyNumbers) {
       const row = selected.find(r => r.number === number);
       const tr = document.querySelector(`tr[data-number="${number}"]`);
-      try { await saveManageRowContent(row, tr, keep[number]); } catch (e) {
+      let failed;
+      try { failed = (await saveManageRowContent(row, tr, keep[number], titles[number])).filter(r => !r.ok).map(r => r.log).join('\n'); }
+      catch (e) { failed = e.message; }
+      if (failed) {
         btn.disabled = false;
         btn.textContent = originalLabel;
-        alert(`Saving #${number} failed, render was not started: ${e.message}`);
+        alert(`Saving #${number} failed, render was not started: ${failed}`);
         return;
       }
     }
+    await showTitleChoices(titles);
   }
   btn.textContent = 'Starting...';
   document.getElementById('manage-results').innerHTML =
@@ -12120,9 +12230,12 @@ async function generateKeyframesForRow(number) {
   tr.scrollIntoView({behavior: 'smooth', block: 'center'});
   const row = state.manageRows.find(r => r.number === number);
   if (!row) return;
-  const keep = await askAboutPictures([row]);
+  const titles = await askAboutTitles([row]);
+  if (!titles) return;
+  const keep = await askAboutPictures(sameVideo([row], titles));
   if (!keep) return;
-  const results = await saveManageRowContent(row, tr, keep[number]);
+  const results = await saveManageRowContent(row, tr, keep[number], titles[number]);
+  await showTitleChoices(titles);
   await loadManageTable();
   const resultsEl = document.getElementById('manage-results');
   if (resultsEl) resultsEl.innerHTML = saveResultsHtml(results);

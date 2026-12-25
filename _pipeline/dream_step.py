@@ -2294,6 +2294,9 @@ def write_row_spec(number, workflow, fields, note, verbose=False, show_existing_
     if note:
         locked_fields = {k: v for k, v in naive_locked_fields.items()
                           if v.strip() != (existing_on_disk.get(k) or "").strip()}
+        # A remake keeps its title: with another one it is another video.
+        if naive_locked_fields.get("title") and _videos_of(number):
+            locked_fields["title"] = naive_locked_fields["title"]
     else:
         locked_fields = naive_locked_fields
 
@@ -2377,6 +2380,8 @@ def generate_feedback_revision(number, workflow, fields, note, verbose=False, ma
     existing_on_disk = json.loads(spec_path.read_text(encoding="utf-8")) if spec_path.exists() else {}
     locked_fields = {k: v for k, v in naive_locked_fields.items()
                       if v.strip() != (existing_on_disk.get(k) or "").strip()}
+    if existing_on_disk.get("title") and _videos_of(number):
+        locked_fields["title"] = existing_on_disk["title"]     # a remake keeps its title
     code_owned, error = determine_code_owned_spec_fields(number, workflow)
     if error:
         raise SystemExit(error)
@@ -3782,6 +3787,11 @@ def clear_spec_content(number):
     if spec_path.exists():
         _keep_copy(spec_path, spec_path.stem)
         spec_path.unlink()
+    _set_pictures_aside(number)
+
+
+def _set_pictures_aside(number):
+    """The pictures waiting for number's next render become earlier ones."""
     staging_dir = uploaded_images_dir(number)
     if staging_dir.exists():
         for picture in staging_dir.iterdir():
@@ -3833,9 +3843,8 @@ def do_write_spec(number, spec_json_str, allow_custom_beats=False, positive_prom
     if old_title and old_title != spec.get("title"):
         old_folder = render_folder_name(get_episode_label(), number, old_title)
         if any((base / old_folder).is_dir() for base in (DREAMS_ROOT, DREAMS_ROOT / "Reviewed")):
-            print(f"[dream_step] NOTE: #{number}'s video is still named {old_folder!r}. In Videos, "
-                  f"Rename it if this is the same Tale, or Renumber it if this is a new idea; "
-                  f"#{number} can't be rendered again until then.", flush=True)
+            print(f"[dream_step] NOTE: #{number}'s video was named {old_folder!r}. It has to be renamed, "
+                  f"renumbered or deleted before #{number} can be rendered again.", flush=True)
     sync_master_list_entry(number, spec.get("title"), spec.get("premise"))
 
 
@@ -5645,6 +5654,92 @@ def retitle_media_folder(folder_name, location):
     _write_index(index)
     print(f"[dream_step] renamed {folder_name!r} -> {new_folder!r}", flush=True)
     return {"folder": new_folder, "location": location, "number": number}
+
+
+TITLE_CHOICES = ("rename", "move", "delete")
+
+
+def _videos_of(number):
+    return [v for v in list_media_folders(None) if v["number"] == number]
+
+
+def title_change(number, title):
+    """What has to be decided before number gets this title (blank: the AI
+    writes a new one), or None when nothing has to. A video is stored under
+    its number and title, and a new title usually means a new video, so the
+    person says what happens to the one there: it gets the new title too,
+    moves to a new number, or is deleted, each with its earlier versions.
+    "refused" gives the reason for each of these that can't be done."""
+    title = (title or "").strip()
+    spec = load_json(DATA_DIR / f"spec_{number:03d}.json", {})
+    old = (spec.get("title") or "").strip()
+    videos = _videos_of(number)
+    folder = render_folder_name(get_episode_label(), number, title) if title else None
+    if not videos or (title and title == old) or all(v["folder"] == folder for v in videos):
+        return None
+    refused = {}
+    if len(videos) > 1:
+        refused["rename"] = refused["move"] = f"#{number} has two videos. Delete or renumber one in Videos first."
+    elif videos[0]["number_owner"]:
+        refused["move"] = "The video has another title than the script. Rename or renumber it in Videos first."
+    if date_passed(number):
+        refused["move"] = "Its date has passed, so it keeps its number."
+    elif spec.get("source") == "youtube":
+        refused["move"] = "It was imported from the channel, so it keeps its number."
+    if any(e.get("number") == number and e.get("published") for e in _index_lines()):
+        refused["delete"] = "It is on YouTube."
+    return {"number": number, "old_title": old or videos[0]["title"], "title": title,
+            "earlier": sum(len(v["reserve"]) for v in videos), "end": plan_end_number(), "refused": refused}
+
+
+def write_row_with_title(number, workflow, fields, note, title_choice=None, **options):
+    """write_row_spec, and with a new title also what the person chose for
+    the video there (see title_change). The script is written first: if that
+    fails, as an AI's answer can, no video has been touched."""
+    question = title_change(number, fields.get("title"))
+    refuses = options.get("text_only") and not all((fields.get(k) or "").strip() for k in ROW_SPEC_FIELDS)
+    if question is None or refuses:
+        write_row_spec(number, workflow, fields, note, **options)
+        return
+    if title_choice not in TITLE_CHOICES:
+        raise SystemExit(f"[dream_step] #{number} has a video with the title {question['old_title']!r}. Choose what "
+                         "happens to it: rename, move or delete. Nothing was saved.")
+    if question["refused"].get(title_choice):
+        raise SystemExit(f"[dream_step] {question['refused'][title_choice]} Nothing was saved.")
+    spec_path, list_path = DATA_DIR / f"spec_{number:03d}.json", find_concept_list_path()
+    before = {p: p.read_bytes() if p.exists() else None for p in (spec_path, list_path)}
+
+    def put_back():
+        for path, data in before.items():
+            if data is None:
+                path.unlink(missing_ok=True)
+            else:
+                path.write_bytes(data)
+
+    videos = _videos_of(number)
+    try:
+        write_row_spec(number, workflow, fields, note, **options)
+        if title_choice == "rename":
+            for v in videos:
+                retitle_media_folder(v["folder"], v["location"])
+            return
+        new = load_json(spec_path, {})
+        put_back()   # the old script goes with its video
+        if title_choice == "move":
+            swap_numbers(number)
+        else:
+            for v in videos:
+                delete_media_folder(v["folder"], v["location"])
+            _set_pictures_aside(number)
+    except BaseException:
+        put_back()
+        raise
+    for key in ("image_path", "fml2v_first_image", "fml2v_middle_image", "fml2v_last_image"):
+        new.pop(key, None)   # pictures of the video that is gone
+    spec_path.write_text(json.dumps(new, indent=2), encoding="utf-8")
+    sync_master_list_entry(number, new.get("title"), new.get("premise"))
+    print(f"[dream_step] #{number} is now {new.get('title')!r}. "
+          + (f"The old video is #{question['end']}." if title_choice == "move" else "The old video was deleted."), flush=True)
 
 
 def _swap_concept_lines(text, a, b):

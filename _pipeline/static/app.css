@@ -1683,6 +1683,8 @@ body.new-shell:not(.chat-open) .sidebar { display: none; }
 .np-kind { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 4px 0 14px; }
 .np-kind-opt { display: flex; gap: 10px; align-items: flex-start; padding: 12px; border: 1px solid var(--border);
   border-radius: 12px; cursor: pointer; }
+.tp-title-choice { display: flex; flex-direction: column; gap: 10px; }
+.np-kind-opt:has(input:disabled) { opacity: 0.6; cursor: not-allowed; }
 .np-kind-opt input { width: auto; margin-top: 3px; }
 .np-kind-opt > span { display: flex; flex-direction: column; gap: 2px; }
 .np-kind-opt:has(input:checked) { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent) inset; }

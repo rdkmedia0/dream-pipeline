@@ -316,7 +316,7 @@ class VideoListTest(ProjectFixture):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             ds.do_write_spec(141, json.dumps(spec), allow_custom_beats=True)
-        self.assertIn("still named", out.getvalue())
+        self.assertIn("renamed, renumbered or deleted", out.getvalue())
 
 
 class SidecarTest(unittest.TestCase):
