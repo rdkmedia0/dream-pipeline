@@ -1371,6 +1371,11 @@ body.new-shell:not(.chat-open) .sidebar { display: none; }
 #tale-page td[data-field="tags"]::before { content: "Tags"; }
 #tale-page td:has(> .mf-type) { display: none !important; }   /* the Workflow tabs set it (see manageSlotsHtml) */
 #tale-page td[data-field="note"] { order: 3; }
+#tale-page td.tp-format { order: 3; align-self: stretch; }
+#tale-page td.tp-format::before { content: "Script format"; }
+#tale-page .tp-format .mf-format { width: 100%; max-width: 420px; min-height: 44px; }
+#tale-page .tp-format p { margin: 6px 0 0; font-size: 13px; color: var(--muted-fg); }
+#tale-page .tp-format .mf-rewrite { margin-top: 8px; min-height: 40px; }
 #tale-page td[data-field="note"]::before { content: "AI direction (optional): steer what gets written"; }
 #tale-page td[data-field="negative_prompt"] { order: 5; }   /* right under the script: the two prompts are read together */
 #tale-page td[data-field="negative_prompt"]::before { content: "Negative prompt: what to keep out, few words"; }

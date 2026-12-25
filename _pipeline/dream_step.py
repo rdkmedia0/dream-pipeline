@@ -1367,6 +1367,13 @@ def project_script_format():
     return saved if saved in script_formats.IDS else script_formats.DEFAULT
 
 
+def video_script_format(spec):
+    """The format one video's script is written in: its own, picked on its
+    page, or the project's."""
+    own = (spec or {}).get("script_format")
+    return own if own in script_formats.IDS else project_script_format()
+
+
 def project_default_choice():
     """The workflow a new video of this project starts with: the project's
     own, or the one in Settings. A project saved before v1.17.0 has only the
@@ -1944,7 +1951,8 @@ def build_spec_request_payload(number, note=None, workflow=None):
         existing_spec_for_prompt = None
     elif existing_spec:
         existing_spec_for_prompt = {k: v for k, v in existing_spec.items()
-                                     if k not in CODE_OWNED_SPEC_FIELDS and k != "workflow_settings"}
+                                     if k not in CODE_OWNED_SPEC_FIELDS
+                                     and k not in ("workflow_settings", "script_format")}
     else:
         existing_spec_for_prompt = None
 
@@ -1986,6 +1994,7 @@ def build_spec_request_payload(number, note=None, workflow=None):
                     "what doesn't." if is_revision else "")
     return {
         "workflow": workflow,
+        "script_format": video_script_format(existing_spec),
         "mode": "regen" if existing_spec else "new",
         "visual_style": tale_visual_style(existing_spec, style_options),
         "human_direction": note,
@@ -2146,6 +2155,7 @@ def build_row_spec_payload(number, locked_fields, note, workflow, show_existing_
     _genre, style_options = project_genre_and_styles()
     return {
         "workflow": workflow,
+        "script_format": video_script_format(existing_spec),
         "visual_style": tale_visual_style(existing_spec, style_options),
         "human_direction": note,
         "locked_fields": locked_fields or None,
@@ -2207,7 +2217,7 @@ def add_joke(number, payload, verbose=False):
 
 
 def write_row_spec(number, workflow, fields, note, verbose=False, show_existing_for_note=False,
-                   text_only=False, workflow_id=None):
+                   text_only=False, workflow_id=None, script_format=None):
     """One manage-table row's spec write -- fields is every editable base
     field as currently shown in the table (blank string for "not filled
     in"). Non-blank fields are locked verbatim; blank ones are always
@@ -2247,6 +2257,11 @@ def write_row_spec(number, workflow, fields, note, verbose=False, show_existing_
     code_owned, error = determine_code_owned_spec_fields(number, workflow, workflow_id)
     if error:
         raise SystemExit(error)
+    # script_format: this video's own, "" for the project's, None: as it was.
+    if script_format:
+        code_owned["script_format"] = script_formats.clean(script_format)
+    elif script_format == "" and existing_on_disk.get("script_format"):
+        code_owned["script_format"] = ""
 
     # With a note given, only a field that actually DIFFERS from what's on
     # disk counts as human-locked -- otherwise every pre-filled, untouched
@@ -2277,6 +2292,7 @@ def write_row_spec(number, workflow, fields, note, verbose=False, show_existing_
         # were actually touched) -- either way, 100% human-authored.
         do_write_spec(number, json.dumps(spec), positive_prompt_is_human=True, negative_is_human=True)
         return
+    payload["script_format"] = video_script_format({**existing_on_disk, **code_owned})
     add_joke(number, payload, verbose=verbose)
     # One prompt for every Tale: until v1.11.0 a Tale with nothing filled
     # in got the project's editable template instead, so the same Tale was
@@ -2427,6 +2443,44 @@ def generate_feedback_revision(number, workflow, fields, note, verbose=False, ma
                                f"exact error -- fix it and answer again, full JSON object, same "
                                f"schema:\n{e}")
     return {"kind": "error", "text": "the model never produced a usable answer"}, model_label
+
+
+def rewrite_script(number, text, script_format, max_tries=3):
+    """The same script in another layout, returned and never saved: the page
+    puts it in the script box, where the person reads it and saves it. Only
+    the layout and the script are sent, not the project's rules: they are for
+    writing a story, and this one is written."""
+    kind = script_formats.clean(script_format or project_script_format())
+    if not (text or "").strip():
+        raise SystemExit(f"[dream_step] #{number}: there is no script to rewrite yet.")
+    prompt = (
+        f"=== SCRIPT FORMAT (how the script is laid out) ===\n{script_format_text(kind)}\n\n"
+        "=== TASK ===\nWrite the script below again in this SCRIPT FORMAT. It stays the same video: the same place, "
+        "characters, voices and look, everything that happens in the same order, and every spoken word exactly as it "
+        "is. Leave out what only belongs to its old layout. Add nothing new.\n\n"
+        f"The script:\n---\n{text.strip()}\n---\n\n"
+        'Reply with ONLY a JSON object of this shape, no prose, no markdown fences:\n{"positive_prompt": "string"}')
+    ask_again, problem = "", ""
+    for _ in range(max_tries):
+        try:
+            script = _creative_completion(prompt + ask_again)[0].get("positive_prompt")
+        except RuntimeError as e:
+            print(f"[dream_step] #{number}: rewriting the script failed: {e}", flush=True)
+            raise SystemExit("[dream_step] The AI didn't answer, so nothing was changed. "
+                             "Check its connection in Settings, then try again.")
+        try:
+            spec = _validate_and_normalize_spec(number, {
+                **{field: "-" for field in REQUIRED_SPEC_FIELDS}, "negative_prompt": "text", "workflow": "fp8_t2v",
+                "script_format": kind, "positive_prompt": script})
+            if script_formats.of_text(spec["positive_prompt"]) != kind:
+                raise SystemExit("the script is still in its old layout.")
+            return spec["positive_prompt"]
+        except SystemExit as e:
+            problem = e
+            ask_again = f"\n\nYour previous answer failed validation with this exact error -- fix it and answer again:\n{e}"
+    print(f"[dream_step] #{number}: rewriting the script failed: {problem}", flush=True)
+    raise SystemExit(f"[dream_step] The AI's answer wasn't in the new format after {max_tries} tries. "
+                     f"Nothing was changed. Try again.")
 
 
 def accept_feedback_revision(number, content):
@@ -3076,6 +3130,7 @@ def get_manage_row(number):
         "fml_prompts": {"first": kf.get("first", ""), "middle": kf.get("middle", ""), "last": kf.get("last", "")},
         "guide_strengths": guide_strengths,
         "workflow_settings": _settings_in(spec),
+        "script_format": spec.get("script_format") if spec.get("script_format") in script_formats.IDS else "",
         "rendered": entry is not None,
         "uploaded": bool(entry and entry.get("published")),
     }
@@ -3872,7 +3927,7 @@ def ensure_negative_terms(negative):
 
 
 def _script_layout_to_check(number, spec, is_human):
-    """The format a script has to be in: the project's when an AI wrote it.
+    """The format a script has to be in: the video's when an AI wrote it.
     A person can write in any format, so theirs is checked as the one it is
     in. The same goes for a script that is already saved: changing the
     project's format must not make its older videos unsaveable."""
@@ -3881,7 +3936,7 @@ def _script_layout_to_check(number, spec, is_human):
         raise SystemExit(f"[dream_step] \"positive_prompt\" must be text, got: {text!r}")
     if not is_human and DATA_DIR:
         is_human = (load_json(DATA_DIR / f"spec_{number:03d}.json", {}) or {}).get("positive_prompt") == text
-    return script_formats.of_text(text) if is_human else project_script_format()
+    return script_formats.of_text(text) if is_human else video_script_format(spec)
 
 
 def _validate_and_normalize_spec(number, spec, allow_custom_beats=False, positive_prompt_is_human=False,
@@ -9374,6 +9429,7 @@ def _render_creative_prompt(payload, rules_for="scripts"):
     shape = "array" if isinstance(payload.get("schema_hint"), list) else "object"
     instructions = payload.pop("instructions")
     joke_method = payload.pop("joke_method", None)     # see add_joke
+    script_format = payload.pop("script_format", None)     # the video's own, or the project's
     payload.pop("creative_guidance", None)   # older payload shape: now in the rules section
     sections = []
     rules = project_rules_text(rules_for) if rules_for else ""
@@ -9382,7 +9438,7 @@ def _render_creative_prompt(payload, rules_for="scripts"):
                         f"video is and how it plays) ===\n{rules}")
     if rules_for == "scripts":
         sections.append("=== SCRIPT FORMAT (how the script is laid out) ===\n"
-                        + script_format_text())
+                        + script_format_text(script_format))
     if joke_method:
         sections.append("=== HOW A JOKE WORKS (where this project's rules say otherwise, they win) ===\n" + joke_method)
     sections.append(f"=== TASK ===\n{instructions}")

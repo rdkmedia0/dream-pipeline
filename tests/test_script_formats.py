@@ -149,5 +149,105 @@ class CheckTest(Fixture):
             self.check(["An owl."])
 
 
+class VideoFormatTest(Fixture):
+    """A video's own format, picked on its page (the user, 25 Dec 2026:
+    "available under creative but not on the videos themselves")."""
+    fields = {"title": "t", "premise": "p", "negative_prompt": "text", "description": "d", "tags": "a"}
+
+    def write(self, script="", **kw):
+        with contextlib.redirect_stdout(io.StringIO()):
+            ds.write_row_spec(7, "fp8_t2v", {**self.fields, "positive_prompt": script}, None, **kw)
+
+    def saved(self):
+        return json.loads((self.data / "spec_007.json").read_text(encoding="utf-8"))
+
+    def test_the_ai_writes_in_the_videos_format(self):
+        answer = ({"positive_prompt": sf.example("paragraph")}, [])
+        with mock.patch.object(ds, "_creative_completion", return_value=answer) as call:
+            self.write(script_format="paragraph")
+        self.assertIn(sf.example("paragraph"), call.call_args[0][0])
+        self.assertNotIn("[Timeline & Audio Sync]", call.call_args[0][0])
+        self.assertNotIn('"script_format"', call.call_args[0][0])
+        self.assertEqual((self.saved()["script_format"], self.saved()["positive_prompt"]),
+                         ("paragraph", sf.example("paragraph")))
+        self.assertEqual(ds.project_script_format(), "timeline")
+
+    def test_it_stays_until_changed_and_goes_back_to_the_projects(self):
+        self.write(ds.BEAT_FORMAT_EXAMPLE, script_format="screenplay", text_only=True)
+        self.write(ds.BEAT_FORMAT_EXAMPLE, text_only=True)                       # not sent: stays
+        self.assertEqual(ds.get_manage_row(7)["script_format"], "screenplay")
+        self.write(ds.BEAT_FORMAT_EXAMPLE, script_format="", text_only=True)
+        self.assertEqual(ds.get_manage_row(7)["script_format"], "")
+        self.save(script_format="paragraph")
+        self.assertEqual(ds.video_script_format(self.saved()), "paragraph")
+
+    def test_an_ai_rewrite_keeps_the_choice(self):
+        self.write(sf.example("paragraph"), script_format="paragraph", text_only=True)
+        with mock.patch.object(ds, "_creative_completion", return_value=({"positive_prompt": sf.example("paragraph")}, [])):
+            self.write()
+        self.assertEqual(self.saved()["script_format"], "paragraph")
+
+    def test_feedback_is_answered_in_the_videos_format(self):
+        self.write(sf.example("paragraph"), script_format="paragraph", text_only=True)
+        new = sf.example("paragraph").replace("blinks once", "blinks twice")
+        with mock.patch.object(ds, "_creative_completion",
+                               return_value=({"response_type": "revision", "positive_prompt": new}, [])) as call:
+            result, _ = ds.generate_feedback_revision(7, "fp8_t2v", {**self.fields, "positive_prompt": sf.example("paragraph")},
+                                                      "Blink twice.")
+        self.assertNotIn("[Timeline & Audio Sync]", call.call_args[0][0])
+        self.assertEqual(result["content"]["positive_prompt"], new)
+
+    def test_one_script_and_several_pass_it_on(self):
+        with mock.patch.object(ds, "write_row_spec") as write:
+            web_ui.h_spec_row_save({}, {"project": PROJECT, "number": 7, "type": "t2v", "script_format": "paragraph"})
+            self.assertEqual(write.call_args.kwargs["script_format"], "paragraph")
+            web_ui.JOBS["formats"] = {"cancelled": False}
+            self.addCleanup(web_ui.JOBS.pop, "formats", None)
+            with contextlib.redirect_stdout(io.StringIO()):
+                web_ui._write_scripts_job("formats", [{"number": 7, "type": "t2v", "script_format": "screenplay"}])
+            self.assertEqual(write.call_args.kwargs["script_format"], "screenplay")
+
+    def test_the_page_gets_the_formats(self):
+        rows = web_ui.h_manage_rows({"project": [PROJECT], "numbers": ["7"]}, {})
+        self.assertEqual(rows["script_format"], "timeline")
+        self.assertEqual([f["id"] for f in rows["script_formats"]], list(sf.IDS))
+
+
+class RewriteTest(Fixture):
+    def rewrite(self, answers, kind="paragraph", text=ds.BEAT_FORMAT_EXAMPLE):
+        with mock.patch.object(ds, "_creative_completion", side_effect=[({"positive_prompt": a}, []) for a in answers]) as call, \
+                contextlib.redirect_stdout(io.StringIO()):
+            return ds.rewrite_script(7, text, kind), call
+
+    def test_it_is_returned_and_not_saved(self):
+        for kind in NEW:
+            text, call = self.rewrite([sf.example(kind)], kind)
+            self.assertEqual(text, sf.example(kind))
+            self.assertIn(ds.BEAT_FORMAT_EXAMPLE, call.call_args[0][0])
+        self.assertFalse((self.data / "spec_007.json").exists())
+
+    def test_back_to_a_timeline(self):
+        text, _ = self.rewrite([ds.BEAT_FORMAT_EXAMPLE], "timeline", sf.example("paragraph"))
+        self.assertEqual(text, ds.BEAT_FORMAT_EXAMPLE)
+
+    def test_the_old_layout_is_asked_again_even_when_it_is_the_saved_script(self):
+        ds.do_write_spec(7, json.dumps(self.spec(ds.BEAT_FORMAT_EXAMPLE)))
+        text, call = self.rewrite([ds.BEAT_FORMAT_EXAMPLE, sf.example("paragraph")])
+        self.assertEqual((text, call.call_count), (sf.example("paragraph"), 2))
+        self.assertIn("old layout", call.call_args[0][0])
+
+    def test_it_gives_up_and_says_nothing_changed(self):
+        with self.assertRaisesRegex(SystemExit, "Nothing was changed"):
+            self.rewrite([None, "An owl", ds.BEAT_FORMAT_EXAMPLE])
+        with mock.patch.object(ds, "_creative_completion", side_effect=RuntimeError("[WinError 10061]")), \
+                contextlib.redirect_stdout(io.StringIO()) as log, self.assertRaises(SystemExit) as said:
+            ds.rewrite_script(7, ds.BEAT_FORMAT_EXAMPLE, "paragraph")
+        self.assertIn("didn't answer", str(said.exception))
+        self.assertNotIn("10061", str(said.exception))
+        self.assertIn("10061", log.getvalue())
+        with self.assertRaisesRegex(SystemExit, "no script to rewrite"):
+            self.rewrite([], text=" ")
+
+
 if __name__ == "__main__":
     unittest.main()
