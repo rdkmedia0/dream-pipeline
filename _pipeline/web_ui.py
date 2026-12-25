@@ -1656,15 +1656,16 @@ def h_spec_row_save(qs, body):
     verbose = bool(body.get("verbose"))
     ok, log = _capture(ds.write_row_spec, number, workflow, fields, note, verbose=verbose,
                        text_only=bool(body.get("text_only")), workflow_id=workflow_id,
-                       script_format=body.get("script_format"))
+                       script_format=body.get("script_format"), script_source=body.get("script_source"))
     return {"ok": ok, "log": log}
 
 
-def h_rewrite_script(qs, body):
-    """The script in the box, in another format: see ds.rewrite_script. Not
-    saved. Body: {number, text, script_format ("" for the project's)}."""
+def h_switch_format(qs, body):
+    """The script in the box in another format, by rule, not saved. Body:
+    {text, script_format, source: what the text was made from}."""
     _project_from_body(body)
-    return {"text": ds.rewrite_script(int(body["number"]), body.get("text"), body.get("script_format"))}
+    text, source = ds.switch_script_format(body.get("text"), body.get("script_format"), body.get("source"))
+    return {"text": text, "source": source}
 
 
 def _write_scripts_job(job_id, rows):
@@ -1689,7 +1690,7 @@ def _write_scripts_job(job_id, rows):
             if row.get("spec", True):
                 ds.write_row_spec(number, workflow, row.get("fields") or {},
                                   (row.get("note") or "").strip() or None, verbose=True, workflow_id=workflow_id,
-                                  script_format=row.get("script_format"))
+                                  script_format=row.get("script_format"), script_source=row.get("script_source"))
             if row.get("keyframes"):
                 ds.write_row_keyframes(number, workflow, row.get("kf_fields") or {}, verbose=True,
                                        keep_pictures=row.get("keep_pictures") or (), workflow_id=workflow_id)
@@ -3082,7 +3083,7 @@ ROUTES = {
     ("GET", "/api/manage-rows"): h_manage_rows,
     ("POST", "/api/manage/spec"): h_spec_row_save,
     ("POST", "/api/manage/write-scripts"): h_write_scripts,
-    ("POST", "/api/manage/rewrite-script"): h_rewrite_script,
+    ("POST", "/api/manage/switch-format"): h_switch_format,
     ("POST", "/api/manage/clear-content"): h_manage_clear_content,
     ("POST", "/api/manage/keyframes"): h_keyframes_row_save,
     ("POST", "/api/manage/image"): h_image_upload,
@@ -3427,7 +3428,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.27.1</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.28.0</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
@@ -9739,7 +9740,9 @@ function scriptHtml(p) {
     + (p.extra.length ? `<div class="sc-extra">${lines(p.extra, 'sc-x')}</div>` : '')
     + (p.scene.length ? `<div class="sc-scene"><span class="sc-k">Scene</span>${lines(p.scene, 'sc-x')}</div>` : '')
     + `<ol class="sc-beats">${p.beats.map(b => `<li class="sc-beat"><span class="sc-time sc-part"${at(b.time)}>${show(b.start)}&ndash;${show(b.end)}</span><div class="sc-body">`
-      + lines(b.video, 'sc-video') + b.audio.map(say).join('') + '</div></li>').join('')}</ol></div>`;
+      // In the order written: a step can hold several actions and lines.
+      + [...b.video.map(v => [v.at[0], lines([v], 'sc-video')]), ...b.audio.map(a => [a.line.at[0], say(a)])]
+        .sort((x, y) => x[0] - y[0]).map(x => x[1]).join('') + '</div></li>').join('')}</ol></div>`;
 }
 function toggleScriptView(ev) {
   ev.stopPropagation();
@@ -10141,69 +10144,55 @@ document.addEventListener('click', (ev) => {
   setManageRowOpen(Number(tr.dataset.number), true);
 }, true);
 
-// How this video's script is laid out (v1.27.0): its own format, or the
-// Creative tab's. Saved with the script, like its workflow. A script that is
-// in another format stays as it is until someone has it rewritten.
+// How this video's script is laid out. The pill that is on is the format the
+// script in the box is in, which is what gets sent to the video model. Another
+// pill lays the same words out again (script_formats.py, no AI). With no script
+// yet, the pills say how it will be written. data-format: that choice, "" for
+// the Creative tab's. data-source: the script this one was made from, so going
+// back brings its times back.
 const scriptFormatById = id => (state.scriptFormats || []).find(f => f.id === id) || { id, label: '', help: '' };
-function scriptFormatOf(text) {
-  return parseScript(text) ? 'timeline' : /^[ \t*#]*(INT|EXT|I\/E)\b[.\/ ]/m.test(text) ? 'screenplay' : 'paragraph';
+function scriptFormatOf(text) {        // as script_formats.of_text
+  const t = text || '';
+  if (/\d{1,3}:\d{2}\s*[-\u2013\u2014]\s*\d{1,3}:\d{2}/.test(t)
+      || /^[ \t*#]*(?:\[[^\]\n]{2,40}\][ \t]*:|\[?(?:scene setup|timeline\b[^\n:]{0,30})\]?[ \t*]*:|[-*][ \t]*(?:video|audio)[ \t]*:)/im.test(t)) return 'timeline';
+  return /^[ \t*#]*(?:INT|EXT|I\/E)\b[.\/ ]/m.test(t) ? 'screenplay' : 'paragraph';
 }
+const scriptFormatUsed = (own, text) => (text || '').trim() ? scriptFormatOf(text) : own || state.projectScriptFormat;
 // The top of the script's own box (app.css joins the two): its heading, then
 // the formats as on Creative. It is a cell of its own because the script's is
-// drawn again on every edit. data-format: "" follows the Creative tab.
+// drawn again on every edit.
 function scriptFormatCellHtml(row) {
-  const own = row.script_format || '', used = own || state.projectScriptFormat;
-  return `<td class="tp-format" data-format="${esc(own)}">${taleFieldHelpHtml('positive_prompt')}
+  const own = row.script_format || '', used = scriptFormatUsed(own, row.positive_prompt);
+  return `<td class="tp-format" data-format="${esc(own)}" data-source="${esc(row.script_source || '')}">${taleFieldHelpHtml('positive_prompt')}
     <div class="cp-chips cp-chips-wide" role="radiogroup" aria-label="Script format">
       ${(state.scriptFormats || []).map(f => `<label class="cp-chip"><input type="radio" name="tp-format-${row.number}" value="${esc(f.id)}"${f.id === used ? ' checked' : ''} onchange="pickScriptFormat(${row.number}, this.value)"><span>${esc(f.label)}</span></label>`).join('')}
-    </div><div class="tp-format-note" aria-live="polite">${scriptFormatNoteHtml(row.number, own, row.positive_prompt)}</div></td>`;
+    </div><p class="tp-format-note">${esc(scriptFormatById(used).help)}</p><p class="tp-format-said" role="status"></p></td>`;
 }
-function pickScriptFormat(number, id) {
-  document.querySelector(`tr[data-number="${number}"] .tp-format`).dataset.format = id === state.projectScriptFormat ? '' : id;
-  updateManagePrimaryButton();
-  updateManageRevertButtons();
+// The pills follow the script: typing or pasting another layout turns its pill on.
+function showScriptFormat(cell) {
+  if (cell.dataset.busy) return;
+  const used = scriptFormatUsed(cell.dataset.format, getCellValue(cell.closest('tr'), 'positive_prompt'));
+  cell.querySelectorAll('input').forEach(p => { p.checked = p.value === used; });
+  cell.querySelector('.tp-format-note').textContent = scriptFormatById(used).help;
 }
-function scriptFormatNoteHtml(number, own, text) {
-  const wanted = scriptFormatById(own || state.projectScriptFormat);
-  const now = (text || '').trim() ? scriptFormatById(scriptFormatOf(text)) : null;
-  const only = wanted.id === state.projectScriptFormat ? '' : 'This video only. ';
-  if (!now || now.id === wanted.id) return `<p>${only}${esc(wanted.help)}</p>`;
-  return `<p>${only}The script here is written as a ${esc(now.label.toLowerCase())}.</p>
-    <button type="button" class="mf-rewrite" onclick="rewriteScript(${number})" title="Same story and lines, new layout. The AI writes it, and you save it if you like it.">Rewrite as ${esc(wanted.label.toLowerCase())}</button>`;
-}
-function scriptFormatNote(number) {
-  const tr = document.querySelector(`tr[data-number="${number}"]`), cell = tr && tr.querySelector('.tp-format');
-  if (!cell || cell.dataset.busy) return;
-  const html = scriptFormatNoteHtml(number, cell.dataset.format, getCellValue(tr, 'positive_prompt'));
-  const note = tr.querySelector('.tp-format-note');
-  if (note.dataset.html !== html) { note.innerHTML = html; note.dataset.html = html; }
-}
-async function rewriteScript(number) {
+async function pickScriptFormat(number, id) {
   const tr = document.querySelector(`tr[data-number="${number}"]`), cell = tr.querySelector('.tp-format');
-  const pills = cell.querySelectorAll('input');
-  const btn = tr.querySelector('.mf-rewrite'), text = getCellValue(tr, 'positive_prompt');
-  cell.dataset.busy = '1';
-  btn.disabled = true;
-  pills.forEach(p => { p.disabled = true; });
-  btn.innerHTML = '<span class="mf-spinner"></span>Rewriting…';
-  let said = '';
-  try {
-    const r = await api('POST', '/api/manage/rewrite-script', { project: state.project, number, text, script_format: cell.dataset.format });
-    if (!tr.isConnected) return;
-    if (getCellValue(tr, 'positive_prompt') !== text) said = 'You changed the script meanwhile, so yours was kept.';
-    else {
-      setCellValue(tr, 'positive_prompt', r.text);
-      said = 'Rewritten. Read it, then save.';
-      const fold = document.querySelector('#tale-page:not(.tp-show-details) [data-tale-details]');
-      if (fold) fold.click();
-    }
-  } catch (e) { said = e.message.replace(/^\[dream_step\] /, ''); }
-  delete cell.dataset.busy;
-  pills.forEach(p => { p.disabled = false; });
-  const note = tr.querySelector('.tp-format-note');
-  delete note.dataset.html;
-  scriptFormatNote(number);
-  note.insertAdjacentHTML('beforeend', `<p class="tp-format-said" role="status">${esc(said)}</p>`);
+  const text = getCellValue(tr, 'positive_prompt'), said = cell.querySelector('.tp-format-said');
+  const own = id === state.projectScriptFormat ? '' : id;
+  said.textContent = '';
+  if (text.trim()) {
+    cell.dataset.busy = '1';
+    try {
+      const r = await api('POST', '/api/manage/switch-format', { project: state.project, text, script_format: id, source: cell.dataset.source });
+      if (!tr.isConnected) return;
+      if (getCellValue(tr, 'positive_prompt') === text) {
+        setCellValue(tr, 'positive_prompt', r.text);
+        cell.dataset.source = r.source;
+        cell.dataset.format = own;
+      }
+    } catch (e) { said.textContent = e.message; }
+    delete cell.dataset.busy;
+  } else cell.dataset.format = own;
   updateManagePrimaryButton();
   updateManageRevertButtons();
 }
@@ -10259,6 +10248,14 @@ function takeWorkflows(data) {
   state.scriptFormats = data.script_formats || [];
   state.projectScriptFormat = data.script_format;
   return data;
+}
+// A row read again after a save replaces the old one in the list too, or a
+// video opened a second time shows its text from before the save.
+function keepFreshRow(row) {
+  for (const rows of [state.manageRows, state.tales && state.tales.rows]) {
+    const i = rows ? rows.findIndex(r => r.number === row.number) : -1;
+    if (i >= 0) rows[i] = row;
+  }
 }
 // One the tool no longer has still shows its pictures, by its family.
 function workflowOfRow(row, id = row.workflow_id) {
@@ -10866,8 +10863,7 @@ async function renameSlotImage(number, workflow, fromSlot, toSlot) {
     const ref = (state.refSlot || {})[number];
     if (ref === fromSlot || ref === toSlot) state.refSlot[number] = ref === fromSlot ? toSlot : fromSlot;
     const data = takeWorkflows(await api('GET', `/api/manage-rows?project=${encodeURIComponent(state.project)}&numbers=${number}`));
-    const idx = state.manageRows.findIndex(r => r.number === number);
-    if (idx >= 0) state.manageRows[idx] = data.rows[0];
+    keepFreshRow(data.rows[0]);
     renderManageRowSlots(number);
   } catch (e) { alert(e.message); }
 }
@@ -10906,8 +10902,7 @@ async function generateSlotKeyframeImage(number, slot, type) {
       project: state.project, number, type, slot, prompt_text: promptText, base,
     });
     const data = takeWorkflows(await api('GET', `/api/manage-rows?project=${encodeURIComponent(state.project)}&numbers=${number}`));
-    const idx = state.manageRows.findIndex(r => r.number === number);
-    if (idx >= 0) state.manageRows[idx] = data.rows[0];
+    keepFreshRow(data.rows[0]);
     renderManageRowSlots(number);
     const results = document.getElementById('manage-results');
     if (results) results.innerHTML = `<pre>#${number} (${slot}): new picture generated -- the next render uses it.</pre>`;
@@ -10934,8 +10929,7 @@ function renderManageRowSlots(number) {
 
 async function refreshManageRow(number) {
   const data = takeWorkflows(await api('GET', `/api/manage-rows?project=${encodeURIComponent(state.project)}&numbers=${number}`));
-  const idx = state.manageRows.findIndex(r => r.number === number);
-  if (idx >= 0) state.manageRows[idx] = data.rows[0];
+  keepFreshRow(data.rows[0]);
   renderManageRowSlots(number);
 }
 
@@ -11111,8 +11105,7 @@ function uploadSlotImageFile(number, slot, file) {
           project: state.project, number, slot, filename: file.name, data_base64: base64,
         });
         const data = takeWorkflows(await api('GET', `/api/manage-rows?project=${encodeURIComponent(state.project)}&numbers=${number}`));
-        const idx = state.manageRows.findIndex(r => r.number === number);
-        if (idx >= 0) state.manageRows[idx] = data.rows[0];
+        keepFreshRow(data.rows[0]);
       } catch (e) { alert(e.message); }
       resolve();
     };
@@ -11135,7 +11128,8 @@ function readManageRow(tr) {
   const kfFields = {};
   tr.querySelectorAll('.mf-slot-prompt').forEach(el => { kfFields[el.dataset.field] = el.value; });
   const format = tr.querySelector('.tp-format');       // only on a video's own page
-  return { number, type, workflow_id: wf.id, slots: wf.slots, fields, note, kfFields, script_format: format ? format.dataset.format : undefined };
+  return { number, type, workflow_id: wf.id, slots: wf.slots, fields, note, kfFields, script_format: format ? format.dataset.format : undefined,
+           script_source: format ? format.dataset.source : undefined };
 }
 
 // Strict "differs from what's on disk" -- used for the unsaved-changes
@@ -11256,7 +11250,7 @@ async function saveManageRowContent(row, tr, keepPictures = []) {
     try {
       const r = await api('POST', '/api/manage/spec', {
         project: state.project, number: current.number, type: current.type, workflow_id: current.workflow_id,
-        fields: current.fields, note: current.note, verbose: true, script_format: current.script_format,
+        fields: current.fields, note: current.note, verbose: true, script_format: current.script_format, script_source: current.script_source,
       });
       results.push({ ok: r.ok, what: `#${current.number} script`, log: r.log || '' });
     } catch (e) { results.push({ ok: false, what: `#${current.number} script`, log: e.message }); }
@@ -11348,8 +11342,7 @@ async function reloadManageRowFromDisk(number, tr) {
   try {
     const data = takeWorkflows(await api('GET', `/api/manage-rows?project=${encodeURIComponent(state.project)}&numbers=${number}`));
     const freshRow = data.rows[0];
-    const idx = state.manageRows.findIndex(r => r.number === number);
-    if (idx >= 0) state.manageRows[idx] = freshRow;
+    keepFreshRow(freshRow);
     tr.outerHTML = manageRowHtml(freshRow);
     updateManagePrimaryButton();
   updateManageRevertButtons();
@@ -11381,7 +11374,7 @@ async function restoreManageRowSnapshot(number, snapshot, tr) {
                         negative_prompt: snapshot.negative_prompt, description: snapshot.description, tags: snapshot.tags };
       // text_only: an undo must never be answered with a fresh AI draft.
       const post = async (path, postFields) => {
-        const r = await api('POST', path, { project: state.project, number, type, workflow_id: (workflowById(wf.id) || {}).id, fields: postFields, note: '', text_only: true, script_format: snapshot.script_format,
+        const r = await api('POST', path, { project: state.project, number, type, workflow_id: (workflowById(wf.id) || {}).id, fields: postFields, note: '', text_only: true, script_format: snapshot.script_format, script_source: snapshot.script_source,
           keep_pictures: ['image', ...FML2V_SLOTS] });
         if (!r.ok) throw new Error(r.log);
       };
@@ -11416,7 +11409,7 @@ async function runManageSave(selected) {
       if (!spec && !keyframes) continue;
       state.manageRowSnapshots[row.number] = row;
       rows.push({ number: current.number, type: current.type, workflow_id: current.workflow_id, fields: current.fields, note: current.note,
-        script_format: current.script_format, spec, keyframes, kf_fields: current.kfFields, keep_pictures: keep[row.number] || [] });
+        script_format: current.script_format, script_source: current.script_source, spec, keyframes, kf_fields: current.kfFields, keep_pictures: keep[row.number] || [] });
     }
     if (!rows.length) {
       document.getElementById('manage-results').innerHTML = '<div class="card"><pre>Nothing changed -- no rows needed a save.</pre></div>';
@@ -11755,7 +11748,7 @@ async function saveManageText(numbers) {
       let error = '', wrote = false;
       try {
         if (specFieldsDirty(row, current)) {
-          const r = await api('POST', '/api/manage/spec', { ...body, fields: current.fields, note: '', script_format: current.script_format });
+          const r = await api('POST', '/api/manage/spec', { ...body, fields: current.fields, note: '', script_format: current.script_format, script_source: current.script_source });
           if (r.ok) wrote = true; else error = r.log;
         }
         if (!error && kfDirty) {
@@ -11765,7 +11758,7 @@ async function saveManageText(numbers) {
         if (wrote) {
           state.manageRowSnapshots[number] = row;
           const data = takeWorkflows(await api('GET', `/api/manage-rows?project=${encodeURIComponent(state.project)}&numbers=${number}`));
-          state.manageRows[state.manageRows.findIndex(r => r.number === number)] = data.rows[0];
+          keepFreshRow(data.rows[0]);
           if (kfDirty && !error) renderManageRowSlots(number);
         }
       } catch (e) { error = e.message; }
@@ -11787,7 +11780,7 @@ async function saveManageText(numbers) {
 
 function updateManagePrimaryButton() {
   const btn = document.getElementById('manage-run-video-btn');
-  document.querySelectorAll('#tale-page .tp-format').forEach(el => scriptFormatNote(parseInt(el.closest('tr').dataset.number, 10)));
+  document.querySelectorAll('#tale-page .tp-format').forEach(showScriptFormat);
   if (!btn || btn.dataset.activeJobIds) return;
   try {
     const selected = manageSelectedRows();
@@ -13496,7 +13489,7 @@ function cpLooksTidy() {
 const CP_TIPS = {
   genre: 'The kind of channel in a word or two, such as comedy or cooking. Sent with every idea and script.',
   jokes: 'For funny channels. Before each script the AI thinks of six jokes, picks one, and writes the script around it. That is two more short requests per script, billed if you write with Gemini. Until you change it, it follows the genre.',
-  format: 'How each script is laid out for the video model. If a video mixes up the order or the voices, another format may help. It applies to scripts written from now on. A video can have its own on its page.',
+  format: 'How each script is laid out for the video model. If a video mixes up the order or the voices, another format may help. It applies to scripts written from now on. A script you already have can be switched on its video\'s page.',
   looks: 'How the videos look. Each video gets one at random. Sent with every idea, script and picture description.',
   directive: "What each idea needs, such as one animal and one problem it can't fix. Sent with every idea and script. If empty, ideas follow only the genre and rules.",
   length: 'How long each video is. Scripts are timed to it, and each finished video is checked against it.',

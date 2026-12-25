@@ -1381,9 +1381,9 @@ body.new-shell:not(.chat-open) .sidebar { display: none; }
 #tale-page.tp-show-details .manage-table tbody tr:has(> td.tp-format) td[data-field="positive_prompt"] { margin-top: -12px; border-top: 0; border-top-left-radius: 0; border-top-right-radius: 0; }
 #tale-page .manage-table tbody tr:has(> td.tp-format) td[data-field="positive_prompt"]::before,
 #tale-page .manage-table tbody tr:has(> td.tp-format) td[data-field="positive_prompt"] > .tp-field-help { display: none; }
-#tale-page .tp-format .cp-chip input:disabled + span { opacity: 0.5; }
 #tale-page .tp-format p { margin: 6px 0 0; font-size: 13px; color: var(--muted-fg); }
-#tale-page .tp-format .mf-rewrite { margin-top: 8px; min-height: 40px; }
+#tale-page .tp-format .tp-format-said { color: var(--fg); }
+#tale-page .tp-format-said:empty { display: none; }
 #tale-page td[data-field="note"]::before { content: "AI direction (optional): steer what gets written"; }
 #tale-page td[data-field="negative_prompt"] { order: 5; }   /* right under the script: the two prompts are read together */
 #tale-page td[data-field="negative_prompt"]::before { content: "Negative prompt: what to keep out, few words"; }

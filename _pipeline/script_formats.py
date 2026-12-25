@@ -122,3 +122,176 @@ def layout_text(kind, seconds, purpose):
             "beats), this layout wins and the rest of that rule still counts.\n\n"
             "This example shows the layout only. Its owl and its lines are not a suggestion: what happens, who "
             "is in it and how they speak come from this project's rules and this video's idea.\n\n" + example(kind))
+
+
+# --- From one format to another, by rule and without an AI (the user, 25 Dec
+# 2026: "if switched from timeline to paragraph it removes the times"). ---
+# In between, a script is a list of parts in the order they happen:
+#   ("time", "00:00-00:05"), ("scene", text), ("act", text), ("sound", text),
+#   ("say", who, how the voice sounds, the words)
+
+_TIME_LINE = re.compile(r"^\[?(\d{1,3}:\d{2})\s*[-\u2013\u2014]\s*(\d{1,3}:\d{2})\]?\s*:?\s*(.*)$")
+_VOICE = re.compile(r"^(voice\s+\w+)\s*(?:\[([^\]]*)\]|\(([^)]*)\))?\s*:\s*(.*)$", re.I)
+_QUOTED = re.compile(r"^[\"\u201c]([^\"\u201c\u201d]*)[\"\u201d]\s*(.*)$")
+_SAID = re.compile(r"(?<!\S)(Voice \w+|The [\w'-]+(?: [\w'-]+){0,2}?)(?: \(([^()]*)\))? says, \"([^\"]*)\"")
+_CUE = re.compile(r"^([A-Z][A-Z0-9 .'-]*?)\s*(?:\(([^()]*)\))?$")
+# A timeline doesn't say whether it is indoors, so nothing is made up.
+_ANY_PLACE = "INT./EXT. SCENE"
+
+
+def _sentence(text):
+    text = " ".join(text.split())
+    return text if not text or re.search(r"[.!?:,;\u2026][\"'\u201d)]*$", text) else text + "."
+
+
+def _from_timeline(text):
+    parts, timed = [], False
+    for line in filter(None, (raw.strip() for raw in text.split("\n"))):
+        scene = re.match(r"^\[?scene setup\]?\s*:?\s*(.*)$", line, re.I)
+        time = _TIME_LINE.match(line)
+        if scene and not timed:
+            parts.append(("scene", scene[1]))
+        elif re.match(r"^\[?timeline[^\]:]*\]?\s*:?\s*$", line, re.I):
+            continue
+        elif time:
+            timed = True
+            parts += [("time", f"{time[1]}-{time[2]}"), ("act", time[3])]
+        elif not timed:
+            parts.append(("scene", re.sub(r"^\[[^\]]{2,40}\]\s*:\s*", "", line)))
+        else:
+            item = re.sub(r"^[-*\u2022]\s*", "", line)
+            audio = re.match(r"^audio\s*:\s*(.*)$", item, re.I)
+            if not audio:
+                parts.append(("act", re.sub(r"^(?:video|\[[^\]]{2,40}\])\s*:\s*", "", item, flags=re.I)))
+                continue
+            voice = _VOICE.match(audio[1])
+            if not voice:
+                # "No speech." only fills the line a beat has to have.
+                parts.append(("sound", re.sub(r"^no speech\b[.,;:]?\s*", "", audio[1], flags=re.I)))
+                continue
+            quoted = _QUOTED.match(voice[4])
+            words, rest = (quoted[1], quoted[2]) if quoted else (re.sub(r"[\"\u201c\u201d]", "'", voice[4]), "")
+            parts += [("say", voice[1], voice[2] or voice[3] or "", words), ("sound", rest)]
+    return parts
+
+
+def _from_paragraph(text):
+    parts, at = [], 0
+    text = " ".join(text.split())
+    for said in _SAID.finditer(text):
+        who = said[1]
+        # "The cat (low voice) says" is a speaker; "The cat says" may be prose.
+        if who.startswith("The ") and said[2] is None:
+            continue
+        parts += [("act", text[at:said.start()].strip()),
+                  ("say", who if who.startswith("Voice ") else who[4:], said[2] or "", said[3])]
+        at = said.end()
+    return parts + [("act", text[at:].strip())]
+
+
+def _from_screenplay(text):
+    parts, lines, i = [], [line.strip() for line in text.split("\n")], 0
+    while i < len(lines):
+        line = lines[i]
+        i += 1
+        if _HEADING.match(line):
+            if line != _ANY_PLACE:
+                place = re.sub(r"^[*# ]*(INT\.?/EXT|I/E|INT|EXT)[. ]*", "", line)
+                where = {"INT": "Interior, ", "EXT": "Exterior, "}.get(re.match(r"[*# ]*(INT\.?/EXT|I/E|INT|EXT)", line)[1], "")
+                place = where + ", ".join(p.strip() for p in place.split(" - ")).lower()
+                parts.append(("act", _sentence(place[:1].upper() + place[1:])))
+            continue
+        cue = _CUE.match(line)
+        after = next((j for j in range(i, len(lines)) if lines[j]), None)
+        if cue and after is not None:
+            how = cue[2] or ""
+            aside = re.match(r"^\(([^()]*)\)$", lines[after])
+            if aside and not how:
+                how, after = aside[1], after + 1
+            quoted = _QUOTED.match(lines[after]) if after < len(lines) else None
+            if quoted:
+                parts += [("say", cue[1].strip().capitalize() if not cue[1].startswith("VOICE ")
+                           else "Voice " + cue[1][6:].strip(), how, quoted[1]), ("act", quoted[2])]
+                i = after + 1
+                continue
+        parts.append(("act", line))
+    return parts
+
+
+def _to_timeline(parts, seconds):
+    out = ["[Timeline & Audio Sync]:", f"00:00-{seconds // 60:02d}:{seconds % 60:02d}:"]
+    letters = {}
+    for part in parts:
+        if part[0] == "say":
+            who, how = part[1], part[2]
+            if not who.lower().startswith("voice "):
+                how = ", ".join(filter(None, (who.lower(), how)))
+            if who not in letters:
+                free = (c for c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ" if f"Voice {c}" not in letters.values())
+                letters[who] = who if who.startswith("Voice ") else f"Voice {next(free)}"
+            out.append(f"- Audio: {letters[who]}{f' [{how}]' if how else ''}: \"{part[3]}\"")
+        else:
+            out.append(f"- {'Audio' if part[0] == 'sound' else 'Video'}: {part[1]}")
+    return "\n".join(out)
+
+
+def _to_paragraph(parts):
+    out = []
+    for part in parts:
+        if part[0] == "say":
+            who = part[1] if part[1].startswith("Voice ") else f"The {part[1].lower()}"
+            out.append(f"{who} ({part[2]}) says, \"{part[3]}\"" if part[2] else f"{who} says, \"{part[3]}\"")
+        else:
+            out.append(_sentence(part[1][:1].upper() + part[1][1:]))
+    return " ".join(out)
+
+
+def _to_screenplay(parts):
+    out, run = [_ANY_PLACE], []
+    for part in parts + [("end",)]:
+        if part[0] in ("act", "sound"):
+            run.append(_sentence(part[1][:1].upper() + part[1][1:]))
+            continue
+        if run:
+            out.append(" ".join(run))
+            run = []
+        if part[0] == "scene":
+            out.append(_sentence(part[1]))
+        elif part[0] == "say":
+            out.append(f"{part[1].upper()}{f' ({part[2]})' if part[2] else ''}\n\"{part[3]}\"")
+    return "\n\n".join(out)
+
+
+def convert(text, kind, seconds):
+    """text in another format: the same words, only laid out differently. The
+    times go when the new format has none. A script without times becomes one
+    step over the whole length."""
+    now = of_text(text)
+    if clean(kind) == now or not text.strip():
+        return text
+    parts = {"timeline": _from_timeline, "paragraph": _from_paragraph, "screenplay": _from_screenplay}[now](text)
+    parts = [p for p in parts if p[0] == "say" or p[1].strip()]
+    if kind == "timeline":
+        return _to_timeline(parts, seconds)
+    out = _to_paragraph([p for p in parts if p[0] != "time"]) if kind == "paragraph" else _to_screenplay(parts)
+    if of_text(out) != kind:
+        raise ValueError("This script has a time or a label inside its text, so it can't be changed to this format. "
+                         "Take that out first.")
+    return out
+
+
+def belongs(source, text, seconds):
+    """Whether text is still what source turns into: nobody edited it since."""
+    try:
+        return bool(source) and of_text(source) != of_text(text) and \
+            convert(source, of_text(text), seconds).strip() == (text or "").strip()
+    except ValueError:
+        return False
+
+
+def switch(text, kind, source, seconds):
+    """(text in kind, the script it was made from). Going back gives that
+    script again, times and all, for as long as text wasn't edited."""
+    base = source if belongs(source, text, seconds) else text
+    out = convert(base, kind, seconds)
+    return out, "" if out == base else base

@@ -1374,6 +1374,29 @@ def video_script_format(spec):
     return own if own in script_formats.IDS else project_script_format()
 
 
+def _rewritten_format(spec):
+    """script_format for a script an AI is about to change: the one it is in
+    now, so a change asked for in a paragraph comes back as a paragraph."""
+    text = (spec or {}).get("positive_prompt") or ""
+    kind = script_formats.of_text(text) if text.strip() else video_script_format(spec)
+    return "" if kind == project_script_format() else kind
+
+
+def switch_script_format(text, kind, source):
+    """The script in the box in another format, not saved: (text, the script
+    it was made from). See script_formats.switch."""
+    return script_formats.switch(text or "", script_formats.clean(kind), source or "", project_render_settings()[2])
+
+
+def _script_source(spec):
+    """The script this one was made from, while it still is that script in
+    another layout. Kept to switch back to with its times; never sent to a
+    model."""
+    source = spec.get("script_source")
+    return source if isinstance(source, str) and script_formats.belongs(
+        source, spec.get("positive_prompt") or "", project_render_settings()[2]) else ""
+
+
 def project_default_choice():
     """The workflow a new video of this project starts with: the project's
     own, or the one in Settings. A project saved before v1.17.0 has only the
@@ -1952,7 +1975,7 @@ def build_spec_request_payload(number, note=None, workflow=None):
     elif existing_spec:
         existing_spec_for_prompt = {k: v for k, v in existing_spec.items()
                                      if k not in CODE_OWNED_SPEC_FIELDS
-                                     and k not in ("workflow_settings", "script_format")}
+                                     and k not in ("workflow_settings", "script_format", "script_source")}
     else:
         existing_spec_for_prompt = None
 
@@ -2217,7 +2240,7 @@ def add_joke(number, payload, verbose=False):
 
 
 def write_row_spec(number, workflow, fields, note, verbose=False, show_existing_for_note=False,
-                   text_only=False, workflow_id=None, script_format=None):
+                   text_only=False, workflow_id=None, script_format=None, script_source=None):
     """One manage-table row's spec write -- fields is every editable base
     field as currently shown in the table (blank string for "not filled
     in"). Non-blank fields are locked verbatim; blank ones are always
@@ -2262,6 +2285,8 @@ def write_row_spec(number, workflow, fields, note, verbose=False, show_existing_
         code_owned["script_format"] = script_formats.clean(script_format)
     elif script_format == "" and existing_on_disk.get("script_format"):
         code_owned["script_format"] = ""
+    if note and "positive_prompt" in naive_locked_fields:
+        code_owned["script_format"] = _rewritten_format(naive_locked_fields)
 
     # With a note given, only a field that actually DIFFERS from what's on
     # disk counts as human-locked -- otherwise every pre-filled, untouched
@@ -2284,6 +2309,11 @@ def write_row_spec(number, workflow, fields, note, verbose=False, show_existing_
         spec = dict(existing_on_disk)
         spec.update(locked_fields)
         spec.update(code_owned)
+        if script_source is not None:
+            spec["script_source"] = script_source
+        spec["script_source"] = _script_source(spec)
+        if not spec["script_source"]:
+            del spec["script_source"]
         # payload is None means schema_hint ended up empty -- every base
         # field is in locked_fields, whether because AI is genuinely done
         # (no note: any non-blank field counts) or because the human
@@ -2360,6 +2390,8 @@ def generate_feedback_revision(number, workflow, fields, note, verbose=False, ma
                                      slots=frame_slots(code_owned))
     if payload is None:
         return None, model_label
+    code_owned["script_format"] = _rewritten_format({**existing_on_disk, **locked_fields})
+    payload["script_format"] = video_script_format(code_owned)
     add_joke(number, payload, verbose=verbose)
     field_schema_hint = payload["schema_hint"]
     payload["schema_hint"] = {
@@ -2443,44 +2475,6 @@ def generate_feedback_revision(number, workflow, fields, note, verbose=False, ma
                                f"exact error -- fix it and answer again, full JSON object, same "
                                f"schema:\n{e}")
     return {"kind": "error", "text": "the model never produced a usable answer"}, model_label
-
-
-def rewrite_script(number, text, script_format, max_tries=3):
-    """The same script in another layout, returned and never saved: the page
-    puts it in the script box, where the person reads it and saves it. Only
-    the layout and the script are sent, not the project's rules: they are for
-    writing a story, and this one is written."""
-    kind = script_formats.clean(script_format or project_script_format())
-    if not (text or "").strip():
-        raise SystemExit(f"[dream_step] #{number}: there is no script to rewrite yet.")
-    prompt = (
-        f"=== SCRIPT FORMAT (how the script is laid out) ===\n{script_format_text(kind)}\n\n"
-        "=== TASK ===\nWrite the script below again in this SCRIPT FORMAT. It stays the same video: the same place, "
-        "characters, voices and look, everything that happens in the same order, and every spoken word exactly as it "
-        "is. Leave out what only belongs to its old layout. Add nothing new.\n\n"
-        f"The script:\n---\n{text.strip()}\n---\n\n"
-        'Reply with ONLY a JSON object of this shape, no prose, no markdown fences:\n{"positive_prompt": "string"}')
-    ask_again, problem = "", ""
-    for _ in range(max_tries):
-        try:
-            script = _creative_completion(prompt + ask_again)[0].get("positive_prompt")
-        except RuntimeError as e:
-            print(f"[dream_step] #{number}: rewriting the script failed: {e}", flush=True)
-            raise SystemExit("[dream_step] The AI didn't answer, so nothing was changed. "
-                             "Check its connection in Settings, then try again.")
-        try:
-            spec = _validate_and_normalize_spec(number, {
-                **{field: "-" for field in REQUIRED_SPEC_FIELDS}, "negative_prompt": "text", "workflow": "fp8_t2v",
-                "script_format": kind, "positive_prompt": script})
-            if script_formats.of_text(spec["positive_prompt"]) != kind:
-                raise SystemExit("the script is still in its old layout.")
-            return spec["positive_prompt"]
-        except SystemExit as e:
-            problem = e
-            ask_again = f"\n\nYour previous answer failed validation with this exact error -- fix it and answer again:\n{e}"
-    print(f"[dream_step] #{number}: rewriting the script failed: {problem}", flush=True)
-    raise SystemExit(f"[dream_step] The AI's answer wasn't in the new format after {max_tries} tries. "
-                     f"Nothing was changed. Try again.")
 
 
 def accept_feedback_revision(number, content):
@@ -3130,6 +3124,7 @@ def get_manage_row(number):
         "fml_prompts": {"first": kf.get("first", ""), "middle": kf.get("middle", ""), "last": kf.get("last", "")},
         "guide_strengths": guide_strengths,
         "workflow_settings": _settings_in(spec),
+        "script_source": _script_source(spec),
         "script_format": spec.get("script_format") if spec.get("script_format") in script_formats.IDS else "",
         "rendered": entry is not None,
         "uploaded": bool(entry and entry.get("published")),

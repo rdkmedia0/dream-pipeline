@@ -197,6 +197,15 @@ class VideoFormatTest(Fixture):
         self.assertNotIn("[Timeline & Audio Sync]", call.call_args[0][0])
         self.assertEqual(result["content"]["positive_prompt"], new)
 
+    def test_feedback_keeps_the_format_the_script_is_in(self):
+        self.write(sf.example("paragraph"), text_only=True)            # no choice saved, the project writes timelines
+        with mock.patch.object(ds, "_creative_completion", return_value=(
+                {"response_type": "revision", "positive_prompt": sf.example("paragraph")}, [])) as call:
+            result, _ = ds.generate_feedback_revision(
+                7, "fp8_t2v", {**self.fields, "positive_prompt": sf.example("paragraph")}, "Blink.")
+        self.assertNotIn("[Timeline & Audio Sync]", call.call_args[0][0])
+        self.assertEqual(result["kind"], "revision")
+
     def test_one_script_and_several_pass_it_on(self):
         with mock.patch.object(ds, "write_row_spec") as write:
             web_ui.h_spec_row_save({}, {"project": PROJECT, "number": 7, "type": "t2v", "script_format": "paragraph"})
@@ -213,40 +222,73 @@ class VideoFormatTest(Fixture):
         self.assertEqual([f["id"] for f in rows["script_formats"]], list(sf.IDS))
 
 
-class RewriteTest(Fixture):
-    def rewrite(self, answers, kind="paragraph", text=ds.BEAT_FORMAT_EXAMPLE):
-        with mock.patch.object(ds, "_creative_completion", side_effect=[({"positive_prompt": a}, []) for a in answers]) as call, \
-                contextlib.redirect_stdout(io.StringIO()):
-            return ds.rewrite_script(7, text, kind), call
+TIMELINE = """[Scene Setup]: A meadow. A collie on the right.
 
-    def test_it_is_returned_and_not_saved(self):
-        for kind in NEW:
-            text, call = self.rewrite([sf.example(kind)], kind)
-            self.assertEqual(text, sf.example(kind))
-            self.assertIn(ds.BEAT_FORMAT_EXAMPLE, call.call_args[0][0])
-        self.assertFalse((self.data / "spec_007.json").exists())
+[Timeline & Audio Sync]:
+00:00-00:10:
+- Video: Three ducks stop in a row. The collie speaks.
+- Audio: Voice A [brisk young man]: "Three."
 
-    def test_back_to_a_timeline(self):
-        text, _ = self.rewrite([ds.BEAT_FORMAT_EXAMPLE], "timeline", sf.example("paragraph"))
-        self.assertEqual(text, ds.BEAT_FORMAT_EXAMPLE)
+00:10-00:24:
+- Video: A cat joins the row
+- Audio: No speech. Soft quacking."""
 
-    def test_the_old_layout_is_asked_again_even_when_it_is_the_saved_script(self):
-        ds.do_write_spec(7, json.dumps(self.spec(ds.BEAT_FORMAT_EXAMPLE)))
-        text, call = self.rewrite([ds.BEAT_FORMAT_EXAMPLE, sf.example("paragraph")])
-        self.assertEqual((text, call.call_count), (sf.example("paragraph"), 2))
-        self.assertIn("old layout", call.call_args[0][0])
 
-    def test_it_gives_up_and_says_nothing_changed(self):
-        with self.assertRaisesRegex(SystemExit, "Nothing was changed"):
-            self.rewrite([None, "An owl", ds.BEAT_FORMAT_EXAMPLE])
-        with mock.patch.object(ds, "_creative_completion", side_effect=RuntimeError("[WinError 10061]")), \
-                contextlib.redirect_stdout(io.StringIO()) as log, self.assertRaises(SystemExit) as said:
-            ds.rewrite_script(7, ds.BEAT_FORMAT_EXAMPLE, "paragraph")
-        self.assertIn("didn't answer", str(said.exception))
-        self.assertNotIn("10061", str(said.exception))
-        self.assertIn("10061", log.getvalue())
-        with self.assertRaisesRegex(SystemExit, "no script to rewrite"):
-            self.rewrite([], text=" ")
+class SwitchTest(Fixture):
+    """Another layout for the same words, by rule (the user, 25 Dec 2026:
+    "if switched from timeline to paragraph it removes the times")."""
+
+    def test_a_timeline_loses_times_and_labels(self):
+        self.assertEqual(sf.convert(TIMELINE, "paragraph", 24),
+                         'A meadow. A collie on the right. Three ducks stop in a row. The collie speaks. '
+                         'Voice A (brisk young man) says, "Three." A cat joins the row. Soft quacking.')
+        self.assertEqual(sf.convert(TIMELINE, "screenplay", 24),
+                         'INT./EXT. SCENE\n\nA meadow. A collie on the right.\n\nThree ducks stop in a row. The collie '
+                         'speaks.\n\nVOICE A (brisk young man)\n"Three."\n\nA cat joins the row. Soft quacking.')
+
+    def test_without_times_it_is_one_step_from_the_start(self):
+        text = "A cat sits on a mat. It says, \"Mine.\" It stays."
+        self.assertEqual(sf.convert(text, "timeline", 24), f"[Timeline & Audio Sync]:\n00:00-00:24:\n- Video: {text}")
+        self.assertIn("00:00-01:30:", sf.convert(sf.example("screenplay"), "timeline", 90))
+        self.assertIn('- Audio: Voice A [owl, low, slow voice]: "Nine o\'clock. All quiet."',
+                      sf.convert(sf.example("screenplay"), "timeline", 24))
+
+    def test_every_way_round_and_back_to_the_very_script(self):
+        for start in (TIMELINE, ds.BEAT_FORMAT_EXAMPLE, sf.example("paragraph"), sf.example("screenplay")):
+            for first in sf.IDS:
+                for second in sf.IDS:
+                    text, source = sf.switch(start, first, "", 24)
+                    text, source = sf.switch(text, second, source, 24)
+                    self.assertEqual(sf.of_text(text), second)
+                    self.assertEqual(sf.switch(text, sf.of_text(start), source, 24), (start, ""))
+
+    def test_an_edited_script_wins_over_the_one_it_came_from(self):
+        text, source = sf.switch(TIMELINE, "paragraph", "", 24)
+        text, source = sf.switch(text.replace("Three.", "Four."), "timeline", source, 24)
+        self.assertIn("Four.", text)
+        self.assertNotIn("00:10", text)
+        self.assertNotIn("00:10", source)
+
+    def test_a_time_inside_the_text_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "Take that out"):
+            sf.convert(TIMELINE.replace("A cat", "At 0:05-0:07 a cat"), "paragraph", 24)
+
+    def test_only_the_shown_format_is_the_positive_prompt(self):
+        fields = {"title": "t", "premise": "p", "negative_prompt": "text", "description": "d", "tags": "a"}
+        shown = web_ui.h_switch_format({}, {"project": PROJECT, "text": TIMELINE, "script_format": "paragraph"})
+        with contextlib.redirect_stdout(io.StringIO()):
+            ds.write_row_spec(7, "fp8_t2v", {**fields, "positive_prompt": shown["text"]}, None, text_only=True,
+                              script_format="paragraph", script_source=shown["source"])
+        spec = json.loads((self.data / "spec_007.json").read_text(encoding="utf-8"))
+        self.assertEqual(spec["positive_prompt"], shown["text"])
+        row = ds.get_manage_row(7)
+        self.assertEqual(row["script_source"], TIMELINE)
+        self.assertEqual(ds.switch_script_format(row["positive_prompt"], "timeline", row["script_source"])[0], TIMELINE)
+        self.assertNotIn("00:10", json.dumps(ds.build_spec_request_payload(7)))
+        # Another script saved: the old one is no longer kept.
+        with contextlib.redirect_stdout(io.StringIO()):
+            ds.write_row_spec(7, "fp8_t2v", {**fields, "positive_prompt": "A dog runs. It stops."}, None, text_only=True)
+        self.assertNotIn("script_source", json.loads((self.data / "spec_007.json").read_text(encoding="utf-8")))
 
 
 if __name__ == "__main__":
