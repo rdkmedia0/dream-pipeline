@@ -5339,6 +5339,8 @@ def renumber_positions(folder_name, location):
         blocked = None
         if n in published:
             blocked = "already on YouTube"
+        elif date_passed(n):
+            blocked = "its date has passed"
         else:
             staged = [s for s in ("image", "first", "middle", "last") if staged_upload_path(n, s)]
             if staged:
@@ -5393,6 +5395,8 @@ def renumber_media_folder(folder_name, location, new_number):
     target_entry = next((e for e in index if isinstance(e, dict) and e.get("number") == new_number), None)
     if target_entry and target_entry.get("published"):
         raise SystemExit(f"[dream_step] #{new_number} is already on YouTube")
+    if date_passed(new_number):
+        raise SystemExit(f"[dream_step] #{new_number}'s date has passed, so its place is fixed")
     source_entry = next((e for e in index if isinstance(e, dict) and e.get("number") == old_number
                          and e.get("folder") == folder_name), None)
     if source_entry and source_entry.get("published"):
@@ -5503,6 +5507,366 @@ def retitle_media_folder(folder_name, location):
     _write_index(index)
     print(f"[dream_step] renamed {folder_name!r} -> {new_folder!r}", flush=True)
     return {"folder": new_folder, "location": location, "number": number}
+
+
+def _swap_concept_lines(text, a, b):
+    """The concept list with #a's and #b's lines changing places. A number
+    without a line leaves none behind at the other one."""
+    lines = text.splitlines()
+    at = {n: next((i for i, l in enumerate(lines) if l.startswith(f"Tale #{n}:")), None) for n in (a, b)}
+    if at[a] is not None and at[b] is not None:
+        body = {n: lines[at[n]].split(":", 1)[1] for n in (a, b)}
+        lines[at[a]], lines[at[b]] = f"Tale #{a}:{body[b]}", f"Tale #{b}:{body[a]}"
+    elif at[a] is not None or at[b] is not None:
+        old, new = (a, b) if at[a] is not None else (b, a)
+        line = f"Tale #{new}:" + lines.pop(at[old]).split(":", 1)[1]
+        _insert_concept_line(lines, new, line)
+    return "\n".join(lines) + "\n"
+
+
+def _insert_concept_line(lines, number, line):
+    """Put a concept-list line where its number belongs."""
+    later = (i for i, l in enumerate(lines)
+             if (m := re.match(r"^Tale #(\d+):", l)) and int(m.group(1)) > number)
+    lines.insert(next(later, len(lines)), line)
+
+
+def _with_empty_slot(text, number):
+    """The concept list with number as an empty slot (see parse_concept_entry)."""
+    lines = [l for l in text.splitlines() if not l.startswith(f"Tale #{number}:")]
+    _insert_concept_line(lines, number, f"Tale #{number}:")
+    return "\n".join(lines) + "\n"
+
+
+def plan_numbers():
+    """Every number of the plan with its title, for choosing one to
+    exchange with, and the number a new row at the end would get."""
+    lines = {e.get("number"): e for e in _index_lines()}
+    concept = _concept_titles()
+    rows = []
+    for n in range(1, plan_end_number()):
+        spec, line = load_json(DATA_DIR / f"spec_{n:03d}.json", {}), lines.get(n) or {}
+        if spec or line or n in concept:
+            rows.append({"number": n, "title": spec.get("title") or line.get("title") or concept.get(n) or "",
+                         "uploaded": bool(line.get("published")), "imported": bool(line.get("imported")),
+                         "passed": date_passed(n)})
+    return {"rows": rows, "end": plan_end_number()}
+
+
+def swap_numbers(a, b=None):
+    """Two rows of the plan change places: each takes the other's number,
+    and with it the publish date. Without b, #a moves to a new number at the
+    end of the plan, and its old one stays there as an empty slot, waiting
+    for an idea like one whose idea was removed. Everything a row has goes along: script,
+    pictures, videos with their reserve, history and its YouTube link.
+
+    Nothing on YouTube is asked or changed, so it works while YouTube
+    can't be reached, and for videos already there: a number taken on
+    YouTube is settled when something is uploaded to it (see do_upload),
+    and compare_with_youtube lists what differs meanwhile. Either way
+    every number stays in the plan: they are publish dates.
+
+    A swap done again puts everything back. If a step fails, the ones before
+    it are undone."""
+    videos = list_media_folders(None)
+    end = plan_end_number(videos)
+    try:
+        a, b = int(a), end if b is None else int(b)
+    except (TypeError, ValueError):
+        raise SystemExit(f"[dream_step] a number must be a whole number, got {a!r} and {b!r}")
+    if a == b:
+        raise SystemExit(f"[dream_step] #{a} already has that number")
+    index = _index_lines()
+    known = (_spec_numbers() | set(_concept_titles()) | {e.get("number") for e in index}
+             | {v["number"] for v in videos})
+    for n in (a, b):
+        if n not in known and (n != end or n == a):
+            raise SystemExit(f"[dream_step] #{n} is not in the plan")
+        if load_json(DATA_DIR / f"spec_{n:03d}.json", {}).get("source") == "youtube":
+            raise SystemExit(f"[dream_step] #{n} was imported from the channel, so its number stays")
+        if date_passed(n):
+            raise SystemExit(f"[dream_step] #{n}'s date has passed, so its place is fixed")
+    for v in videos:
+        if v["number"] in (a, b) and v["number_owner"]:
+            raise SystemExit(f"[dream_step] #{v['number']} has a video of another title, {v['folder']!r}. "
+                             f"Rename or Renumber it first.")
+    other = {a: b, b: a}
+    label = get_episode_label()
+
+    def renamed(folder, n):
+        head = f"{label} #{n} "
+        return f"{label} #{other[n]} {folder[len(head):]}" if str(folder or "").startswith(head) else folder
+
+    concept_path, retry_path = find_concept_list_path(), _pending_upload_retry_path()
+    specs = {n: DATA_DIR / f"spec_{n:03d}.json" for n in (a, b)}
+    files = [INDEX_PATH, HISTORY_PATH, concept_path, retry_path, *specs.values()]
+    before = {p: p.read_bytes() if p.exists() else None for p in files}
+    done = []
+
+    def rename(src, dest):
+        src.rename(dest)
+        done.append((src, dest))
+
+    def change_places(base):
+        """The folders <base>/a and <base>/b."""
+        one, two, aside = base / str(a), base / str(b), base / f"_{a}"
+        if one.is_dir():
+            rename(one, aside)
+        if two.is_dir():
+            rename(two, one)
+        if aside.is_dir():
+            rename(aside, two)
+
+    try:
+        # Aside first: with the same title in both rows, one's new name is
+        # the other's old one.
+        moving = []
+        for v in videos:
+            if v["number"] in other:
+                src = _media_base(v["location"]) / v["folder"]
+                aside = src.parent / f"_moving {v['folder']}"
+                rename(src, aside)
+                moving.append((aside, v["folder"], renamed(v["folder"], v["number"])))
+        for aside, old, new in moving:
+            for p in list(aside.iterdir()):
+                if p.is_file() and p.name.startswith(old):
+                    rename(p, aside / (new + p.name[len(old):]))
+            rename(aside, aside.parent / new)
+        change_places(DATA_DIR / "uploads")
+        change_places(DATA_DIR / "earlier_pictures")
+
+        for n, path in specs.items():
+            if before[path] is None:
+                specs[other[n]].unlink(missing_ok=True)
+                continue
+            spec = json.loads(before[path].decode("utf-8"))
+            spec["number"] = other[n]
+            old = render_folder_name(label, n, spec.get("title", ""))
+            for key in ("image_path", "fml2v_first_image", "fml2v_middle_image", "fml2v_last_image"):
+                if isinstance(spec.get(key), str):
+                    spec[key] = "/".join(renamed(part, n) if part == old else part for part in spec[key].split("/"))
+                    spec[key] = spec[key].replace(f"_data/uploads/{n}/", f"_data/uploads/{other[n]}/")
+            specs[other[n]].write_text(json.dumps(spec, indent=2, ensure_ascii=False), encoding="utf-8")
+
+        for e in index:
+            if e.get("number") in other:
+                e["folder"] = renamed(e.get("folder"), e["number"])
+                e["number"] = other[e["number"]]
+        if before[INDEX_PATH] is not None:
+            _write_index(index)
+        if before[HISTORY_PATH] is not None:
+            history = load_json(HISTORY_PATH, [])
+            for h in history:
+                if isinstance(h, dict) and h.get("number") in other:
+                    h["number"] = other[h["number"]]
+            HISTORY_PATH.write_text(json.dumps(history, indent=2), encoding="utf-8")
+        if before[concept_path] is not None:
+            concept_path.write_text(_swap_concept_lines(concept_path.read_text(encoding="utf-8"), a, b),
+                                    encoding="utf-8")
+        if b == end:
+            listed = concept_path.read_text(encoding="utf-8") if concept_path.exists() else ""
+            concept_path.write_text(_with_empty_slot(listed, a), encoding="utf-8")
+        if before[retry_path] is not None:   # an upload waiting for its retry is of a video, not a number
+            retry = load_json(retry_path, {})
+            retry["numbers"] = sorted(other.get(n, n) for n in retry.get("numbers", []))
+            retry_path.write_text(json.dumps(retry, indent=2), encoding="utf-8")
+    except BaseException:
+        for src, dest in reversed(done):
+            dest.rename(src)
+        for path, data in before.items():
+            if data is None:
+                path.unlink(missing_ok=True)
+            else:
+                path.write_bytes(data)
+        raise
+    print(f"[dream_step] #{a} moved to #{b}, the end of the plan" if b == end
+          else f"[dream_step] #{a} and #{b} changed places", flush=True)
+    return {"numbers": [a, b], "at_end": b == end}
+
+
+def _youtube_time(value):
+    """A YouTube time as compute_publish_at writes it."""
+    return re.sub(r"\.\d+Z$", "Z", value or "")
+
+
+def _label_number(title, label):
+    m = re.match(rf"^\s*{re.escape(label)}\s*#\s*(\d+)\b", title or "", re.I)
+    return int(m.group(1)) if m else None
+
+
+def _live_facts(video):
+    """What the comparison and the upload question say about a video."""
+    status, snippet = video.get("status") or {}, video.get("snippet") or {}
+    return {"id": video["id"], "url": f"https://youtu.be/{video['id']}", "title": snippet.get("title", ""),
+            "public": status.get("privacyStatus") == "public",
+            "publish_at": _youtube_time(status.get("publishAt")) or None}
+
+
+def number_date(number):
+    """When number goes out by the schedule, in UTC, or None without one.
+    The same moment as upload_dream.compute_publish_at, which needs the
+    google packages to import."""
+    from zoneinfo import ZoneInfo
+    sched = load_json(DATA_DIR / "youtube" / "upload_template.json", {}).get("schedule") or {}
+    try:
+        if not sched.get("enabled") or number < sched["anchor_number"] or not sched["days_of_week"]:
+            return None
+        day = _schedule_date(datetime.strptime(sched["anchor_date"], "%Y-%m-%d").date(),
+                             [d.strip().capitalize() for d in sched["days_of_week"]], number - sched["anchor_number"])
+        clock = datetime.strptime(sched.get("time_of_day_local", "17:00:00"), "%H:%M:%S").time()
+        return datetime.combine(day, clock, tzinfo=ZoneInfo(sched.get("timezone", "UTC"))).astimezone(timezone.utc)
+    except (KeyError, TypeError, ValueError):   # a schedule not filled in yet
+        return None
+
+
+def date_passed(number):
+    """Whether number's date is over. Its place in the plan is fixed from
+    then on: nothing moves there or away, and nothing replaces what went
+    out."""
+    date = number_date(number)
+    return date is not None and date <= datetime.now(timezone.utc)
+
+
+def _new_date(facts, date):
+    """date, if a video on YouTube can be moved to it: YouTube only takes
+    a new date, in the future, for a video that isn't public yet."""
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return date if date and date > now and not facts["public"] else None
+
+
+def upload_conflicts(numbers, live, publish_at):
+    """{number: [videos on YouTube that hold its place]} for the numbers
+    about to be uploaded. live: the channel's videos; publish_at(number):
+    its date by the schedule, or None.
+
+    A video holds the place when it goes out at the same time, when its
+    title has the number, or when it is what this tool uploaded there
+    before the video was rendered again. The number's own current upload
+    is left out: do_upload asks about that one by itself.
+
+    'here' is the row that video belongs to now, if any; 'new_date' that
+    row's date, when the video can still be given it (see _new_date);
+    'gone_out' that it can't be replaced any more; 'local_copy' whether
+    deleting it there loses it."""
+    label = get_episode_label()
+    index = _index_lines()
+    lines = {e.get("number"): e for e in index}
+    rows = {e["youtube_video_id"]: e["number"] for e in index if e.get("published") and e.get("youtube_video_id")}
+    with_file = {v["number"] for v in list_media_folders(None) if v["video_file"]}
+    out = {}
+    for n in numbers:
+        line, slot = lines.get(n) or {}, publish_at(n)
+        for v in live:
+            here = rows.get(v["id"])
+            facts = _live_facts(v)
+            if here == n or not ((slot and facts["publish_at"] == slot) or _label_number(facts["title"], label) == n
+                                 or v["id"] == line.get("replaced_youtube_id")):
+                continue
+            out.setdefault(n, []).append({
+                **facts, "here": here,
+                "gone_out": facts["public"] or date_passed(n),
+                "new_date": _new_date(facts, publish_at(here)) if here is not None else None,
+                "local_copy": here in with_file if here is not None else False})
+    return out
+
+
+def compare_with_youtube(fetch=None):
+    """Where the video list and the channel differ. Reads both, changes
+    neither; sync_with_youtube corrects the list.
+
+    fetch(ids), for tests: the channel's videos as videos.list items, with
+    the given ids looked up by themselves too, so a video the channel's
+    own list is late to show isn't taken for a deleted one.
+
+    Groups: gone (uploaded here, not on YouTube) and no_link (uploaded
+    here without a link, and found by its number) can be corrected in the
+    list. renumbered (there under another number) and differs (another
+    title or date there) can be brought in line on YouTube when "update"
+    says so (renumber_on_youtube). doubled (several videos on one
+    date or number) and not_here (no row has it) are for a human."""
+    from upload_dream import channel_videos, compute_publish_at, get_authenticated_service, numbered_title
+    youtube_dir = DATA_DIR / "youtube"
+    template = load_json(youtube_dir / "upload_template.json", {})
+    label = get_episode_label()
+    index = _index_lines()
+    uploaded = {e["number"]: e for e in index if e.get("published") and e.get("number") is not None}
+    ids = [e["youtube_video_id"] for e in uploaded.values() if e.get("youtube_video_id")]
+    if fetch is None:
+        def fetch(wanted):
+            return channel_videos(get_authenticated_service(youtube_dir, template.get("channel_handle")), wanted)
+    live = {v["id"]: _live_facts(v) for v in fetch(ids)}
+    unlinked = {vid: f for vid, f in live.items() if vid not in ids}
+    earlier = {e["replaced_youtube_id"]: e["number"] for e in index if e.get("replaced_youtube_id")}
+    report = {"checked": len(live), "gone": [], "no_link": [], "renumbered": [], "differs": [], "doubled": [], "not_here": []}
+    for n, line in sorted(uploaded.items()):
+        spec = load_json(DATA_DIR / f"spec_{n:03d}.json", {})
+        row = {"number": n, "title": spec.get("title") or line.get("title", "")}
+        vid = line.get("youtube_video_id")
+        if not vid:
+            found = [i for i, f in unlinked.items() if _label_number(f["title"], label) == n]
+            if len(found) == 1:
+                report["no_link"].append({**row, "id": found[0]})
+                unlinked.pop(found[0])
+            else:
+                report["no_link"].append({**row, "id": None})
+            continue
+        if vid not in live:
+            report["gone"].append({**row, "id": vid})
+            continue
+        if line.get("imported") or spec.get("source") == "youtube" or not spec:
+            continue
+        there = _label_number(live[vid]["title"], label)
+        if there not in (None, n):
+            date = _new_date(live[vid], compute_publish_at(n, template))
+            report["renumbered"].append({**row, "live_number": there, "public": live[vid]["public"],
+                                         "want_publish_at": date, "update": bool(date)})
+            continue
+        facts, wanted_title = live[vid], numbered_title(label, n, row["title"])
+        wanted_time = compute_publish_at(n, template)
+        late = not facts["public"] and wanted_time and facts["publish_at"] != wanted_time
+        if facts["title"] != wanted_title or late:
+            report["differs"].append({**row, **facts, "title": wanted_title, "live_title": facts["title"],
+                                      "want_publish_at": wanted_time if late else None,
+                                      "update": not late or bool(_new_date(facts, wanted_time))})
+    places = {}
+    for vid, f in live.items():
+        number = _label_number(f["title"], label)
+        for place in (("number", number), ("date", f["publish_at"])):
+            if place[1] is not None:
+                places.setdefault(place, []).append(vid)
+    seen = set()
+    for (_, _), vids in sorted(places.items(), key=lambda p: str(p[0])):
+        if len(vids) > 1 and tuple(vids) not in seen:
+            seen.add(tuple(vids))
+            report["doubled"].append([live[v] for v in vids])
+    report["not_here"] = [{**f, "earlier_of": earlier.get(vid)} for vid, f in unlinked.items()]
+    report["fixable"] = len(report["gone"]) + sum(1 for r in report["no_link"] if r["id"])
+    return report
+
+
+def sync_with_youtube(gone, links, fetch=None):
+    """Correct the video list after compare_with_youtube: the numbers in
+    gone are no longer marked uploaded, and links ({number: id}) are filled
+    in. Compared again first, and only what still holds is changed.
+    Nothing on YouTube changes; the old list is kept."""
+    report = compare_with_youtube(fetch)
+    drop = {r["number"] for r in report["gone"]} & {int(n) for n in gone}
+    links = {int(n): vid for n, vid in links.items()}
+    fill = {r["number"]: r["id"] for r in report["no_link"] if r["id"] and links.get(r["number"]) == r["id"]}
+    if drop or fill:
+        _keep_copy(INDEX_PATH, "index")
+        index = _index_lines()
+        for e in index:
+            if e.get("number") in drop:
+                e["published"] = False
+                for key in ("youtube_video_id", "youtube_url", "uploaded_at"):
+                    e.pop(key, None)
+            elif e.get("number") in fill:
+                e["youtube_video_id"] = fill[e["number"]]
+                e["youtube_url"] = f"https://youtu.be/{fill[e['number']]}"
+        _write_index(index)
+    print(f"[dream_step] video list: {len(drop)} no longer marked uploaded, {len(fill)} link(s) filled in", flush=True)
+    return {"changed": len(drop) + len(fill)}
 
 
 def check_video_list():
@@ -6858,18 +7222,51 @@ def rename_upload_video(number):
     return {"status": "error", "error": "no JSON result line found in its output"}
 
 
-def do_upload(numbers, force):
+def _check_upload_conflicts(number):
+    """The videos on YouTube in number's place (upload_conflicts), asked
+    through upload_dream.py like every other YouTube call here. Returns
+    (conflicts, error): with an error YouTube could not be asked, and the
+    caller must not upload."""
+    returncode, parsed, stdout, stderr = _upload_dream_subprocess("--number", str(number), "--find-conflicts")
+    if returncode == 0 and parsed is not None:
+        return parsed.get("conflicts") or [], None
+    if parsed is None:
+        _print_raw_subprocess_output(stdout, stderr)
+    return [], (parsed or {}).get("error") or "no answer from the check"
+
+
+def renumber_on_youtube(numbers):
+    """Bring videos already on YouTube in line with their rows here: the
+    number in the title, the text and the date. YouTube knows a video by
+    its own id, so nothing is deleted or uploaded again. One that is
+    public, or whose new date is past, is left as it is. Goes on after a
+    failure; returns {"done": [...], "failed": [...]}."""
+    done, failed = [], []
+    for n in numbers:
+        returncode, parsed, stdout, stderr = _upload_dream_subprocess(
+            "--number", str(n), "--update-metadata", "--reschedule", "--renumber")
+        if returncode == 0 and parsed and parsed.get("ok"):
+            done.append(n)
+            print(f"[dream_step] #{n} updated on YouTube ({parsed.get('visibility')}): {parsed.get('url')}", flush=True)
+            continue
+        failed.append(n)
+        if parsed is None:
+            _print_raw_subprocess_output(stdout, stderr)
+        print(f"[dream_step] >>> #{n} was not updated on YouTube{_failure_reason(parsed)}", flush=True)
+    return {"done": done, "failed": failed}
+
+
+def do_upload(numbers, force, answers=None):
     """Call upload_dream.py for each listed number, in order, stopping on
     the first failure -- same discipline as do_rework. upload_dream.py
     itself refuses to re-upload an already-published number unless --force
     is passed, so accidentally re-listing an already-uploaded number is
     safe by default (prints a message, uploads nothing). force is a real
     overwrite, not a second upload alongside the first: upload_dream.py
-    deletes the currently-live video before sending the replacement, so
+    sends the replacement and then deletes the video it replaces, so
     there's never an orphaned duplicate left on the channel -- see its
     own comment on why (YouTube's API has no "replace this video's
-    file" call, delete-then-insert is the only way to get that
-    behavior). For a text-only fix (title/description/tags) on a video
+    file" call). For a text-only fix (title/description/tags) on a video
     that's already correct otherwise, do_update_metadata is the right,
     much cheaper tool instead -- it edits the live video in place, no
     delete, no re-upload.
@@ -6893,7 +7290,17 @@ def do_upload(numbers, force):
     before this point may have already succeeded in THIS SAME call and
     are now published, so resuming the original full list would
     immediately re-trigger an "already published" stop on each of them
-    right back."""
+    right back.
+
+    Before anything is sent, YouTube is asked whether another video holds
+    the number's place (upload_conflicts); numbers can be moved here
+    freely, so this is where the two are brought together. If one does,
+    the batch stops with "conflict" and the human says what happens to it.
+    answers is that decision, {number: {"action": "delete" or "renumber",
+    "ids": [...]}}: "delete" removes those videos once the new one is up,
+    "renumber" first gives them their own row's number and date. A video
+    that isn't named, because it turned up since, is asked about again.
+    If YouTube can't be asked, nothing is uploaded."""
     any_uploaded = False
     for i, number in enumerate(numbers):
         diag = diagnose_upload_video(number)
@@ -6903,10 +7310,39 @@ def do_upload(numbers, force):
             return {"any_uploaded": any_uploaded,
                     "pending_confirmation": {"number": number, "diagnose": diag,
                                               "remaining_numbers": list(numbers[i:])}}
-        print(f"[dream_step] uploading #{number} via upload_dream.py", flush=True)
         extra = ["--number", str(number)]
         if force:
             extra.append("--force")
+        uploaded = any(e.get("number") == number and e.get("published") for e in _index_lines())
+        if force and uploaded and date_passed(number):
+            print(f"[dream_step] >>> #{number} has gone out, so its video on YouTube is not replaced.")
+            return {"any_uploaded": any_uploaded, "pending_confirmation": None}
+        if force or not uploaded:
+            conflicts, error = _check_upload_conflicts(number)
+            if error:
+                print(f"[dream_step] >>> #{number} was not uploaded: YouTube could not be checked for a video "
+                      f"in its place ({error}).")
+                return {"any_uploaded": any_uploaded, "pending_confirmation": None}
+            answer = (answers or {}).get(number) or {}
+            if not {c["id"] for c in conflicts} <= set(answer.get("ids") or []):
+                print(f"[dream_step] >>> #{number}'s place on YouTube is taken by "
+                      + ", ".join(repr(c["title"]) for c in conflicts) + ". Stopping here to ask.")
+                return {"any_uploaded": any_uploaded,
+                        "pending_confirmation": {"number": number, "conflict": conflicts,
+                                                  "remaining_numbers": list(numbers[i:])}}
+            if any(c["gone_out"] for c in conflicts):   # answered, but it went out meanwhile, or by hand
+                print(f"[dream_step] >>> #{number} was not uploaded: the video in its place has gone out.")
+                return {"any_uploaded": any_uploaded, "pending_confirmation": None}
+            if conflicts and answer.get("action") == "renumber":
+                failed = renumber_on_youtube([c["here"] for c in conflicts])["failed"]
+                if failed:
+                    print(f"[dream_step] >>> #{number} was not uploaded: its place is still taken.")
+                    return {"any_uploaded": any_uploaded, "pending_confirmation": None}
+            elif conflicts and answer.get("action") == "delete":
+                extra += ["--replace", ",".join(c["id"] for c in conflicts)]
+            elif conflicts:
+                raise SystemExit(f"[dream_step] no usable answer for the video in #{number}'s place")
+        print(f"[dream_step] uploading #{number} via upload_dream.py", flush=True)
         returncode, parsed, stdout, stderr = _upload_dream_subprocess(*extra)
         if returncode == 0:
             any_uploaded = True
@@ -6938,7 +7374,8 @@ def do_upload(numbers, force):
             print(f"[dream_step] >>> #{number} already exists at {parsed.get('url')}. "
                   f"Stopping here to ask: resend, or metadata only?")
             return {"any_uploaded": any_uploaded,
-                    "pending_confirmation": {"number": number, "already_published": parsed,
+                    "pending_confirmation": {"number": number,
+                                              "already_published": {**parsed, "gone_out": date_passed(number)},
                                               "remaining_numbers": list(numbers[i:])}}
         elif parsed and parsed.get("error_reason") == "uploadLimitExceeded":
             # A real YouTube-side account limit, not a failure of this
@@ -7198,6 +7635,9 @@ def do_update_metadata(numbers, reschedule=False):
         returncode, parsed, stdout, stderr = _upload_dream_subprocess(
             "--number", str(number), "--update-metadata", *(["--reschedule"] if reschedule else []))
         if returncode == 0:
+            if parsed and parsed.get("status") == "other_number":   # nothing was sent; the rest can go on
+                print(f"[dream_step] #{number} was left alone: {parsed.get('error')}")
+                continue
             any_updated = True
             if parsed is None:
                 _print_raw_subprocess_output(stdout, stderr)
@@ -7567,7 +8007,6 @@ def import_channel_videos(write=False, fetch=None):
     if fetch is None:
         def fetch():
             import upload_dream
-            import youtube_analytics
             client = upload_dream.get_authenticated_service(youtube_dir, template.get("channel_handle"))
             # The channel's own name, kept for Set up from the channel's
             # project name. One more quota unit; a failure here costs
@@ -7578,11 +8017,7 @@ def import_channel_videos(write=False, fetch=None):
                     channel["title"] = found[0].get("snippet", {}).get("title", "")
             except Exception:
                 pass
-            ids = youtube_analytics.list_all_channel_video_ids(client)
-            items = []
-            for i in range(0, len(ids), 50):
-                items += client.videos().list(part="snippet,status", id=",".join(ids[i:i + 50])).execute().get("items", [])
-            return items
+            return upload_dream.channel_videos(client)
     videos = fetch()
     index = load_json(INDEX_PATH, [])
     known = {e.get("youtube_video_id") for e in index if isinstance(e, dict)} | set(youtube_ids().values())

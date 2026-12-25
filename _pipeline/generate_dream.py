@@ -1352,6 +1352,12 @@ def update_index(spec, folder_name, workflow_name, used_seeds=None, workflow_id=
         entry["workflow_settings"] = settings
     if models:      # the files it loaded: the workflow can load others later
         entry["models"] = models
+    # A video uploaded from this row is still on YouTube, though it is not
+    # this one any more: the next upload asks what happens to it.
+    old = next((e for e in index if e.get("number") == spec["number"]), {})
+    still_there = old.get("youtube_video_id") or old.get("replaced_youtube_id")
+    if still_there:
+        entry["replaced_youtube_id"] = still_there
     # Replace any existing entry for this number (e.g. a re-render) instead of
     # appending a duplicate.
     index = [e for e in index if e.get("number") != spec["number"]]

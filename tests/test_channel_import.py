@@ -182,7 +182,7 @@ class ImportedUpdateTest(unittest.TestCase):
         self.assertIn('parts = "snippet"', src)
         self.assertIn('was imported from the channel; only its text can be', src)
         # The refusal comes before --force could delete the video on YouTube.
-        self.assertLess(src.index('was imported from the channel'), src.index('old_video_id = entry.get("youtube_video_id") if args.force'))
+        self.assertLess(src.index('was imported from the channel'), src.index('replaced = [v for v in args.replace'))
 
 
 class ManagePageTest(unittest.TestCase):

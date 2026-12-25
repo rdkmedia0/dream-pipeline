@@ -940,6 +940,43 @@ def verify_upload(youtube, video_id, expected_body):
     return diff_video_resource(items[0], expected_body)
 
 
+def channel_videos(youtube, extra_ids=()):
+    """Every video on the signed-in channel as videos.list items, scheduled
+    ones included; about one quota unit per 25 videos. extra_ids are looked
+    up as well: the channel's own list can be late to show an upload."""
+    from youtube_analytics import list_all_channel_video_ids
+    ids = list(dict.fromkeys([*list_all_channel_video_ids(youtube), *extra_ids]))
+    items = []
+    for i in range(0, len(ids), 50):
+        items += youtube.videos().list(part="snippet,status", id=",".join(ids[i:i + 50])).execute().get("items", [])
+    return items
+
+
+def delete_replaced(youtube, data_dir, video_ids):
+    """Delete the videos a new upload replaced, and take them off the rows
+    that had them, which are then not uploaded any more. Returns what could
+    not be deleted, or None; one already gone counts as deleted."""
+    index_path = data_dir / "index.json"
+    problems = []
+    for video_id in video_ids:
+        try:
+            youtube.videos().delete(id=video_id).execute()
+        except HttpError as e:
+            if getattr(e.resp, "status", None) != 404:
+                problems.append(f"could not delete the replaced video ({video_id}), so both are on YouTube: {e}")
+                continue
+        index = json.loads(index_path.read_text(encoding="utf-8"))
+        for entry in index:
+            if entry.get("youtube_video_id") == video_id:
+                entry["published"] = False
+                for key in ("youtube_video_id", "youtube_url", "uploaded_at"):
+                    entry.pop(key, None)
+            if entry.get("replaced_youtube_id") == video_id:
+                entry.pop("replaced_youtube_id")
+        index_path.write_text(json.dumps(index, indent=2), encoding="utf-8")
+    return "; ".join(problems) or None
+
+
 def update_index_published(data_dir, number, video_id):
     index_path = data_dir / "index.json"
     index = json.loads(index_path.read_text(encoding="utf-8"))
@@ -967,6 +1004,10 @@ def main():
                     help="With --update-metadata: also move a still-scheduled video's publish "
                          "time to what the template's schedule computes now. Public videos and "
                          "past times are never touched (see apply_reschedule).")
+    ap.add_argument("--renumber", action="store_true",
+                    help="With --update-metadata --reschedule: also when the video has another number "
+                         "on YouTube, which is otherwise left alone. Refused once it is public or when "
+                         "the new date is past: number and date belong together.")
     ap.add_argument("--update-metadata", action="store_true",
                      help="Don't upload the file -- push freshly-built title/description/tags/"
                           "status to the ALREADY-uploaded video via videos.update. Use this to "
@@ -979,6 +1020,11 @@ def main():
                      help="Don't upload -- perform the rename diagnose_video_file's \"mismatch\" "
                           "status offers (a single, unambiguous differently-named .mp4 found in "
                           "the expected folder). Filesystem-only, no network.")
+    ap.add_argument("--find-conflicts", action="store_true",
+                     help="Don't upload -- list the videos on YouTube that hold this number's place "
+                          "(see dream_step.upload_conflicts).")
+    ap.add_argument("--replace", default="",
+                     help="Video ids, comma-separated, to delete from YouTube once this upload is there.")
     args = ap.parse_args()
 
     import dream_step as ds
@@ -1017,6 +1063,21 @@ def main():
         result_r = rename_video_to_expected(project_dir, args.number, spec["title"], episode_label)
         print(json.dumps(result_r)); sys.exit(0 if result_r["status"] == "ok" else 1)
 
+    if args.find_conflicts:
+        try:
+            ds.resolve_project_globals(args.project)
+            old = [entry["replaced_youtube_id"]] if entry.get("replaced_youtube_id") else []
+            live = channel_videos(get_authenticated_service(youtube_dir, template.get("channel_handle")), old)
+            found = ds.upload_conflicts([args.number], live, lambda n: compute_publish_at(n, template))
+            print(json.dumps({"ok": True, "conflicts": found.get(args.number, [])}))
+            sys.exit(0)
+        except HttpError as e:
+            result["error"], reason = friendly_http_error(e)
+            if reason: result["error_reason"] = reason
+        except Exception as e:
+            result["error"] = str(e)
+        print(json.dumps(result)); sys.exit(1)
+
     if args.check_only:
         video_id = entry.get("youtube_video_id")
         if not video_id:
@@ -1048,12 +1109,26 @@ def main():
             youtube = get_authenticated_service(youtube_dir, template.get("channel_handle"))
             body = build_metadata(spec, template, args.number)
             body["id"] = video_id
-            live_items = youtube.videos().list(part="status", id=video_id).execute().get("items") or []
+            live_items = youtube.videos().list(part="snippet,status", id=video_id).execute().get("items") or []
             if not live_items:
                 result["error"] = (f"#{args.number}'s video {video_id} no longer exists on YouTube -- "
                                    f"nothing to update (was it deleted?)")
                 print(json.dumps(result)); sys.exit(1)
             live_status = live_items[0].get("status") or {}
+            # The number is what a video is known by on YouTube. After an
+            # exchange here an update would quietly turn one into another.
+            there = ds._label_number((live_items[0].get("snippet") or {}).get("title"), episode_label)
+            if "status" in body and there not in (None, args.number):
+                result["status"] = "other_number"
+                if not args.renumber:
+                    result["error"] = f"it is #{there} on YouTube. Compare with YouTube can give it its new number."
+                    print(json.dumps(result)); sys.exit(0)
+                if not ds._new_date({"public": live_status.get("privacyStatus") == "public"},
+                                    compute_publish_at(args.number, template)):
+                    result["error"] = (f"it is #{there} on YouTube, and it is public or #{args.number}'s date is "
+                                       f"past, so its date can't change")
+                    print(json.dumps(result)); sys.exit(1)
+                result.pop("status")
             if "status" in body:
                 result["visibility"] = preserve_visibility(body, live_status)
                 if args.reschedule:
@@ -1114,24 +1189,17 @@ def main():
     # A genuine overwrite when --force is re-uploading over something
     # already live, not just a second insert() left alongside the old
     # one -- YouTube's API has no "replace this video's file" call, so
-    # the only way to avoid an orphaned duplicate staying live forever
-    # is to delete the old video BEFORE sending the new one. Only fires
-    # when there's an actual old video_id to delete (a first-time
-    # upload has nothing to delete). Best-effort: if the delete fails
-    # (already gone, permissions, a stale/wrong id), that's noted in the
-    # result rather than blocking the upload -- the goal (correct
-    # content ends up live) is still worth pursuing either way.
-    old_video_id = entry.get("youtube_video_id") if args.force else None
-    delete_warning = None
+    # the old one is deleted, along with any the human chose to replace
+    # (--replace). Only AFTER the new one is up: an upload that fails, at
+    # the daily limit for one, would otherwise leave the date with no
+    # video at all. A delete that fails is noted in the result.
+    replaced = [v for v in args.replace.split(",") if v]
+    if args.force and entry.get("youtube_video_id") and entry["youtube_video_id"] not in replaced:
+        replaced.append(entry["youtube_video_id"])
 
     try:
         video_path = find_video_file(project_dir, args.number, spec["title"], episode_label)
         youtube = get_authenticated_service(youtube_dir, template.get("channel_handle"))
-        if old_video_id:
-            try:
-                youtube.videos().delete(id=old_video_id).execute()
-            except HttpError as e:
-                delete_warning = f"could not delete the previous video ({old_video_id}): {e}"
         body = build_metadata(spec, template, args.number)
         media = MediaFileUpload(str(video_path), chunksize=-1, resumable=True, mimetype="video/mp4")
         request = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
@@ -1140,6 +1208,7 @@ def main():
             status, response = request.next_chunk()
         video_id = response["id"]
         update_index_published(data_dir, args.number, video_id)
+        delete_warning = delete_replaced(youtube, data_dir, replaced)
         result.update({"ok": True, "video_id": video_id, "url": f"https://youtu.be/{video_id}"})
         if delete_warning:
             result["delete_warning"] = delete_warning

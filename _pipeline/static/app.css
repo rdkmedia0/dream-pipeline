@@ -550,7 +550,7 @@ button.btn-success {
   padding: 0.75rem;
 }
 .mf-confirm-card { max-width: 28rem; max-height: 100%; overflow-y: auto; margin: 0; box-shadow: var(--shadow-md); }
-.mf-confirm-message { white-space: pre-wrap; margin: 0 0 1rem 0; }
+.mf-confirm-message { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0 0 1rem 0; }
 /* A slot's earlier pictures next to the one in use (openEarlierPictures).
    Frames of a fixed shape, so the buttons stay put while looking through. */
 .mf-earlier { width: 100%; max-width: 38rem; }
@@ -647,6 +647,7 @@ pre {
   background: color-mix(in srgb, var(--warning) 12%, var(--card-bg));
   border-color: color-mix(in srgb, var(--warning) 40%, transparent);
 }
+.cp-sheet .mf-choice-note { margin-top: 0; }
 .mf-confirm-option { width: auto; justify-content: flex-start; margin-top: 0.75rem; cursor: pointer; }
 /* Earlier videos of the selected Tale, under the player (reserveHtml). */
 .reserve { margin-top: 0.9rem; border-top: 1px solid var(--border-soft); padding-top: 0.75rem; }
@@ -1034,7 +1035,7 @@ button, .video-item, .mf-help { -webkit-user-select: none; user-select: none; }
 @media (max-width: 900px) {
   body {
     --bar: calc(3.25rem + env(safe-area-inset-bottom, 0px));
-    padding: 0 max(0.75rem, env(safe-area-inset-right, 0px)) calc(var(--bar) + 1rem) max(0.75rem, env(safe-area-inset-left, 0px));
+    padding: 0 max(0.75rem, env(safe-area-inset-right, 0px)) calc(var(--bar) + 1rem + var(--job-bars, 0px)) max(0.75rem, env(safe-area-inset-left, 0px));
   }
   .card { padding: 0.85rem; margin: 0.6rem 0; }
   button { min-width: 44px; }
@@ -1294,6 +1295,14 @@ body.new-shell:not(.chat-open) .sidebar { display: none; }
 .tp-empty { padding: 2rem 0; }
 .tp-head { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 12px 16px; align-items: start; padding: 4px 0 18px; }
 .tp-meta { font-size: 13px; color: var(--muted-fg); font-variant-numeric: tabular-nums; }
+/* A full tap target without making the line taller. */
+.tp-number { min-height: 44px; margin: -14px 4px; font-size: 13px; }
+.tp-move { display: flex; align-items: center; gap: 8px; max-width: 30rem; margin: 0; }
+.tp-move b { color: var(--fg); font-size: 15px; }
+.tp-move select { flex: 1 1 0; min-width: 0; min-height: 44px; margin: 0; text-overflow: ellipsis; }
+.tp-move button { flex: none; width: auto; min-height: 44px; }
+.tp-move .tp-move-x { min-width: 44px; padding: 0; border: 0; background: none; box-shadow: none; color: var(--muted-fg); font-size: 22px; }
+.tp-move-what { margin: 0; }
 .tp-title { margin: 2px 0 0; font-size: 1.6rem; line-height: 1.2; font-weight: 700; letter-spacing: -0.015em; }
 .tp-main-action button { min-height: 40px; padding: 0 18px; border-radius: 10px; font-size: 14px; }
 .tp-steps { grid-column: 1 / -1; list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; }
@@ -1852,6 +1861,11 @@ body.new-shell:not(.chat-open) .sidebar { display: none; }
 .job-bar-close { flex: none; min-height: 0; padding: 0 4px; border: 0; background: none; box-shadow: none; color: var(--muted-fg); font-size: 20px; line-height: 1; }
 @media (max-width: 900px) {
   #job-bars { top: auto; left: 12px; right: 12px; width: auto; bottom: calc(72px + env(safe-area-inset-bottom)); }
+  /* Above the buttons for ticked videos, not over them. */
+  body:has(.tl-pickbar) #job-bars { bottom: calc(140px + env(safe-area-inset-bottom)); }
+  body:has(.tl-pickbar.is-ideas) #job-bars { bottom: calc(196px + env(safe-area-inset-bottom)); }
+  /* Settings has no bottom bar. */
+  body:has(#settings-modal[style*="flex"]) #job-bars { bottom: calc(12px + env(safe-area-inset-bottom)); }
 }
 
 /* An empty slot: the idea form is the only next step (v1.10.12). */
@@ -2245,7 +2259,7 @@ a.st-file-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 
   .st-overlay { padding: 0; }
   .st-card { max-width: none; min-height: 100%; border: 0; border-radius: 0; box-shadow: none; }
   .st-head { border-radius: 0; padding-top: calc(10px + env(safe-area-inset-top, 0px)); }
-  #settings-card-body { padding-bottom: calc(24px + env(safe-area-inset-bottom, 0px)); }
+  #settings-card-body { padding-bottom: calc(24px + env(safe-area-inset-bottom, 0px) + var(--job-bars, 0px)); }
   .st-row-body input:not([type="checkbox"]):not([type="file"]), .st-row-body select { font-size: 16px; }
 }
 

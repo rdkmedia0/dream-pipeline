@@ -433,7 +433,7 @@ def _run_upload_retry_poller():
             finally:
                 _STDOUT_ROUTER.set_target(io.StringIO())
             pc = result.get("pending_confirmation")
-            if pc and (pc.get("already_published") or pc.get("diagnose")):
+            if pc and (pc.get("already_published") or pc.get("diagnose") or pc.get("conflict")):
                 # Needs a human decision this poller can't make -- stop
                 # retrying an unresolvable state every poll indefinitely;
                 # the human resolves it manually next time they open
@@ -1292,7 +1292,8 @@ def h_upload(qs, body):
     log = io.StringIO()
     _STDOUT_ROUTER.set_target(log)
     try:
-        result = ds.do_upload(numbers, force=bool(body.get("force")))
+        result = ds.do_upload(numbers, force=bool(body.get("force")),
+                              answers={int(n): a for n, a in (body.get("answers") or {}).items()})
     finally:
         _STDOUT_ROUTER.clear_target()
     # pending_confirmation set means do_upload stopped mid-batch to ask a
@@ -1411,6 +1412,48 @@ def h_renumber_video(qs, body):
     return result
 
 
+def h_swap_numbers(qs, body):
+    """Exchange two numbers, or without "with" move one to the end of the
+    plan. Not while one of them is being rendered: that render would write
+    its video under the number it started with."""
+    project = _project_from_body(body)
+    numbers = {int(body["number"])} | ({int(body["with"])} if body.get("with") else set())
+    with JOBS_LOCK:
+        busy = {n for j in JOBS.values() if j.get("status") in ("queued", "running") and j.get("project") == project
+                for n in j.get("numbers") or []}
+    with FEEDBACK_QUEUE_LOCK:
+        busy |= {item["number"] for item in FEEDBACK_QUEUE if item["project"] == project}
+    if numbers & busy:
+        raise ValueError(f"#{min(numbers & busy)} is being rendered. Move it when that is done.")
+    return ds.swap_numbers(body["number"], body.get("with"))
+
+
+def h_plan_numbers(qs, body):
+    _project_from_qs(qs)
+    return ds.plan_numbers()
+
+
+def h_compare_with_youtube(qs, body):
+    _project_from_qs(qs)
+    return ds.compare_with_youtube()
+
+
+def h_sync_with_youtube(qs, body):
+    _project_from_body(body)
+    return ds.sync_with_youtube(body.get("gone") or [], body.get("links") or {})
+
+
+def h_renumber_on_youtube(qs, body):
+    _project_from_body(body)
+    log = io.StringIO()
+    _STDOUT_ROUTER.set_target(log)
+    try:
+        result = ds.renumber_on_youtube([int(n) for n in body["numbers"]])
+    finally:
+        _STDOUT_ROUTER.clear_target()
+    return {**result, "log": log.getvalue()}
+
+
 def h_renumber_positions(qs, body):
     _project_from_qs(qs)
     return ds.renumber_positions(qs.get("folder", [""])[0], qs.get("location", ["active"])[0])
@@ -1480,6 +1523,7 @@ def h_manage_rows(qs, body):
                 if isinstance(e, dict) and e.get("imported")}
     for row in rows:
         row["youtube_id"] = ids.get(row["number"])
+        row["passed"] = ds.date_passed(row["number"])
         if row["number"] in imported:
             row["imported"] = True   # its link came from the channel itself
         if imported.get(row["number"]):
@@ -2892,6 +2936,11 @@ ROUTES = {
     ("POST", "/api/videos/reserve/delete"): h_delete_reserve,
     ("POST", "/api/videos/renumber"): h_renumber_video,
     ("GET", "/api/videos/renumber-positions"): h_renumber_positions,
+    ("GET", "/api/numbers"): h_plan_numbers,
+    ("POST", "/api/numbers/swap"): h_swap_numbers,
+    ("GET", "/api/youtube/compare"): h_compare_with_youtube,
+    ("POST", "/api/youtube/compare/sync"): h_sync_with_youtube,
+    ("POST", "/api/youtube/renumber"): h_renumber_on_youtube,
     ("POST", "/api/videos/retitle"): h_retitle_video,
     ("GET", "/api/videos/check"): h_check_video_list,
     ("POST", "/api/videos/sync"): h_sync_video_list,
@@ -3256,7 +3305,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.23.0</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.24.0</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
@@ -7770,6 +7819,7 @@ app.addEventListener('click', async (ev) => {
     const v = taleVideo(state.tales.open);
     if (tp.dataset.tp === 'approve' && v) moveVideo(v.folder, v.location);
     else if (tp.dataset.tp === 'publish') goToPlace('upload');
+    else if (tp.dataset.tp === 'number') changeNumber(state.tales.open);
     else if (tp.dataset.tp === 'run') document.getElementById('manage-run-video-btn')?.click();
   }
 });
@@ -7939,6 +7989,85 @@ window.addEventListener('popstate', () => {
   if (state.view === 'tales' && state.tales && state.tales.open && phoneLayout.matches && !(history.state && history.state.tale)) showTalesList();
 });
 
+// An empty slot has nothing to move, an imported video keeps the number
+// the channel gave it, and once its date has passed a place is fixed.
+function canChangeNumber(row) {
+  return projectKind() !== 'manage' && !row.imported && !row.passed && taleStage(row) !== 'empty';
+}
+
+// Change number (dream_step.swap_numbers): the line under the header turns
+// into "#166 to [New, or any number] Move". Any number whose date is
+// still ahead will do, also one that is on YouTube.
+async function changeNumber(n) {
+  const meta = document.querySelector('#tale-page .tp-meta');
+  if (!meta) return;
+  let plan;   // the page may not have loaded every number
+  try { plan = await api('GET', `/api/numbers?project=${encodeURIComponent(state.project)}`); }
+  catch (e) { await noticeModal(e.message); return; }
+  if (!meta.isConnected || state.tales.open !== n) return;
+  const others = plan.rows.filter(r => r.number !== n && !r.imported && !r.passed);
+  meta.innerHTML = `<form class="tp-move"><b>#${n}</b><span aria-hidden="true">&rarr;</span>
+      <select aria-label="New number" required><option value="" disabled selected>Choose</option><option value="end">New (#${plan.end})</option>
+        ${others.map(r => `<option value="${r.number}">#${r.number} ${esc(r.title || '(no idea yet)')}${r.uploaded ? ' (on YouTube)' : ''}</option>`).join('')}</select>
+      <button type="submit" class="btn-primary">Move</button>
+      <button type="button" class="tp-move-x" aria-label="Cancel" title="Cancel">&times;</button></form>`;
+  const form = meta.firstElementChild;
+  form.querySelector('select').focus();
+  form.querySelector('.tp-move-x').onclick = () => {
+    const row = state.tales.rows.find(r => r.number === n);
+    if (row) refreshTaleHead(row);
+  };
+  form.onsubmit = ev => {
+    ev.preventDefault();
+    const to = form.querySelector('select').value;
+    if (to) moveToNumber(plan.rows.find(r => r.number === n), to === 'end' ? null : plan.rows.find(r => r.number === Number(to)), plan.end);
+  };
+}
+
+// What the move does, in a dialog, then the move. Nothing on YouTube
+// changes now, so it says what will be asked at the upload.
+async function moveToNumber(row, other, end) {
+  if (!row || !await leaveTaleOk()) return;
+  const n = row.number;
+  const name = r => `#${r.number} ${r.title || '(no idea yet)'}`;
+  const date = k => { const d = fmtTaleDate(k, true); return d ? ` (${d})` : ''; };
+  const onYouTube = r => `${name(r)} is already on YouTube, and stays there as it is for now.`;
+  let what, warn = '';
+  if (!other) {
+    what = `You will move ${name(row)} to a new number, #${end}${date(end)}. #${n} stays in the plan and needs a new idea.`;
+    if (row.uploaded) warn = `${onYouTube(row)} When you upload another video as #${n}, you choose whether this one gets its new number there or is deleted.`;
+  } else {
+    what = `You will exchange ${name(row)} with ${name(other)}. This one gets #${other.number}${date(other.number)}, the other gets #${n}${date(n)}.`;
+    if (row.uploaded && other.uploaded) warn = 'Both are already on YouTube, and keep their old numbers there for now. Compare with YouTube, on Publish, can exchange them there too.';
+    else if (row.uploaded || other.uploaded) {
+      const [up, down] = row.uploaded ? [row, other] : [other, row];
+      warn = `${onYouTube(up)} When you upload ${name(down)}, you choose whether the uploaded video gets its new number there or is deleted.`;
+    }
+  }
+  const answer = await pbSheet(other ? `Exchange #${n} and #${other.number}?` : `Move #${n} to #${end}?`,
+    `<p class="tp-move-what">${esc(what)}</p>${warn ? `<p class="mf-choice-note is-warn">${esc(warn)}</p>` : ''}`,
+    other ? 'Exchange' : 'Move');
+  if (!answer) return;
+  // Windows won't rename a folder while its video is open in the player.
+  const playing = document.querySelector('#tale-page video');
+  if (playing) { playing.pause(); playing.removeAttribute('src'); playing.load(); await new Promise(done => setTimeout(done, 300)); }
+  try {
+    const r = await api('POST', '/api/numbers/swap', { project: state.project, number: n, with: other ? other.number : null });
+    // Every row and video is read again, and the page follows the video.
+    await refreshStatusCounts();
+    await reloadVideos();
+    await reloadTalesRows();
+    state.manageRows = [];   // the editor still holds the old number
+    const at = r.numbers[1];
+    if (state.tales.rows.some(x => x.number === at)) await openTale(at, { push: false });
+    else state.tales.want = at;   // loadOlderTales opens it
+  } catch (e) {
+    const now = state.tales.rows.find(r => r.number === state.tales.open);
+    if (now) refreshTaleVideo(now);
+    await noticeModal(e.message);
+  }
+}
+
 function taleHeadHtml(row) {
   const n = row.number, stage = taleStage(row), st = TALE_STAGES[stage];
   // An imported video has its own date and time, shown in this device's time zone.
@@ -7959,7 +8088,7 @@ function taleHeadHtml(row) {
   }[stage] ?? `<button type="button" class="btn-primary" data-tp="run">${stage === 'render' ? 'Render video' : 'Write the script'}</button>`;
   return `<header class="tp-head">
       <div class="tp-head-main">
-        <div class="tp-meta">#${n}${date ? ` &middot; ${outWord} ${esc(date)}${time ? `, ${esc(time)}` : ''}` : ''}</div>
+        <div class="tp-meta">#${n}${canChangeNumber(row) ? ' <button type="button" class="pb-link tp-number" data-tp="number">Change number</button>' : ''}${date ? ` &middot; ${outWord} ${esc(date)}${time ? `, ${esc(time)}` : ''}` : ''}</div>
         <h2 class="tp-title">${esc(taleTitle(row)) || '(no title yet)'}</h2>
         ${String(row.premise || '').trim() && !(row.concept && (stage === 'idea' || stage === 'empty')) ? `<p class="tp-idea">${esc(row.premise.trim())}</p>` : ''}
       </div>
@@ -8490,6 +8619,7 @@ function publishMainHtml() {
       ${row('details', 'Update details', 'Sends the title, description, tags and labels again. The video and its date stay.')}
       ${ahead.length ? row('move', "Move to the schedule's dates", 'Gives scheduled videos the dates the schedule gives now. Public videos stay.') : ''}`
       : '<p class="cp-help">Nothing uploaded yet.</p>'}
+      ${row('compare', 'Compare with YouTube', 'Shows where the list here and the channel differ. Changes nothing.')}
     </section>
     <section class="cp-card cp-list" aria-labelledby="pb-h-set">
       <h3 class="cp-h" id="pb-h-set">Settings</h3>
@@ -8574,6 +8704,7 @@ function wirePublish(container) {
     else if (act === 'open') openTaleFromNumbers(Number(b.dataset.n));
     else if (act === 'details') pbChooseAndUpdate(false);
     else if (act === 'move') pbChooseAndUpdate(true);
+    else if (act === 'compare') compareWithYouTube(b);
     else if (act === 'settings') pbOpenSettings(b.dataset.section);
     else if (act === 'back') pbBack();
     else if (act === 'save') pbsSave();
@@ -8648,6 +8779,62 @@ async function pbConfirmUpload() {
     showResult(`<pre>ERROR: ${esc(e.message)}</pre>`);
     pbUpdateBar();
   }
+  pbShowResults();
+}
+
+// Compare with YouTube (dream_step.compare_with_youtube): what differs, in
+// groups, each with what settles it. Only the list here is corrected from
+// this dialog; YouTube is changed by the updates and uploads, which ask.
+function ytCompareText(r) {
+  const when = iso => iso ? fmtWhen(iso) : 'no date';
+  const live = v => `"${v.title}" (${v.public ? 'public' : v.publish_at ? when(v.publish_at) : 'private'})`;
+  const groups = [
+    ['Marked uploaded here, but not on YouTube', r.gone.map(x => `#${x.number} ${x.title}`), 'Can be corrected here: they count as not uploaded again.'],
+    ['Uploaded, and the link is missing here', r.no_link.filter(x => x.id).map(x => `#${x.number} ${x.title}`), 'Can be corrected here: found by number.'],
+    ['Uploaded, but not found on YouTube by number', r.no_link.filter(x => !x.id).map(x => `#${x.number} ${x.title}`), 'Paste the link on its page.'],
+    ['On YouTube under another number', r.renumbered.map(x => `#${x.number} ${x.title} is #${x.live_number} there` + (x.update ? '' : x.public ? ', and public, so its date can\'t change' : ', and its new date is past')), 'YouTube can get the new number and date from here, unless it says otherwise.'],
+    ['Another title or date on YouTube', r.differs.map(x => x.title +
+      (x.live_title !== x.title ? `. On YouTube: "${x.live_title}"` : '') +
+      (x.want_publish_at ? `. Goes out ${when(x.want_publish_at)}, on YouTube ${when(x.publish_at)}` : '')), 'YouTube can get what is here.'],
+    ['Several videos on YouTube with one number or date', r.doubled.map(vs => vs.map(live).join(' and ')), 'Delete the one you don\'t want in YouTube Studio, then compare again.'],
+    ['On YouTube, not linked here', r.not_here.map(v => live(v) + (v.earlier_of ? `, an earlier video of #${v.earlier_of}` : '')), 'If you upload to its number or date, you are asked what to do with it.'],
+  ].filter(([, list]) => list.length);
+  return groups.map(([title, list, how]) => `${title} (${list.length}):\n${list.map(l => `- ${l}`).join('\n')}\n${how}`).join('\n\n');
+}
+async function compareWithYouTube(btn) {
+  const help = btn.querySelector('.cp-help'), was = help.textContent;
+  btn.disabled = true;
+  help.textContent = 'Reading the channel…';
+  let r;
+  try { r = await api('GET', `/api/youtube/compare?project=${encodeURIComponent(state.project)}`); }
+  catch (e) { await noticeModal(`YouTube could not be read, so nothing was compared.\n\n${e.message}`); return; }
+  finally { btn.disabled = false; help.textContent = was; }
+  const text = ytCompareText(r);
+  if (!text) { await noticeModal(`The list here matches YouTube. ${r.checked} videos compared.`); return; }
+  const send = [...r.renumbered, ...r.differs].filter(x => x.update).map(x => x.number).sort((a, b) => a - b);
+  if (!r.fixable && !send.length) { await noticeModal(text); return; }
+  if (!r.fixable) { if (await confirmModal(text, `Update ${send.length} on YouTube`)) await sendToYouTube(send, r); return; }
+  if (!await confirmModal(text, `Correct ${r.fixable} here`)) return;
+  try {
+    const done = await api('POST', '/api/youtube/compare/sync', { project: state.project, gone: r.gone.map(x => x.number),
+      links: Object.fromEntries(r.no_link.filter(x => x.id).map(x => [x.number, x.id])) });
+    await refreshStatusCounts();
+    renderMenu('upload');
+    await noticeModal(`Corrected ${done.changed} here. Nothing on YouTube changed.`);
+    if (send.length) await sendToYouTube(send, r);
+  } catch (e) { await noticeModal(e.message); }
+}
+
+// Number, text and date of these videos, from here to YouTube.
+async function sendToYouTube(numbers, r) {
+  const lines = [...r.renumbered, ...r.differs].filter(x => numbers.includes(x.number)).map(x =>
+    `- ${x.live_number ? `#${x.live_number} becomes #${x.number}` : `#${x.number}`}${x.want_publish_at ? `, goes out ${fmtWhen(x.want_publish_at)}` : ''}`);
+  if (!await confirmModal(`Update ${numbers.length} on YouTube? The title, description and tags are sent too. Nothing is deleted or uploaded again.\n\n${lines.join('\n')}`, 'Update YouTube')) return;
+  publishPage.showResults = Date.now();
+  showResult('<span class="badge">working</span> updating YouTube…');
+  pbShowResults();
+  try { showResult(`<pre>${esc((await api('POST', '/api/youtube/renumber', { project: state.project, numbers })).log)}</pre>`); }
+  catch (e) { showResult(`<pre>ERROR: ${esc(e.message)}</pre>`); }
   pbShowResults();
 }
 
@@ -11027,7 +11214,12 @@ async function runManageSave(selected) {
 // opens that page.
 function showJobBar({ id = 'job-bar', state: st, title, about = '', detail = '', goTo = null, closable = st !== 'running' }) {
   let wrap = document.getElementById('job-bars');
-  if (!wrap) { wrap = document.createElement('div'); wrap.id = 'job-bars'; document.body.appendChild(wrap); }
+  if (!wrap) {
+    wrap = document.createElement('div'); wrap.id = 'job-bars'; document.body.appendChild(wrap);
+    // On a phone the bars float over the end of the page: the page gets that
+    // much longer (app.css), so the last video in a list can still be reached.
+    new ResizeObserver(() => document.body.style.setProperty('--job-bars', wrap.offsetHeight ? `${wrap.offsetHeight + 12}px` : '0px')).observe(wrap);
+  }
   let bar = document.getElementById(id);
   if (!bar) {
     bar = document.createElement('div'); bar.id = id; wrap.prepend(bar);
@@ -11786,8 +11978,8 @@ function showResult(html) {
 // already succeeded in an earlier call and are now published, so
 // resuming the full original list would immediately re-trigger an
 // "already published" stop on each of them right back.
-async function runUploadNumbers(numbersStr, force) {
-  const data = await api('POST', '/api/upload', { project: state.project, numbers: numbersStr, force });
+async function runUploadNumbers(numbersStr, force, answers) {
+  const data = await api('POST', '/api/upload', { project: state.project, numbers: numbersStr, force, answers });
   // renderSidebar() alone left the "specs: X | rendered: Y | uploaded:
   // Z" summary line (and the Upload tab's own ⚠ crumb) showing stale
   // pre-upload counts -- that line is rendered by renderMenu() from
@@ -11807,6 +11999,8 @@ async function runUploadNumbers(numbersStr, force) {
     await handleUploadMismatch(pc, data.log);
   } else if (pc.already_published) {
     await handleUploadAlreadyPublished(pc, data.log);
+  } else if (pc.conflict) {
+    await handleUploadConflict(pc, force);
   } else if (pc.upload_limit) {
     handleUploadLimit(pc, data.log);
   }
@@ -11910,6 +12104,53 @@ async function handleUploadMismatch(pc, priorLog) {
   }
 }
 
+// Another video on YouTube holds the number's place (dream_step.
+// upload_conflicts). Nothing is chosen beforehand: one of the answers
+// deletes a video for good.
+async function handleUploadConflict(pc, force) {
+  const n = pc.number, them = pc.conflict, one = them.length === 1;
+  const rest = pc.remaining_numbers.filter(k => k !== n);
+  const it = one ? 'it' : 'them';
+  const out = them.find(c => c.gone_out);
+  if (out) {
+    const text = `#${n} was not uploaded. "${out.title}" has its place on YouTube and has already gone out, so it can't be replaced.`;
+    if (!rest.length) await noticeModal(text);
+    else if (await confirmModal(text, 'Go on with the others')) await runUploadNumbers(rest.join(','), force);
+    return;
+  }
+  const list = them.map(c => `<li><span><a href="${esc(c.url)}" target="_blank" rel="noopener">${esc(c.title)}</a></span>
+    <span>${c.publish_at ? esc(fmtWhen(c.publish_at)) : 'private'}${c.here ? `, now #${c.here} here` : ''}</span></li>`).join('');
+  const lost = them.filter(c => !c.local_copy).length;
+  const warn = "This can't be undone." +
+    (lost ? ` The server has no copy of ${one ? 'it' : `${lost} of them`}.` : ' The server keeps its copy.');
+  const canRenumber = them.every(c => c.new_date);
+  const choices = [
+    canRenumber && ['renumber', `Give ${it} the new number and date: ${them.map(c => `#${c.here}, ${fmtWhen(c.new_date)}`).join(' and ')}`],
+    ['delete', `Delete ${it} from YouTube and put #${n} there`],
+    ['skip', `Leave ${it} there and don't upload #${n}`],
+  ].filter(Boolean);
+  const labels = { renumber: 'Renumber and upload', delete: 'Delete and replace', skip: rest.length ? 'Skip and go on' : 'Don\'t upload' };
+  const chosen = overlay => (overlay.querySelector('input[name="uc"]:checked') || {}).value;
+  const action = await pbSheet(`#${n}'s place on YouTube is taken`,
+    `<ul class="pb-sheet-list">${list}</ul>
+     <fieldset class="cp-field cp-set cp-ticks"><legend class="cp-label">What should happen to ${it}?</legend>
+       ${choices.map(([v, label]) => `<label><input type="radio" name="uc" value="${v}">${esc(label)}</label>`).join('')}
+     </fieldset>
+     <p class="mf-choice-note is-warn" id="uc-warn" hidden>${esc(warn)}</p>`,
+    'Continue', overlay => chosen(overlay) || { error: 'Choose one.' }, overlay => {
+      overlay.querySelector('#uc-warn').hidden = chosen(overlay) !== 'delete';
+      overlay.querySelector('.cp-sheet-error').hidden = true;
+      overlay.querySelector('[data-act="ok"]').textContent = labels[chosen(overlay)] || 'Continue';
+    });
+  if (!action) return;   // the log says where it stopped
+  if (action === 'skip') {
+    if (rest.length) await runUploadNumbers(rest.join(','), force);
+    return;
+  }
+  showResult(`<span class="badge">working</span> uploading #${n}…`);
+  await runUploadNumbers(pc.remaining_numbers.join(','), force, { [n]: { action, ids: them.map(c => c.id) } });
+}
+
 // The reactive choice for a number Upload found already published --
 // no upfront "force" checkbox to predict in advance; plain Upload just
 // stops here and asks. resendUpload/metadataOnlyUpload are the two
@@ -11921,7 +12162,7 @@ async function handleUploadAlreadyPublished(pc, priorLog) {
     <pre>${esc(priorLog)}</pre>
     <p>#${pc.number} already exists at <a href="${esc(ap.url)}" target="_blank">${esc(ap.url)}</a>.</p>
     <div class="gap-5 row">
-      <button onclick="resendUpload('${remaining}')">Resend (file + metadata)</button>
+      ${ap.gone_out ? '' : `<button onclick="resendUpload('${remaining}')">Resend (file + metadata)</button>`}
       <button onclick="metadataOnlyUpload(${pc.number}, '${remaining}')">Metadata only</button>
     </div></div>`;
 }
@@ -11932,8 +12173,8 @@ async function resendUpload(remainingStr) {
   // confirmed, same as every other destructive action in this app
   // (Clear content, delete project, ...).
   if (!await confirmModal(
-    `Resend #${remainingStr}? Any of these that are already live on YouTube will be DELETED first, ` +
-    `then the current file + metadata uploaded fresh in its place. Cannot be undone.`)) return;
+    `Resend #${remainingStr}? The current file and details are uploaded, then any of these already on YouTube ` +
+    `is deleted there. This can't be undone.`)) return;
   showResult('<span class="badge">working</span> resending...');
   try {
     await runUploadNumbers(remainingStr, true);

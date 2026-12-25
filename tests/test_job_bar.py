@@ -56,6 +56,14 @@ class PageTest(unittest.TestCase):
         # A render always belongs to a video: nothing is called a test (the user, 23 December 2026).
         self.assertNotIn("test video", PAGE.lower())
 
+    def test_the_end_of_a_page_stays_reachable_on_a_phone(self):
+        """The user (25 December 2026): "if I need to get to the end I cant because it's covered"."""
+        css = (Path(web_ui.__file__).parent / "static" / "app.css").read_text(encoding="utf-8")
+        self.assertIn("setProperty('--job-bars'", PAGE)
+        self.assertIn("calc(var(--bar) + 1rem + var(--job-bars, 0px))", css)
+        self.assertIn("env(safe-area-inset-bottom, 0px) + var(--job-bars, 0px))", css)
+        self.assertIn("body:has(.tl-pickbar) #job-bars {", css)
+
 
 if __name__ == "__main__":
     unittest.main()
