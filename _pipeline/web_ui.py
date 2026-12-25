@@ -3456,7 +3456,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.29.0</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.29.1</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
@@ -11608,7 +11608,7 @@ async function runManageSave(selected) {
 // On every page (it sits above the bottom bar on a phone), so leaving the
 // page that started it doesn't hide it. One bar per job, newest on top.
 // goTo is the video it is about ({project, number}): a click on the bar
-// opens that page. The arrow folds the bars of running work into small
+// opens that page, which is what its one arrow says. The dash folds the bars of running work into small
 // discs, also after a reload; how a job ended always shows in full.
 const jobBarsFolded = () => localStorage.getItem('jobBarsFolded') === '1';
 function foldJobBars(on, id) {
@@ -11659,7 +11659,7 @@ function showJobBar(shown) {
   bar.innerHTML = `${st === 'running' ? '<span class="mf-spinner job-bar-spin" aria-hidden="true"></span>' : `<span class="job-bar-icon" aria-hidden="true">${st === 'done' ? '&#10003;' : '!'}</span>`}
     <${goTo ? 'button type="button"' : 'span'} class="job-bar-text"><strong>${esc(title)}</strong>${[].concat(about).filter(Boolean).map(line => `<span class="job-bar-about">${esc(line)}</span>`).join('')}${detail ? `<span>${esc(detail)}</span>` : ''}</${goTo ? 'button' : 'span'}>
     ${goTo ? '<svg class="job-bar-go" aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 4l4 4-4 4"/></svg>' : ''}
-    ${st === 'running' ? '<button type="button" class="job-bar-fold" aria-label="Make smaller" title="Make smaller"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6l4 4 4-4"/></svg></button>' : ''}
+    ${st === 'running' ? '<button type="button" class="job-bar-fold" aria-label="Make smaller" title="Make smaller"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8h8"/></svg></button>' : ''}
     ${closable ? '<button type="button" class="job-bar-close" aria-label="Close">&times;</button>' : ''}`;
   if (focused) { const again = [...bar.querySelectorAll('button')].find(b => b.className === focused); if (again) again.focus({ preventScroll: true }); }
 }
