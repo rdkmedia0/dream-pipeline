@@ -1542,6 +1542,12 @@ body.new-shell:not(.chat-open) .sidebar { display: none; }
 #tale-page .sc-voice { display: block; margin-bottom: 2px; font-size: 12px; font-weight: 600; color: var(--muted-fg); }
 #tale-page .sc-line { font-weight: 600; }
 #tale-page .sc-sound { color: var(--muted-fg); font-style: italic; }
+/* Paragraph and screenplay (v1.28.1): the same boxes, without times. */
+#tale-page .sc-flow { margin-bottom: 0; line-height: 1.65; }
+#tale-page .sc-quote { font-weight: 650; color: var(--accent); }
+#tale-page .sc-heading { font-weight: 650; letter-spacing: 0.02em; }
+#tale-page .sc-heading + .sc-x { margin-top: 4px; }
+#tale-page .sc-play { gap: 12px; }
 @media (max-width: 900px) {
   #tale-page .sc-beat { grid-template-columns: minmax(0, 1fr); gap: 6px; }
   #tale-page .mf-sc-toggle { min-height: 40px; }

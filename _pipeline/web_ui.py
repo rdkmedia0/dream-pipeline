@@ -3428,7 +3428,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.28.0</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.28.1</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
@@ -8121,7 +8121,7 @@ async function openTale(n, { push = true, scroll = true } = {}) {
   else if (onPhone && push) history.replaceState({ tale: n }, '');
   // A Tale waiting to render opens with its text showing: the script is
   // read before Render, every time. Elsewhere it stays folded.
-  if (t.open !== n) t.details = taleStage(row) === 'render';
+  if (t.open !== n) { t.details = taleStage(row) === 'render'; state.scriptAsText = false; }
   t.open = n;
   document.getElementById('tales').dataset.open = onPhone ? '1' : '0';
   document.querySelectorAll('#tl-body [data-tale]').forEach(b => {
@@ -9656,11 +9656,11 @@ function manageCellPreviewHtml(value, field) {
   const v = value || '';
   const hasContent = !!v.trim();
   const full = state.view === 'tales' && inNewShell();
-  // A Tale's script reads as scene and timed beats, not one block of text.
+  // A video's script reads as its parts, not one block of text.
   // Only the reading view changes: a tap still edits the plain text.
-  const parsed = full && field === 'positive_prompt' && hasContent ? parseScript(v) : null;
-  const formatted = parsed && localStorage.getItem('scriptView') !== 'text';
-  const preview = formatted ? scriptHtml(parsed)
+  const parsed = full && field === 'positive_prompt' && hasContent ? scriptPartsHtml(v) : '';
+  const formatted = parsed && !state.scriptAsText;
+  const preview = formatted ? parsed
     : hasContent ? esc(!full && v.length > 70 ? v.slice(0, 70) + '…' : v) : '<span class="muted">(empty)</span>';
   return `${taleFieldHelpHtml(field)}${parsed ? `<button type="button" class="mf-sc-toggle" onclick="toggleScriptView(event)">${formatted ? 'Show as text' : 'Show formatted'}</button>` : ''}<div class="mf-cell-row">
     <div class="mf-cell-preview${formatted ? ' sc-preview' : ''}"${formatted ? '' : ' onclick="expandManageCell(this)"'}>${preview}</div>
@@ -9729,6 +9729,53 @@ function parseScriptAudio(part) {
   const line = q ? { text: q[2], at: [i, e - m[4].length + 1, e - 1], quoted: true } : { text: m[4], at: [i, e - m[4].length, e] };
   return { voice: { text: head, at: [i, s, s + head.length], name: m[1], tone: m[2] || m[3] || '' }, line };
 }
+// The formatted view of a script in any of the formats, or '' when it can't
+// be told apart into parts (then it shows as plain text).
+function scriptPartsHtml(text) {
+  const kind = scriptFormatOf(text);
+  if (kind === 'timeline') { const p = parseScript(text); return p ? scriptHtml(p) : ''; }
+  return kind === 'screenplay' ? screenplayHtml(text) : paragraphHtml(text);
+}
+const scPart = (i, s, text, cls, inner) => `<p class="${cls} sc-part" data-at="${i},${s},${s + text.length}" tabindex="0">${inner || esc(text)}</p>`;
+// No sections to show, so one box, with the spoken words standing out.
+function paragraphHtml(text) {
+  return `<div class="sc"><div class="sc-scene sc-flow">${text.split('\n').map((raw, i) => {
+    const line = raw.trim();
+    return line && scPart(i, raw.indexOf(line), line, 'sc-x',
+      line.split(/("[^"]*"|\u201c[^\u201d]*\u201d)/).map((t, k) => k % 2 ? `<strong class="sc-quote">${esc(t)}</strong>` : esc(t)).join(''));
+  }).join('')}</div></div>`;
+}
+// Heading and the first action (the look, the shot, who is in it) as the
+// scene, then what happens, with each speaker and line in a box of its own.
+function screenplayHtml(text) {
+  const lines = text.split('\n'), first = [], rest = [];
+  const next = i => { while (i < lines.length && !lines[i].trim()) i++; return i; };
+  let acted = false;
+  for (let i = next(0); i < lines.length; i = next(i + 1)) {
+    const line = lines[i].trim(), at = lines[i].indexOf(line);
+    if (/^[*#]*\s*(?:INT|EXT|I\/E)\b[.\/ ]/.test(line)) { (acted ? rest : first).push(scPart(i, at, line, 'sc-heading')); continue; }
+    const cue = line.match(/^([A-Z][A-Z0-9 .'-]*?)\s*(?:\(([^()]*)\))?$/);
+    if (cue) {
+      let j = next(i + 1), how = cue[2] || '', aside = '';
+      if (!how && j < lines.length && /^\([^()]*\)$/.test(lines[j].trim())) {
+        aside = scPart(j, lines[j].indexOf('('), lines[j].trim(), 'sc-voice');
+        j = next(j + 1);
+      }
+      const said = j < lines.length && lines[j].trim().match(/^["\u201c]([^"\u201c\u201d]*)["\u201d]$/);
+      if (said) {
+        const who = cue[1].charAt(0) + cue[1].slice(1).toLowerCase().replace(/^(oice )(\w)$/, (m, a, b) => a + b.toUpperCase());
+        rest.push(`<div class="sc-say">${scPart(i, at, line, 'sc-voice', `${esc(who)}${how ? ` &middot; ${esc(how)}` : ''}`)}${aside}${
+          scPart(j, lines[j].indexOf(said[1], lines[j].search(/["\u201c]/) + 1), said[1], 'sc-line', `&ldquo;${esc(said[1])}&rdquo;`)}</div>`);
+        acted = true;
+        i = j;
+        continue;
+      }
+    }
+    (acted ? rest : first).push(scPart(i, at, line, 'sc-x'));
+    acted = true;
+  }
+  return `<div class="sc">${first.length ? `<div class="sc-scene"><span class="sc-k">Scene</span>${first.join('')}</div>` : ''}<div class="sc-body sc-play">${rest.join('')}</div></div>`;
+}
 function scriptHtml(p) {
   const at = part => ` data-at="${part.at.join(',')}" tabindex="0"`;
   const show = t => t.replace(/^0(\d:)/, '$1');
@@ -9746,7 +9793,7 @@ function scriptHtml(p) {
 }
 function toggleScriptView(ev) {
   ev.stopPropagation();
-  localStorage.setItem('scriptView', localStorage.getItem('scriptView') === 'text' ? 'formatted' : 'text');
+  state.scriptAsText = !state.scriptAsText;      // until another video is opened: formatted is the default
   document.querySelectorAll('#tale-page td[data-field="positive_prompt"]').forEach(td => {
     if (!td.querySelector('textarea')) td.innerHTML = manageCellPreviewHtml(td.dataset.value || '', 'positive_prompt');
   });
