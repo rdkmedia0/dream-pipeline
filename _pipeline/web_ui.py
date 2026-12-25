@@ -3427,7 +3427,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.27.0</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.27.1</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
@@ -10148,35 +10148,47 @@ const scriptFormatById = id => (state.scriptFormats || []).find(f => f.id === id
 function scriptFormatOf(text) {
   return parseScript(text) ? 'timeline' : /^[ \t*#]*(INT|EXT|I\/E)\b[.\/ ]/m.test(text) ? 'screenplay' : 'paragraph';
 }
+// The top of the script's own box (app.css joins the two): its heading, then
+// the formats as on Creative. It is a cell of its own because the script's is
+// drawn again on every edit. data-format: "" follows the Creative tab.
 function scriptFormatCellHtml(row) {
-  const own = row.script_format || '';
-  return `<td class="tp-format"><select class="mf-format" aria-label="Script format" onchange="scriptFormatNote(${row.number})">
-      <option value="">Same as Creative: ${esc(scriptFormatById(state.projectScriptFormat).label)}</option>
-      ${(state.scriptFormats || []).map(f => `<option value="${esc(f.id)}"${f.id === own ? ' selected' : ''}>${esc(f.label)}</option>`).join('')}
-    </select><div class="tp-format-note" aria-live="polite">${scriptFormatNoteHtml(row.number, own, row.positive_prompt)}</div></td>`;
+  const own = row.script_format || '', used = own || state.projectScriptFormat;
+  return `<td class="tp-format" data-format="${esc(own)}">${taleFieldHelpHtml('positive_prompt')}
+    <div class="cp-chips cp-chips-wide" role="radiogroup" aria-label="Script format">
+      ${(state.scriptFormats || []).map(f => `<label class="cp-chip"><input type="radio" name="tp-format-${row.number}" value="${esc(f.id)}"${f.id === used ? ' checked' : ''} onchange="pickScriptFormat(${row.number}, this.value)"><span>${esc(f.label)}</span></label>`).join('')}
+    </div><div class="tp-format-note" aria-live="polite">${scriptFormatNoteHtml(row.number, own, row.positive_prompt)}</div></td>`;
+}
+function pickScriptFormat(number, id) {
+  document.querySelector(`tr[data-number="${number}"] .tp-format`).dataset.format = id === state.projectScriptFormat ? '' : id;
+  updateManagePrimaryButton();
+  updateManageRevertButtons();
 }
 function scriptFormatNoteHtml(number, own, text) {
   const wanted = scriptFormatById(own || state.projectScriptFormat);
   const now = (text || '').trim() ? scriptFormatById(scriptFormatOf(text)) : null;
-  if (!now || now.id === wanted.id) return `<p>${esc(wanted.help)}</p>`;
-  return `<p>The script here is written as a ${esc(now.label.toLowerCase())}.</p>
+  const only = wanted.id === state.projectScriptFormat ? '' : 'This video only. ';
+  if (!now || now.id === wanted.id) return `<p>${only}${esc(wanted.help)}</p>`;
+  return `<p>${only}The script here is written as a ${esc(now.label.toLowerCase())}.</p>
     <button type="button" class="mf-rewrite" onclick="rewriteScript(${number})" title="Same story and lines, new layout. The AI writes it, and you save it if you like it.">Rewrite as ${esc(wanted.label.toLowerCase())}</button>`;
 }
 function scriptFormatNote(number) {
-  const tr = document.querySelector(`tr[data-number="${number}"]`), menu = tr && tr.querySelector('.mf-format');
-  if (!menu || menu.disabled) return;
-  const html = scriptFormatNoteHtml(number, menu.value, getCellValue(tr, 'positive_prompt'));
+  const tr = document.querySelector(`tr[data-number="${number}"]`), cell = tr && tr.querySelector('.tp-format');
+  if (!cell || cell.dataset.busy) return;
+  const html = scriptFormatNoteHtml(number, cell.dataset.format, getCellValue(tr, 'positive_prompt'));
   const note = tr.querySelector('.tp-format-note');
   if (note.dataset.html !== html) { note.innerHTML = html; note.dataset.html = html; }
 }
 async function rewriteScript(number) {
-  const tr = document.querySelector(`tr[data-number="${number}"]`), menu = tr.querySelector('.mf-format');
+  const tr = document.querySelector(`tr[data-number="${number}"]`), cell = tr.querySelector('.tp-format');
+  const pills = cell.querySelectorAll('input');
   const btn = tr.querySelector('.mf-rewrite'), text = getCellValue(tr, 'positive_prompt');
-  btn.disabled = menu.disabled = true;
+  cell.dataset.busy = '1';
+  btn.disabled = true;
+  pills.forEach(p => { p.disabled = true; });
   btn.innerHTML = '<span class="mf-spinner"></span>Rewriting…';
   let said = '';
   try {
-    const r = await api('POST', '/api/manage/rewrite-script', { project: state.project, number, text, script_format: menu.value });
+    const r = await api('POST', '/api/manage/rewrite-script', { project: state.project, number, text, script_format: cell.dataset.format });
     if (!tr.isConnected) return;
     if (getCellValue(tr, 'positive_prompt') !== text) said = 'You changed the script meanwhile, so yours was kept.';
     else {
@@ -10186,7 +10198,8 @@ async function rewriteScript(number) {
       if (fold) fold.click();
     }
   } catch (e) { said = e.message.replace(/^\[dream_step\] /, ''); }
-  menu.disabled = false;
+  delete cell.dataset.busy;
+  pills.forEach(p => { p.disabled = false; });
   const note = tr.querySelector('.tp-format-note');
   delete note.dataset.html;
   scriptFormatNote(number);
@@ -10211,12 +10224,12 @@ function manageRowHtml(row) {
       </td>
       ${manageCellHtml('title', row.title)}
       ${manageCellHtml('premise', row.premise)}
+      ${state.view === 'tales' && inNewShell() && !row.uploaded ? scriptFormatCellHtml(row) : ''}
       ${manageCellHtml('positive_prompt', row.positive_prompt)}
       ${manageTagsCellHtml('negative_prompt', row.negative_prompt, 'add term...')}
       ${manageCellHtml('description', row.description)}
       ${manageTagsCellHtml('tags', row.tags, 'add tag...')}
       <td><select class="mf-type" aria-label="Workflow" onchange="renderManageRowSlots(${n})">${wfOptionsHtml(workflowList(), row.workflow_id, state.videoSeconds)}</select></td>
-      ${state.view === 'tales' && inNewShell() && !row.uploaded ? scriptFormatCellHtml(row) : ''}
       ${manageCellHtml('note', '')}
       <td class="mf-images">${manageSlotsHtml(row, workflowOfRow(row))}</td>
       ${state.view === 'tales' && inNewShell() ? '<td class="tp-group-head">On YouTube</td>' : ''}
@@ -11121,8 +11134,8 @@ function readManageRow(tr) {
   const note = getCellValue(tr, 'note').trim();
   const kfFields = {};
   tr.querySelectorAll('.mf-slot-prompt').forEach(el => { kfFields[el.dataset.field] = el.value; });
-  const menu = tr.querySelector('.mf-format');       // only on a video's own page
-  return { number, type, workflow_id: wf.id, slots: wf.slots, fields, note, kfFields, script_format: menu ? menu.value : undefined };
+  const format = tr.querySelector('.tp-format');       // only on a video's own page
+  return { number, type, workflow_id: wf.id, slots: wf.slots, fields, note, kfFields, script_format: format ? format.dataset.format : undefined };
 }
 
 // Strict "differs from what's on disk" -- used for the unsaved-changes
@@ -11774,7 +11787,7 @@ async function saveManageText(numbers) {
 
 function updateManagePrimaryButton() {
   const btn = document.getElementById('manage-run-video-btn');
-  document.querySelectorAll('#tale-page .mf-format').forEach(el => scriptFormatNote(parseInt(el.closest('tr').dataset.number, 10)));
+  document.querySelectorAll('#tale-page .tp-format').forEach(el => scriptFormatNote(parseInt(el.closest('tr').dataset.number, 10)));
   if (!btn || btn.dataset.activeJobIds) return;
   try {
     const selected = manageSelectedRows();

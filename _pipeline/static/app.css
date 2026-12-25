@@ -1371,9 +1371,17 @@ body.new-shell:not(.chat-open) .sidebar { display: none; }
 #tale-page td[data-field="tags"]::before { content: "Tags"; }
 #tale-page td:has(> .mf-type) { display: none !important; }   /* the Workflow tabs set it (see manageSlotsHtml) */
 #tale-page td[data-field="note"] { order: 3; }
-#tale-page td.tp-format { order: 3; align-self: stretch; }
-#tale-page td.tp-format::before { content: "Script format"; }
-#tale-page .tp-format .mf-format { width: 100%; max-width: 420px; min-height: 44px; }
+/* The top of the script's box: its heading and the formats. The script's own
+   cell joins on below, without its heading. Both fold away together; a video
+   without a script keeps the formats in view, beside the AI direction. */
+#tale-page td.tp-format { order: 4; align-self: stretch; }
+#tale-page td.tp-format::before { content: "Script = positive prompt: what to see and hear, no negatives"; }
+#tale-page:not(.tp-show-details):not(:has(#manage-run-video-btn[data-mode="generate"])) .manage-table tbody tr td.tp-format { display: none; }
+#tale-page.tp-show-details .manage-table tbody tr td.tp-format { border-bottom: 0; border-bottom-left-radius: 0; border-bottom-right-radius: 0; padding-bottom: 0; }
+#tale-page.tp-show-details .manage-table tbody tr:has(> td.tp-format) td[data-field="positive_prompt"] { margin-top: -12px; border-top: 0; border-top-left-radius: 0; border-top-right-radius: 0; }
+#tale-page .manage-table tbody tr:has(> td.tp-format) td[data-field="positive_prompt"]::before,
+#tale-page .manage-table tbody tr:has(> td.tp-format) td[data-field="positive_prompt"] > .tp-field-help { display: none; }
+#tale-page .tp-format .cp-chip input:disabled + span { opacity: 0.5; }
 #tale-page .tp-format p { margin: 6px 0 0; font-size: 13px; color: var(--muted-fg); }
 #tale-page .tp-format .mf-rewrite { margin-top: 8px; min-height: 40px; }
 #tale-page td[data-field="note"]::before { content: "AI direction (optional): steer what gets written"; }
