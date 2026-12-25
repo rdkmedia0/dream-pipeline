@@ -183,6 +183,11 @@ class StatusTest(unittest.TestCase):
         self.assertEqual(out["rows"]["youtube"], {"state": "warn", "summary": "No file saved", "detail": ""})
         self.assertEqual(out["card"]["state"], "ok")
 
+    def test_a_saved_youtube_file_waits_for_the_sign_in(self):
+        out = connections({**ALL_OK, "youtube-h4-badge": pill("badge-warn", "x")}, {**STATE_OK, "stYoutubeSignIn": True})
+        self.assertEqual(out["rows"]["youtube"]["summary"], "Saved · sign in to finish")
+        self.assertEqual(out["card"]["state"], "ok")
+
     def test_still_checking_says_so(self):
         out = connections({}, {**STATE_OK, "stGeminiKey": None, "stYoutubeLoaded": False})
         self.assertEqual({r["state"] for r in out["rows"].values()}, {"checking"})

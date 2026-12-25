@@ -254,6 +254,34 @@ class GoogleReturnsTest(_Case):
         self.assertEqual((job["status"], got), ("failed", []))
         self.assertIn("not allowed", job["error"])
 
+    def test_a_new_file_ends_a_sign_in_begun_with_the_old_one(self):
+        self.patch(upload_dream.secret_store, "write_encrypted", lambda *a: None)
+        old = {"installed": {"client_id": "a", "client_secret": "b", "auth_uri": "https://g.example/a", "token_uri": "https://g.example/t"}}
+        path = web_ui._client_secret_enc_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"x")
+        self.patch(upload_dream.secret_store, "decrypt_text", lambda _b: json.dumps(old))
+        connect = {"project": "A", "origin": "https://dream.example"}
+        first = web_ui.h_youtube_project_channel_connect({}, connect)["job_id"]
+        self.wait(lambda: web_ui.JOBS[first].get("auth_url"))
+        self.assertFalse(web_ui.JOBS[first]["auth_returns"])
+        new = {"web": {**old["installed"], "redirect_uris": [self.HERE]}}
+        web_ui.h_youtube_client_secret_save({}, {"content": json.dumps(new), "origin": "https://dream.example"})
+        self.patch(upload_dream.secret_store, "decrypt_text", lambda _b: json.dumps(new))
+        second = web_ui.h_youtube_project_channel_connect({}, connect)["job_id"]
+        self.assertNotEqual(first, second)
+        self.wait(lambda: web_ui.JOBS[first]["status"] == "failed" and web_ui.JOBS[second].get("auth_url"))
+        self.assertIn("file was changed", web_ui.JOBS[first]["error"])
+        self.assertTrue(web_ui.JOBS[second]["auth_returns"])
+        self.assertEqual(web_ui._YOUTUBE_AUTH_JOBS.get("A"), second)     # the old one's end left it alone
+        web_ui._end_waiting_sign_ins()
+        self.wait(lambda: web_ui.JOBS[second]["status"] == "failed")
+
+    def test_not_signed_in_yet_is_not_a_failed_check(self):
+        self.patch(web_ui, "_load_youtube_test_creds", lambda: None)
+        self.patch(web_ui, "_find_any_stored_youtube_token", lambda: None)
+        self.assertTrue(web_ui.h_youtube_client_secret_test({}, {})["needs_sign_in"])
+
     def test_an_answer_nobody_asked_for_is_refused(self):
         page = web_ui._sign_in_page({"state": ["<b>x"], "code": ["c"]})
         self.assertIn("Not connected", page)

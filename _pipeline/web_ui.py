@@ -1921,6 +1921,7 @@ def h_youtube_client_secret_save(qs, body):
     path.parent.mkdir(parents=True, exist_ok=True)
     secret_store.write_encrypted(path, content)
     _clear_youtube_test_creds()
+    _end_waiting_sign_ins()
     return {"ok": True}
 
 
@@ -2067,9 +2068,32 @@ def _google_consent(job_id, origin):
         with _PENDING_YT_OAUTH_LOCK:
             _PENDING_YT_OAUTH.pop(state, None)
     if pending["error"]:
+        if pending["error"] == "file_changed":
+            raise RuntimeError("The YouTube app file was changed. Start the sign-in again.")
         raise RuntimeError("Access was not allowed." if pending["error"] == "access_denied"
                            else f"Google reported an error: {pending['error']}")
     return flow, pending["code"]
+
+
+def _end_waiting_sign_ins():
+    """A sign-in still waiting was started with the file just replaced. Left
+    open, the next Connect picked it up again for five minutes and asked for
+    a pasted address although the new file needs none (25 Dec 2026)."""
+    with JOBS_LOCK:
+        _YOUTUBE_AUTH_JOBS.clear()
+    with _PENDING_YT_OAUTH_LOCK:
+        waiting = list(_PENDING_YT_OAUTH.values())
+        _PENDING_YT_OAUTH.clear()
+    for pending in waiting:
+        pending["error"] = "file_changed"
+        pending["event"].set()
+
+
+def _sign_in_over(key, job_id):
+    """Frees the slot for the next sign-in, unless a newer one has it."""
+    with JOBS_LOCK:
+        if _YOUTUBE_AUTH_JOBS.get(key) == job_id:
+            del _YOUTUBE_AUTH_JOBS[key]
 
 
 def _google_answer(q):
@@ -2116,7 +2140,7 @@ def _authorize_and_test_job(job_id, origin=None):
         print(f"Connected as channel: {result['channel_title']}")
         print(f"Granted scopes: {', '.join(result['authorized_scopes'])}")
     finally:
-        _YOUTUBE_AUTH_JOBS.pop(None, None)
+        _sign_in_over(None, job_id)
 
 
 def _current_client_id_and_secret():
@@ -2223,7 +2247,8 @@ def h_youtube_client_secret_test(qs, body):
         # Nothing cached/stored to reuse, and this call didn't ask for a
         # fresh consent -- report "not verified" without ever touching
         # run_local_server()/opening a browser.
-        return {"ok": False, "immediate": True, "error": "no working session yet -- click Reauthorize"}
+        return {"ok": False, "immediate": True, "needs_sign_in": True,
+                "error": "Not signed in with this file yet."}
     # Reserve the job slot ATOMICALLY inside the lock -- checking-then-
     # setting _YOUTUBE_AUTH_JOBS as two separate steps (even both
     # individually lock-guarded) still races: two near-simultaneous
@@ -2283,7 +2308,7 @@ def _connect_project_channel_job(youtube_dir, job_id, project, expected_handle, 
         print(f"Connected as channel: {result['channel_title']} "
               f"({result.get('channel_handle') or 'no handle set on this channel'})")
     finally:
-        _YOUTUBE_AUTH_JOBS.pop(project, None)
+        _sign_in_over(project, job_id)
 
 
 def h_youtube_project_channel_connect(qs, body):
@@ -3330,7 +3355,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.25.0</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.25.1</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
@@ -3951,6 +3976,12 @@ async function autoTestYoutubeConnection(statusEl) {
   const h4Badge = document.getElementById('youtube-h4-badge');
   try {
     const data = await api('POST', '/api/youtube/client-secret/test', {});
+    if (data.needs_sign_in) {
+      if (statusEl) statusEl.textContent = 'File saved. Tap Sign in to finish.';
+      showYoutubeNeedsSignIn();
+      return;
+    }
+    state.stYoutubeSignIn = false;
     youtubeAutoTestResult = !!data.immediate && !!data.ok;
     if (statusEl) {
       // One pill for this whole section -- the h4 badge below -- not a
@@ -3993,11 +4024,22 @@ async function autoTestYoutubeConnection(statusEl) {
 // (never verified, or verified and failing) -> Reauthorize (forces a
 // fresh consent). Loading a new file always overrides to Save, even if
 // a different client was already saved and working.
+function showYoutubeNeedsSignIn() {
+  youtubeAutoTestResult = null;
+  state.stYoutubeLoaded = state.stYoutubeSignIn = true;
+  const h4Badge = document.getElementById('youtube-h4-badge');
+  if (h4Badge) h4Badge.innerHTML = settingsPill(false, undefined, false);
+  setInputFieldStatus('yt-client-secret-file', false, false);
+  updateYoutubeSaveButtonState();
+}
+
 function updateYoutubeSaveButtonState() {
   const btn = document.getElementById('yt-client-secret-save-btn');
   if (!btn) return;
   // Save is shown only with a file chosen and not saved yet.
-  btn.hidden = !pendingClientSecretContent && !youtubeClientSecretPresent;
+  // While Google's own button is there, a second one would only confuse.
+  btn.hidden = !pendingClientSecretContent
+    && (!youtubeClientSecretPresent || !!document.querySelector('#yt-client-secret-status .pb-oauth'));
   if (pendingClientSecretContent || !youtubeClientSecretPresent) {
     btn.textContent = 'Save';
     btn.onclick = saveYoutubeClientSecret;
@@ -4044,8 +4086,12 @@ async function saveYoutubeClientSecret() {
     await api('POST', '/api/youtube/client-secret', { content, origin: location.origin });
     pendingClientSecretContent = null;
     document.getElementById('yt-client-secret-loaded').textContent = '';
-    setYoutubeStatus('Saved. Signing in and checking it...');
-    loadYoutubeClientSecretStatus();
+    // Straight to the sign-in. The check that runs when Settings opens was
+    // started here too, and reported "failed" over the sign-in link because
+    // nobody had signed in yet.
+    youtubeClientSecretPresent = true;
+    showYoutubeNeedsSignIn();
+    setYoutubeStatus('File saved. Getting the Google sign-in…');
     startYoutubeReauthorize(true);
   } catch (e) {
     setYoutubeStatus(`ERROR: ${esc(e.message)}`);
@@ -4092,9 +4138,10 @@ async function startYoutubeReauthorize(afterSave) {
 // auth_returns: Google comes back to this tool by itself, and the job then
 // ends. Otherwise the address it ended on has to be pasted.
 function googleSignInHtml(job, jobId, channel) {
-  const open = `<a href="${esc(job.auth_url)}" target="_blank" rel="noopener">Open Google's sign-in</a>${channel ? `, choose <b>${esc(channel)}</b>` : ''} and allow access.`;
-  if (job.auth_returns) return `<div class="pb-oauth"><p class="cp-help">${open} This page then updates by itself.</p></div>`;
-  return `<div class="pb-oauth">
+  const go = `<a class="pb-oauth-go" href="${esc(job.auth_url)}" target="_blank" rel="noopener">Sign in with Google</a>`;
+  const open = `It opens in a new tab. ${channel ? `Choose <b>${esc(channel)}</b> and allow` : 'Allow'} access.`;
+  if (job.auth_returns) return `<div class="pb-oauth">${go}<p class="cp-help">${open} This page then updates by itself.</p></div>`;
+  return `<div class="pb-oauth">${go}
         <p class="cp-help">${open} The page it ends on won't load: copy its address and paste it here.</p>
         <input type="text" class="yt-oauth-paste-input" placeholder="The address it ended on" autocapitalize="off" spellcheck="false">
         <button type="button" onclick="submitYoutubeOauthCode(this, '${jobId}')">Connect</button>
@@ -4136,7 +4183,8 @@ async function pollYoutubeClientSecretTest(jobId, afterSave) {
       // produced a real working session -- this is now THE status, not
       // a separate "result" alongside whatever the pill said before.
       youtubeAutoTestResult = true;
-      setYoutubeStatus(esc(channelLine));
+      state.stYoutubeSignIn = false;
+      setYoutubeStatus(`${esc(channelLine.replace('Connected as channel:', 'The file works. Signed in as'))}. To move a project to this file, open Publish in it and tap Reconnect.`);
       const h4Badge = document.getElementById('youtube-h4-badge');
       if (h4Badge) h4Badge.innerHTML = settingsPill(true, undefined, false);
       setInputFieldStatus('yt-client-secret-file', true, false);
@@ -4145,6 +4193,7 @@ async function pollYoutubeClientSecretTest(jobId, afterSave) {
     }
     if (job.status === 'failed') {
       youtubeAutoTestResult = false;
+      state.stYoutubeSignIn = false;
       setYoutubeStatus(`ERROR: ${esc(job.error || 'unknown error')}`);
       const h4Badge = document.getElementById('youtube-h4-badge');
       if (h4Badge) h4Badge.innerHTML = settingsPill(false, job.error || 'unknown error', true);
@@ -4162,8 +4211,9 @@ async function pollYoutubeClientSecretTest(jobId, afterSave) {
     // delivers the code back to this job (see h_youtube_oauth_submit).
     if (job.auth_url && !_youtubeStatusEls().some(el => el.querySelector('.pb-oauth'))) {
       setYoutubeStatus(googleSignInHtml(job, jobId));
+      updateYoutubeSaveButtonState();
     } else if (!job.auth_url) {
-      setYoutubeStatus('starting authorization...');
+      setYoutubeStatus('Getting the Google sign-in…');
     }
     setTimeout(() => pollYoutubeClientSecretTest(jobId, afterSave), 1500);
   } catch (e) {
@@ -4641,6 +4691,7 @@ function stConnection(key) {
   if (!state.stYoutubeLoaded) return checking;
   if (!youtubeClientSecretPresent) return { state: 'warn', summary: 'No file saved', detail: p.detail };
   if (p.s === 'checking') return checking;
+  if (state.stYoutubeSignIn) return { state: 'warn', summary: 'Saved · sign in to finish', detail: p.detail };
   if (p.s === 'ok') return { state: 'ok', summary: 'Saved · used by every project' };
   return { state: 'bad', summary: 'Not working', title: 'The YouTube app file is not working', detail: p.detail };
 }
