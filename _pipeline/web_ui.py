@@ -919,6 +919,7 @@ def h_creative_fields_get(qs, body):
         "genre_options": list(ds.GENRE_OPTIONS),
         "funny_genres": list(ds.jokes.FUNNY_GENRES),
         "style_options": list(ds.STYLE_OPTIONS),
+        "script_formats": [{"id": i, "label": label, "help": text} for i, label, text in ds.script_formats.FORMATS],
         "duration_options": list(ds.DURATION_OPTIONS),
         "resolution_options": list(ds.RESOLUTION_OPTIONS),
     }
@@ -13407,6 +13408,7 @@ function cpLooksTidy() {
 const CP_TIPS = {
   genre: 'The kind of channel in a word or two, such as comedy or cooking. Sent with every idea and script.',
   jokes: 'For funny channels. Before each script the AI thinks of six jokes, picks one, and writes the script around it. That is two more short requests per script, billed if you write with Gemini. Until you change it, it follows the genre.',
+  format: 'How each script is laid out for the video model. If a video mixes up the order or the voices, another format may help. It applies to scripts written from now on.',
   looks: 'How the videos look. Each video gets one at random. Sent with every idea, script and picture description.',
   directive: "What each idea needs, such as one animal and one problem it can't fix. Sent with every idea and script. If empty, ideas follow only the genre and rules.",
   length: 'How long each video is. Scripts are timed to it, and each finished video is checked against it.',
@@ -13515,6 +13517,13 @@ function creativePageHtml(d) {
           <span id="cp-len-sum" class="cp-len-sum"></span>
         </div>
         <span class="cp-help" id="cp-long-note" hidden>The whole video is one render, so a long one needs a GPU or ComfyUI service that can render that length.</span>
+      </div>
+      <div class="cp-field" role="radiogroup" aria-labelledby="cp-format-label" aria-describedby="cp-format-help">
+        <div class="cp-label-row"><span class="cp-label" id="cp-format-label">Script format</span>${cpQ('format', 'Script format')}</div>${cpTip('format', CP_TIPS.format)}
+        <div class="cp-chips cp-chips-wide">
+          ${(d.script_formats || []).map(f => `<label class="cp-chip"><input type="radio" name="cp-format" value="${esc(f.id)}"${f.id === d.script_format ? ' checked' : ''}><span>${esc(f.label)}</span></label>`).join('')}
+        </div>
+        <span class="cp-help" id="cp-format-help"></span>
       </div>
       <div class="cp-field">
         <div class="cp-label-row"><label class="cp-label" for="cp-size">Picture size</label>${cpQ('size', 'Picture size')}</div>${cpTip('size', CP_TIPS.size)}
@@ -13701,6 +13710,7 @@ function cpCollect() {
       duration_s,
       resolution: size === 'custom' ? q('#cp-size-custom').value.trim() : size,
       default_workflow_id: q('#cp-workflow').value,
+      script_format: (q('input[name="cp-format"]:checked') || {}).value,
     },
     sections: collectGoldenRulesSections(),
     guide_strengths: Object.fromEntries(CP_WEIGHTS.map(([k]) => [k, Number(q(`#cp-w-${k}`).value)])),
@@ -13745,6 +13755,7 @@ function cpChanges(now, was) {
     [f.genre, g.genre], [f.jokes, g.jokes], [f.styles.join('\n'), g.styles.join('\n')],
     [f.concept_directive.trim(), g.concept_directive.trim()],
     [f.duration_s, g.duration_s], [f.resolution, g.resolution], [f.default_workflow_id, g.default_workflow_id],
+    [f.script_format, g.script_format],
     ...CP_WEIGHTS.map(([k]) => [now.guide_strengths[k], was.guide_strengths[k]]),
     ...cpSettingPairs(now.workflow_settings, was.workflow_settings),
     ...Object.keys(was.sections).map(k => [(now.sections[k] || '').trim(), (was.sections[k] || '').trim()]),
@@ -13783,6 +13794,7 @@ function updateCreativeState() {
   cpDrawAdvanced();
   document.getElementById('cp-weights').hidden = !wf.weights.length;
   root.querySelectorAll('[data-cp-weight]').forEach(el => { el.hidden = !wf.weights.includes(el.dataset.cpWeight); });
+  document.getElementById('cp-format-help').textContent = ((d.script_formats || []).find(f => f.id === now.fields.script_format) || {}).help || '';
   wfNote.hidden = !wfTooLong(wf, now.fields.duration_s);
   wfNote.textContent = wfNote.hidden ? '' : `It makes up to ${Math.floor(wf.max_s)} s, and this project's videos are ${now.fields.duration_s} s. Pick another one.`;
   const len = now.fields.duration_s;

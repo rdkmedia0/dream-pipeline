@@ -1945,7 +1945,8 @@ body.new-shell:not(.chat-open) .sidebar { display: none; }
    to a row on a 375 px phone, one row on a wide screen. */
 .cp-chips { display: grid; grid-template-columns: repeat(auto-fill, minmax(56px, 1fr)); gap: 6px; }
 .cp-chip { position: relative; display: flex; min-width: 0; }
-/* Default frames: three equal chips whose labels may wrap, not 56px cells. */
+/* Chips with a word each, not a number: wide enough for the longest. */
+.cp-chips-wide { grid-template-columns: repeat(auto-fill, minmax(92px, 1fr)); max-width: 420px; }
 .cp-chip input { position: absolute; opacity: 0; width: 1px; height: 1px; margin: 0; pointer-events: none; }
 .cp-chip span {
   flex: 1; display: flex; align-items: center; justify-content: center; min-height: 40px; padding: 0 4px;

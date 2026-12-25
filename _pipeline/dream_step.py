@@ -117,6 +117,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import jokes
+import script_formats
 import vram_guard
 
 # Vision-model review text routinely contains characters (em dashes, curly
@@ -1036,15 +1037,19 @@ def _build_beat_format_example(duration_s=TARGET_DURATION_S):
 BEAT_FORMAT_EXAMPLE = _build_beat_format_example()
 
 
-def script_format_text():
-    """The script format, said once. It is the tool's, the same for every
-    project: it is how the render reads a script (sound placed by beat,
-    the voice picked from its tag, the clip cut at its length), and the
-    format check enforces exactly this. Before v1.11.0 it was described
-    in six places (the check's sample, two schema hints, the help chat's
-    briefing, the prompt template and each project's golden rules), which
-    is how a project's rule and the tool's check came to disagree."""
+def script_format_text(kind=None):
+    """The script format, said once: the one this project picked (its
+    Creative tab, see script_formats.py), or kind. It is how the render reads
+    a script (in the timeline: sound placed by beat, the voice picked from
+    its tag, the clip cut at its length), and the format check enforces
+    exactly this. Before v1.11.0 it was described in six places (the check's
+    sample, two schema hints, the help chat's briefing, the prompt template
+    and each project's golden rules), which is how a project's rule and the
+    tool's check came to disagree."""
     _, _, duration_s = project_render_settings()
+    kind = kind or project_script_format()
+    if kind != "timeline":
+        return script_formats.layout_text(kind, duration_s, POSITIVE_PROMPT_PURPOSE)
     end = f"{duration_s // 60:02d}:{duration_s % 60:02d}"
     return (
         "positive_prompt is the script. Its layout:\n"
@@ -1356,6 +1361,12 @@ def project_jokes():
     return jokes.wanted(_video_defaults().get("jokes"), project_genre_and_styles()[0])
 
 
+def project_script_format():
+    """How this project's scripts are laid out (see script_formats.py)."""
+    saved = _video_defaults().get("script_format") if DATA_DIR else None
+    return saved if saved in script_formats.IDS else script_formats.DEFAULT
+
+
 def project_default_choice():
     """The workflow a new video of this project starts with: the project's
     own, or the one in Settings. A project saved before v1.17.0 has only the
@@ -1508,6 +1519,7 @@ def creative_fields():
         "style2": styles[1] if len(styles) > 1 else "",
         "guide_strengths": project_guide_strengths(),
         "jokes": project_jokes(),
+        "script_format": project_script_format(),
         "jokes_follow_genre": _video_defaults().get("jokes") is None,
         "workflow_settings": project_workflow_settings(),
         "default_workflow": project_default_workflow(),
@@ -1770,7 +1782,7 @@ def discuss_golden_rules(sections, message, history):
         "every idea and script it writes. Rules state the requirement itself (no changelog, no "
         "worked examples), exact and specific, never vague. They never restate what CREATIVE.md "
         "says (genre, visual style, concept directive), and never the script's layout, which "
-        "the tool sets for every project and a rule must not contradict:\n"
+        "this project has picked and a rule must not contradict:\n"
         f"{script_format_text()}\nSections:\n"
         f"{section_hints}\nTotal across all sections must stay under "
         f"{GOLDEN_RULES_WORD_LIMIT} words.\n\n"
@@ -3859,6 +3871,19 @@ def ensure_negative_terms(negative):
     return ", ".join(NEGATIVE_TEXT_TERMS + (negative.strip(),)) if negative.strip() else ", ".join(NEGATIVE_TEXT_TERMS)
 
 
+def _script_layout_to_check(number, spec, is_human):
+    """The format a script has to be in: the project's when an AI wrote it.
+    A person can write in any format, so theirs is checked as the one it is
+    in. The same goes for a script that is already saved: changing the
+    project's format must not make its older videos unsaveable."""
+    text = spec.get("positive_prompt")
+    if not isinstance(text, str):
+        raise SystemExit(f"[dream_step] \"positive_prompt\" must be text, got: {text!r}")
+    if not is_human and DATA_DIR:
+        is_human = (load_json(DATA_DIR / f"spec_{number:03d}.json", {}) or {}).get("positive_prompt") == text
+    return script_formats.of_text(text) if is_human else project_script_format()
+
+
 def _validate_and_normalize_spec(number, spec, allow_custom_beats=False, positive_prompt_is_human=False,
                                  negative_is_human=False):
     """The validation core of do_write_spec, split out so AI-composed
@@ -3917,7 +3942,20 @@ def _validate_and_normalize_spec(number, spec, allow_custom_beats=False, positiv
     if isinstance(spec.get("positive_prompt"), str):
         spec["positive_prompt"] = normalize_prompt_headers(spec["positive_prompt"])
 
-    if not allow_custom_beats:
+    layout = None if allow_custom_beats else _script_layout_to_check(number, spec, positive_prompt_is_human)
+    if layout not in (None, "timeline"):
+        if not positive_prompt_is_human:
+            spec["positive_prompt"] = script_formats.tidy(layout, spec["positive_prompt"])
+        problem = script_formats.problem(layout, spec["positive_prompt"])
+        if problem:
+            message = (f"positive_prompt is not laid out as SCRIPT FORMAT says: {problem}\n"
+                       f"REQUIRED FORMAT (its layout only, with your own content):\n{script_formats.example(layout)}")
+            if positive_prompt_is_human:
+                print(f"[dream_step] WARNING (proceeding -- positive_prompt was "
+                      f"typed directly, not AI-composed): {message}", flush=True)
+            else:
+                raise SystemExit(f"[dream_step] {message}")
+    elif layout == "timeline":
         positive_prompt = spec.get("positive_prompt", "")
         missing_headers = [h for h in REQUIRED_POSITIVE_PROMPT_HEADERS if h not in positive_prompt]
         # Beats are found by splitting on the "HH:MM-HH:MM:" timestamp
@@ -7811,7 +7849,8 @@ def draft_creative_page(sentence, parts, current):
         + "The owner reads the draft before anything uses it.\n\n"
         "The settings that stay as they are (what you draft must fit them):\n"
         + json.dumps(now, ensure_ascii=False, indent=1) + "\n\n"
-        "The script layout the tool uses for every channel:\n---\n" + script_format_text() + "\n---\n\n"
+        "The layout this channel's scripts are written in:\n---\n" + script_format_text(
+            current.get("script_format") if current.get("script_format") in script_formats.IDS else None) + "\n---\n\n"
         "Reply with only a JSON object with these keys:\n"
         + "\n".join(f"- {asked[p]}" for p in parts))
     parsed, _history = _creative_completion(prompt)
@@ -7871,6 +7910,10 @@ def save_creative_page(project_name, fields, sections, guide_strengths, workflow
     choice = fields["jokes"] if isinstance(fields.get("jokes"), bool) else _video_defaults().get("jokes")
     if choice is not None and choice != jokes.wanted(None, genre):
         defaults["jokes"] = choice
+    # Not sent: it stays as it was.
+    script_format = script_formats.clean(fields.get("script_format") or project_script_format())
+    if script_format != script_formats.DEFAULT:
+        defaults["script_format"] = script_format
     (DATA_DIR / "CREATIVE.md").write_text(
         compose_creative_md(project_name, genre, styles, duration_s, resolution,
                             fields.get("concept_directive")), encoding="utf-8")
@@ -9338,7 +9381,7 @@ def _render_creative_prompt(payload, rules_for="scripts"):
         sections.append("=== THIS PROJECT'S RULES (from its Creative tab: they decide what the "
                         f"video is and how it plays) ===\n{rules}")
     if rules_for == "scripts":
-        sections.append("=== SCRIPT FORMAT (the tool's own, the same for every project) ===\n"
+        sections.append("=== SCRIPT FORMAT (how the script is laid out) ===\n"
                         + script_format_text())
     if joke_method:
         sections.append("=== HOW A JOKE WORKS (where this project's rules say otherwise, they win) ===\n" + joke_method)

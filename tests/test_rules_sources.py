@@ -80,7 +80,7 @@ class ScriptRequestTest(RulesFixture):
     def test_the_rules_are_the_projects_and_the_format_is_the_tools(self):
         text = self.script_request()
         self.assertIn("=== THIS PROJECT'S RULES", text)
-        self.assertIn("=== SCRIPT FORMAT (the tool's own, the same for every project) ===", text)
+        self.assertIn("=== SCRIPT FORMAT (how the script is laid out) ===", text)
         self.assertNotIn("FORMAT RULES -- mechanical", text)
         self.assertLess(text.index("THIS PROJECT'S RULES"), text.index("SCRIPT FORMAT"))
 
