@@ -49,7 +49,7 @@ import urllib.request
 import urllib.error
 import urllib.parse
 import uuid
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from pathlib import Path
 
 import av
@@ -388,6 +388,7 @@ def load_workflow_template(workflow_name, workflow_id=None):
 # the spec where it is visible, not injected here.
 
 CANDIDATE_PORTS = [8188, 8000, 8300]
+CONFIGURED_PORT_HEAD_START_S = 1
 MAX_ATTEMPTS = 2
 
 
@@ -544,8 +545,11 @@ def probe_comfyui():
     it stays robust to the exact port drifting without needing
     comfyui_url to be byte-perfect.
 
-    All at once: a machine that is switched off lets each port run into
-    its time-out, and someone is waiting for the answer."""
+    The other ports are asked only when the configured one fails or takes
+    longer than CONFIGURED_PORT_HEAD_START_S: another program may own them
+    (a Whisper server on 8300 logged thousands of our requests). Then all at
+    once: a machine that is switched off lets each port run into its
+    time-out, and someone is waiting for the answer."""
     cfg = dream_step.load_config()
     parsed = urllib.parse.urlparse(cfg["comfyui_url"])
     scheme = parsed.scheme or "http"
@@ -560,7 +564,14 @@ def probe_comfyui():
         except Exception as e:
             return None, _reason(e)
     pool = ThreadPoolExecutor(len(ports))
-    looks = [pool.submit(look, port) for port in ports]
+    looks = [pool.submit(look, port) for port in ports[:1]]
+    if parsed.port:
+        try:
+            if looks[0].result(CONFIGURED_PORT_HEAD_START_S)[0]:
+                ports = ports[:1]
+        except FutureTimeout:
+            pass
+    looks += [pool.submit(look, port) for port in ports[1:]]
     pool.shutdown(wait=False)
     for found in looks:  # in order, so the configured port wins
         base, why = found.result()

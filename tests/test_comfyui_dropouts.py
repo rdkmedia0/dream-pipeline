@@ -196,6 +196,43 @@ class DropoutTest(_Case):
         with redirect_stdout(self.log):
             self.assertEqual(gd.find_comfyui_base_url(), self.comfyui.url)
 
+    def another_program(self):
+        """On one of the ports ComfyUI often has, counting what it is asked."""
+        asked = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                asked.append(self.path)
+                self.send_error(404)
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.patch(gd, "CANDIDATE_PORTS", [server.server_address[1]])
+        return asked
+
+    def test_other_ports_are_left_alone_while_comfyui_answers(self):
+        asked = self.another_program()
+        self.assertEqual(gd.probe_comfyui(), self.comfyui.url)
+        time.sleep(0.1)
+        self.assertEqual(asked, [])
+
+    def test_other_ports_are_asked_when_the_configured_one_fails(self):
+        asked = self.another_program()
+        self.comfyui.silent = 1
+        with self.assertRaises(ConnectionError):
+            gd.probe_comfyui()
+        self.assertEqual(asked, ["/system_stats"])
+
+    def test_a_slow_comfyui_still_wins(self):
+        asked = self.another_program()
+        self.patch(gd, "CONFIGURED_PORT_HEAD_START_S", 0)
+        self.assertEqual(gd.probe_comfyui(), self.comfyui.url)
+        self.assertLessEqual(len(asked), 1)
+
     def test_a_failed_job_gives_comfyuis_own_reason_and_is_not_waited_for(self):
         self.comfyui.outcome = {"completed": False, "status_str": "error", "messages": [
             ["execution_start", {}],
