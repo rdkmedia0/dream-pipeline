@@ -57,6 +57,9 @@ import dream_step as ds
 #            "error": str|None, "project": str, "kind": str, "numbers": [int]}
 JOBS = {}
 JOBS_LOCK = threading.Lock()
+# The pictures being drawn on ComfyUI now, by a key of their own. They are not
+# jobs (the page waits for each one), so without this no other page could tell.
+DRAWING = {}
 
 # Destructive/expensive actions the chat agent proposes (delete a video,
 # start a render) are never executed inside the chat tool call itself --
@@ -397,11 +400,13 @@ def _run_feedback_queue():
             if not FEEDBACK_QUEUE:
                 FEEDBACK_WORKER_RUNNING = False
                 return
+        # It stays in the queue until its turn, so the page can show it waiting.
+        while _any_other_job_active():
+            time.sleep(2)
+        with FEEDBACK_QUEUE_LOCK:
             item = FEEDBACK_QUEUE.pop(0)
             with FEEDBACK_STATUS_LOCK:
                 FEEDBACK_STATUS["queue_length"] = len(FEEDBACK_QUEUE)
-        while _any_other_job_active():
-            time.sleep(2)
         with FEEDBACK_STATUS_LOCK:
             FEEDBACK_STATUS["current"] = {"number": item["number"]}
         ds.resolve_project_globals(item["project"])
@@ -1971,8 +1976,60 @@ def h_manage_generate_keyframe_image(qs, body):
     prompt_text = (body.get("prompt_text") or "").strip()
     if not prompt_text:
         raise ValueError(f"no prompt text given for slot {slot!r} -- type one in first.")
-    return ds.generate_keyframe_image_to_slot(number, workflow, slot, prompt_text,
-                                              base=(body.get("base") or None), draw_with=body.get("draw_with") or None)
+    base, draw_with = body.get("base") or None, body.get("draw_with") or None
+    draw = lambda: ds.generate_keyframe_image_to_slot(number, workflow, slot, prompt_text, base=base, draw_with=draw_with)
+    spec = ds.load_json(ds.DATA_DIR / f"spec_{number:03d}.json", {})
+    if (draw_with or ds.picture_service(spec)) == "gemini":
+        return draw()
+    # ComfyUI makes one thing at a time. The picture would wait in its queue
+    # behind a whole video, with nothing on the page to say so.
+    key = object()
+    with JOBS_LOCK:
+        work = _comfyui_work()
+        if work:
+            raise ValueError(f"{_work_text(work)} Draw this picture when {'they are all' if work['waiting'] else 'that is'} done.")
+        DRAWING[key] = {"project": body["project"], "number": number, "slot": slot}
+    try:
+        return draw()
+    finally:
+        with JOBS_LOCK:
+            DRAWING.pop(key, None)
+
+
+_RENDER_KINDS = ("generate", "rework", "feedback-rework")
+
+
+def _comfyui_work():
+    """What this tool has ComfyUI doing now, in any project (they share it),
+    and the videos waiting behind it; None when there is nothing. Call it
+    with JOBS_LOCK held."""
+    todo = []
+    for job in JOBS.values():
+        if job.get("status") not in ("queued", "running") or job.get("kind") not in _RENDER_KINDS \
+                or not job.get("project") or job.get("cancelled"):
+            continue
+        numbers, at = list(job.get("numbers") or []), job.get("current_number")
+        if at is not None:
+            numbers = numbers[numbers.index(at):] if at in numbers else [at]
+        # The first of a running job is at it; one still queued only waits.
+        todo += [(i == 0 and job["status"] == "running", {"project": job["project"], "number": n})
+                 for i, n in enumerate(numbers)]
+    # A picture is only drawn while no video is rendering, so it was first.
+    now = next(({"kind": "picture", **d} for d in DRAWING.values()), None)
+    if now is None and todo:
+        first = next((i for i, (running, _) in enumerate(todo) if running), 0)
+        now = {"kind": "video", **todo.pop(first)[1]}
+    if now is None:
+        return None
+    waiting = [video for _, video in todo] + [{"project": i["project"], "number": i["number"]} for i in FEEDBACK_QUEUE]
+    return {**now, "waiting": waiting}
+
+
+def _work_text(work):
+    what = "rendering the video" if work["kind"] == "video" else "drawing a picture"
+    waiting = ", ".join(f"#{w['number']}" + ("" if w["project"] == work["project"] else f" in {w['project']}")
+                        for w in work["waiting"])
+    return f"ComfyUI is {what} for #{work['number']} in {work['project']}." + (f" Waiting: {waiting}." if waiting else "")
 
 
 def h_draft_keyframe_prompts(qs, body):
@@ -3124,7 +3181,8 @@ def h_active_jobs(qs, body):
     state with no way to find that job again -- otherwise it would look
     to a human like refreshing had killed the render, when it hadn't;
     there was just no UI for "a job is already running, reconnect to
-    it." kind is included so the frontend only auto-resumes the ones it
+    it." comfyui is what ComfyUI is on now, in whichever project (see
+    _comfyui_work). kind is included so the frontend only auto-resumes the ones it
     knows how to render a progress panel for (video-gen jobs --
     "generate"/"rework"/"feedback-rework"), not e.g. a spec-write job.
     """
@@ -3133,7 +3191,11 @@ def h_active_jobs(qs, body):
         jobs = [{"job_id": jid, "kind": j["kind"], "numbers": j["numbers"]}
                 for jid, j in JOBS.items()
                 if j["project"] == project and j["status"] in ("queued", "running")]
-    return {"jobs": jobs}
+        work = _comfyui_work()
+    if work:
+        spec = ds.load_json(ds.projects_root() / work["project"] / "_data" / f"spec_{work['number'] or 0:03d}.json", {})
+        work["title"] = spec.get("title") or ""
+    return {"jobs": jobs, "comfyui": work}
 
 
 # --- Connection light ---------------------------------------------------
@@ -3669,7 +3731,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.36.0</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.37.0</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
@@ -10945,9 +11007,48 @@ function manageSlotsHtml(row, wf) {
 function drawWithHtml(number) {
   const d = state.drawWith || {}, pick = drawWithOf(number);
   if (!(d.choices || []).includes('gemini')) return '';
-  return `<label class="mf-draw-with"><span>Draw with</span><select onchange="state.drawPick = { number: ${number}, by: this.value }">
+  return `<label class="mf-draw-with"><span>Draw with</span><select onchange="state.drawPick = { number: ${number}, by: this.value }; paintComfyWork()">
     ${d.choices.map(c => `<option value="${c}"${c === pick ? ' selected' : ''}>${c === 'gemini' ? 'Gemini (billed)' : 'ComfyUI'}${c === d.default ? ', the default' : ''}</option>`).join('')}</select></label>`;
 }
+// ComfyUI makes one thing at a time, for every video and project. While it is
+// on something, each video's pictures say what, and drawing there is off.
+let comfyWork = null;
+const comfyWorkText = w => `${w.kind === 'video' ? 'rendering the video' : 'drawing a picture'} for #${w.number}${w.project === state.project ? '' : ` in ${w.project}`}`;
+// The videos waiting behind it, numbers in a row as a range.
+function comfyWaitingText() {
+  const at = new Map();
+  for (const w of (comfyWork || {}).waiting || []) at.set(w.project, (at.get(w.project) || []).concat(w.number));
+  const list = [...at].map(([p, ns]) => `#${fmtRanges([...new Set(ns)].sort((a, b) => a - b))}${p === state.project ? '' : ` in ${p}`}`).join(', ');
+  return list ? `Waiting: ${list}. ` : '';
+}
+function comfyWorkHtml() {
+  setTimeout(paintComfyWork);
+  return '<p class="mf-comfy-work" role="status" hidden></p>';
+}
+function paintComfyWork() {
+  const w = comfyWork;
+  document.querySelectorAll('.mf-comfy-work').forEach(note => {
+    const tr = note.closest('tr[data-number]');
+    if (!tr) return;
+    const btn = note.parentElement.querySelector('.mf-generate-ticked-btn, .mf-generate-keyframe-btn');
+    const on = !!w && drawWithOf(Number(tr.dataset.number)) !== 'gemini' && !(btn && btn.disabled && !btn.dataset.comfyOff);
+    const text = on ? `ComfyUI is ${comfyWorkText(w)}. ${comfyWaitingText()}You can draw here when ${w.waiting.length ? "they're all" : "it's"} done.` : '';
+    if (note.textContent !== text) note.textContent = text;
+    note.hidden = !on;
+    if (!btn) return;
+    // Writing a prompt doesn't need ComfyUI, so that alone stays possible.
+    const writes = tr.querySelector('.mf-write-tick:checked') && !tr.querySelector('.mf-gen-tick:checked') && btn.matches('.mf-generate-ticked-btn');
+    if (on && !writes) { btn.disabled = true; btn.dataset.comfyOff = '1'; }
+    else if (btn.dataset.comfyOff) { btn.disabled = false; delete btn.dataset.comfyOff; }
+  });
+  // A video has its own bar already (render-bar).
+  if (w && w.kind === 'picture') {
+    showJobBar({ id: 'draw-bar', state: 'running', title: `Drawing a picture for #${w.number}`, about: w.title,
+      goTo: { project: w.project, number: w.number }, detail: `${comfyWaitingText()}You can leave this page.` });
+  } else document.getElementById('draw-bar')?.remove();
+}
+document.addEventListener('change', ev => { if (ev.target.matches('.mf-gen-tick, .mf-write-tick')) paintComfyWork(); });
+
 function drawWithOf(number) {
   const pick = state.drawPick, d = state.drawWith || {};
   return pick && pick.number === number && (d.choices || []).includes(pick.by) ? pick.by : d.default || 'local';
@@ -10975,7 +11076,7 @@ function manageSlotsInnerHtml(row, wf) {
   const guideStrengths = row.guide_strengths || {};
   // One "Generate now" below all three pictures, for whichever of F/M/L
   // are ticked under their pictures -- see generateTickedKeyframes.
-  const generateBtn = `${drawWithHtml(row.number)}<button type="button" class="text-xs w-full mt-3 mf-generate-ticked-btn"
+  const generateBtn = `${drawWithHtml(row.number)}${comfyWorkHtml()}<button type="button" class="text-xs w-full mt-3 mf-generate-ticked-btn"
        onclick="generateTickedKeyframes(${row.number})"
        title="Writes the prompts and draws the frames you switched on, F first. Asks before it starts.">
        Generate now
@@ -11152,7 +11253,7 @@ function manageSlotHtml(number, workflow, slot, hasImage, promptValue, promptFie
      </label>`;
   // i2v has one frame, so it keeps its own button; fml2v frames are drawn
   // by the one Generate now under all three (generateTickedKeyframes).
-  const generateNew = fml ? '' : `<button type="button" class="mf-generate-keyframe-btn"
+  const generateNew = fml ? '' : `${comfyWorkHtml()}<button type="button" class="mf-generate-keyframe-btn"
        onclick="generateSlotKeyframeImage(${number}, '${slot}', '${workflowToType(workflow)}')"
        title="Draws a new picture from the prompt now. It replaces this one, which is kept as a previous image.">
        Generate new
@@ -12136,7 +12237,9 @@ async function trackWriteJob(jobId, numbers, project) {
 async function resumeWriteJobs() {
   if (!state.project) return;
   try {
-    const active = (await api('GET', `/api/active-jobs?project=${encodeURIComponent(state.project)}`)).jobs;
+    const now = await api('GET', `/api/active-jobs?project=${encodeURIComponent(state.project)}`), active = now.jobs;
+    comfyWork = now.comfyui;
+    paintComfyWork();
     active.filter(j => j.kind === 'write').forEach(j => trackWriteJob(j.job_id, j.numbers, state.project));
     const renders = active.filter(j => j.kind === 'generate' || j.kind === 'rework').map(j => j.job_id);
     if (renders.length) followRenderJobs(renders);
@@ -12166,7 +12269,7 @@ function renderBarFrom(jobs) {
       : pj ? `This stage ${pj.percent}% done. ` : jobs.some(j => j.node) ? 'Rendering. ' : active.every(j => j.status === 'queued') ? 'Queued. ' : 'Starting. ';
     const slow = active.map(j => j.slow).find(Boolean);
     showJobBar({ id: 'render-bar', state: 'running', title: `Rendering ${cur !== undefined ? `#${cur}` : which}${time}`,
-      about: [subject.title, subject.workflow], goTo, detail: slow || `${step}You can leave this page.` });
+      about: [subject.title, subject.workflow], goTo, detail: `${slow ? `${slow} ` : step}${comfyWaitingText()}${slow ? '' : 'You can leave this page.'}` });
   } else if (failed.some(j => j.error === 'Cancelled by user')) {
     showJobBar({ id: 'render-bar', state: 'failed', title: `Render of ${which} cancelled`, about: title, goTo });
   } else if (failed.length) {
@@ -15260,7 +15363,7 @@ async function comfyuiReady(whatHappens, btn) {
 }
 
 // Work started on another device or by another program shows up by itself.
-setInterval(() => { if (!document.hidden) resumeWriteJobs(); }, 10000);
+setInterval(() => { if (!document.hidden) resumeWriteJobs(); }, 5000);
 setInterval(() => { if (!document.hidden && Date.now() - healthAt >= HEALTH_EVERY_MS - 1000) checkHealth(); }, 10000);
 document.addEventListener('visibilitychange', () => { if (!document.hidden && Date.now() - healthAt > 15000) checkHealth(); });
 

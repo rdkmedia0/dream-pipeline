@@ -923,6 +923,8 @@ button.badge { border: none; min-height: 0; line-height: inherit; cursor: pointe
 .mf-ctl textarea.mf-slot-prompt { height: 3.4rem; min-height: 3.4rem; font-size: 13px; line-height: 1.4; resize: vertical; }
 .mf-ctl textarea.mf-slot-prompt:focus { height: 8rem; }
 .mf-draw-with { grid-column: 1 / -1; display: flex; align-items: center; gap: 8px; margin: 12px 0 0; font-size: 13px; }
+.mf-comfy-work { grid-column: 1 / -1; margin: 12px 0 0; font-size: 13px; }
+.mf-comfy-work[hidden] { display: none; }
 .mf-draw-with select { width: auto; min-width: 0; min-height: 44px; margin: 0; }
 .mf-weight { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted-fg); }
 .mf-slot .mf-weight input[type="range"] { flex: 1; width: auto; min-width: 0; min-height: 32px; padding: 0; border: 0; background: none; box-shadow: none; accent-color: var(--accent); }
@@ -1620,7 +1622,8 @@ body.new-shell:not(.chat-open) .sidebar { display: none; }
   #tale-page .mf-wf-fml .mf-pic-marks { top: 34px; }
   #tale-page .mf-wf-fml .mf-pic-ref { bottom: 38px; }
   #tale-page .mf-wf-fml > .mf-draw-with { grid-row: 4; }
-  #tale-page .mf-wf-fml > .mf-generate-ticked-btn { grid-row: 5; margin-top: 4px; }
+  #tale-page .mf-wf-fml > .mf-comfy-work { grid-row: 5; margin-top: 4px; }
+  #tale-page .mf-wf-fml > .mf-generate-ticked-btn { grid-row: 6; margin-top: 4px; }
   #tale-page .mf-wf-i2v .mf-slot { grid-template-columns: 120px minmax(0, 1fr); gap: 8px 12px; }
 }
 
