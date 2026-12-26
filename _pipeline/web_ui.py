@@ -1382,12 +1382,13 @@ def _clips_on():
 def h_clips_get(qs, body):
     """From a video: the kept lists of clips, and what is being watched."""
     import clip_ideas
-    _project_from_qs(qs)
+    project = _project_from_qs(qs)
     folder = ds.DATA_DIR / "clips"
     used = {}
     for source in ds.load_json(ds.DATA_DIR / "idea_sources.json", {}).values():
         used.setdefault(source.get("video_id"), []).append(source.get("start"))
     return {"on": _clips_on(), "watching": clip_ideas.watching(folder), "at_once": ds.CLIP_IDEAS_AT_ONCE,
+            "guides": clip_ideas.work((project, "guides")), "guides_at_once": clip_ideas.AT_ONCE,
             "lists": [{**x, "clips": [{**c, "url": clip_ideas.clip_url(x["video_id"], c["start"]),
                                        "used": c["start"] in used.get(x["video_id"], [])} for c in x["clips"]]}
                       for x in clip_ideas.lists(folder)]}
@@ -1409,6 +1410,137 @@ def h_clips_watch(qs, body):
 def h_clips_ideas(qs, body):
     project = _project_from_body(body)
     return {"ok": True, "numbers": ds.add_clip_ideas(project, body.get("video_id"), body.get("clips") or [])}
+
+
+def _video_ids(links, most):
+    """The ids in these links, each once, or ValueError in words."""
+    import clip_ideas
+    if not _clips_on():
+        raise ValueError("Watching a video needs Gemini: add its key in Settings, AI services.")
+    ids = list(dict.fromkeys(clip_ideas.video_id(x) for x in links or []))
+    if not ids or None in ids:
+        raise ValueError("That is not a link to a YouTube video.")
+    if len(ids) > most:
+        raise ValueError(f"At most {most} videos at once.")
+    return ids
+
+
+def h_clips_guides(qs, body):
+    """Watches the ticked videos one after another, then writes one idea
+    from each. Billed: a Gemini call for each one not watched before, and
+    the writing where Gemini writes. A compilation gets no idea of its own:
+    its clips are listed to tick."""
+    import clip_ideas
+    project = _project_from_body(body)
+    ids = _video_ids(body.get("links"), clip_ideas.AT_ONCE)
+    folder = ds.DATA_DIR / "clips"
+
+    def run(at):
+        watched, failed = [], []
+        for n, vid in enumerate(ids, 1):
+            at(n)
+            try:
+                watched.append(clip_ideas.kept_or_watched(folder, vid))
+            except RuntimeError as e:
+                failed.append({"video_id": vid, "error": str(e)})
+        at(len(ids) + 1)
+        whole = [x for x in watched if clip_ideas.whole(x)]
+        # Watching takes minutes, and the page may have opened another project meanwhile.
+        ds.resolve_project_globals(project)
+        numbers = ds.add_video_ideas(project, whole) if whole else []
+        return {"numbers": numbers, "failed": failed,
+                "pick": [x["video_id"] for x in watched if x not in whole]}
+    clip_ideas.begin((project, "guides"), len(ids) + 1, run)
+    return {"ok": True}
+
+
+def h_youtube_look(qs, body):
+    """How a few videos are made, watched by Gemini: one billed call each.
+    The answers are in memory only."""
+    import clip_ideas
+    project = _project_from_body(body)
+    ids = _video_ids(body.get("links"), clip_ideas.AT_ONCE + 1)
+
+    def run(at):
+        out = []
+        for n, vid in enumerate(ids, 1):
+            at(n)
+            try:
+                out.append({"video_id": vid, **clip_ideas.look(vid)})
+            except RuntimeError as e:
+                out.append({"video_id": vid, "error": str(e)})
+        return out
+    clip_ideas.begin((project, "look"), len(ids), run)
+    return {"ok": True}
+
+
+def h_youtube_look_get(qs, body):
+    import clip_ideas
+    return {"look": clip_ideas.work((_project_from_qs(qs), "look"))}
+
+
+def h_rewrite(qs, body):
+    """Asks for another script for one video. Nothing is saved: the page
+    shows it beside the one there (h_rewrite_get) until the person chooses."""
+    import clip_ideas
+    project, number, mode = _project_from_body(body), int(body["number"]), body.get("mode")
+    if mode not in ("joke", "video", "words"):
+        raise ValueError("Choose how to rewrite it.")
+    refusal = ds.rewrite_refusal(number)
+    if refusal:
+        raise ValueError(refusal)
+    words = (body.get("words") or "").strip()
+    if mode == "words" and not words:
+        raise ValueError("Say what to change.")
+    vid = _video_ids([body.get("link")], 1)[0] if mode == "video" else None
+    folder = ds.DATA_DIR / "clips"
+
+    def run(at):
+        clip = None
+        if vid:
+            clip = clip_ideas.whole(clip_ideas.kept_or_watched(folder, vid))
+            if clip is None:
+                raise RuntimeError("That video is many clips cut together. Make ideas from its clips on the Ideas page instead.")
+            at(2)
+            ds.resolve_project_globals(project)
+        return ds.propose_rewrite(number, mode, words, clip)
+    clip_ideas.begin((project, "rewrite", number), 2 if vid else 1, run)
+    return {"ok": True}
+
+
+def h_rewrite_get(qs, body):
+    import clip_ideas
+    project, number = _project_from_qs(qs), int(qs["number"][0])
+    now = clip_ideas.work((project, "rewrite", number))
+    if now and now.get("result"):
+        made = now["result"]
+        now["result"] = {"kind": made["kind"], "text": made.get("text"), "summary": made.get("change_summary"),
+                         "model": made["model"], "script": (made.get("content") or {}).get("positive_prompt")}
+    return {"rewrite": now, "refusal": ds.rewrite_refusal(number)}
+
+
+def h_rewrite_choose(qs, body):
+    """use: the new script replaces the one there, and nothing is rendered.
+    Otherwise it is dropped."""
+    import clip_ideas
+    project, number = _project_from_body(body), int(body["number"])
+    key = (project, "rewrite", number)
+    if body.get("use"):
+        made = (clip_ideas.work(key) or {}).get("result") or {}
+        if not made.get("content"):
+            raise ValueError("The new version is no longer here. Write it again.")
+        refusal = ds.rewrite_refusal(number)
+        if refusal:
+            raise ValueError(refusal)
+        if ds.load_json(ds.DATA_DIR / f"spec_{number:03d}.json", {}).get("positive_prompt") != made["was"]:
+            raise ValueError("The script was changed after this version was written. Write it again.")
+        try:
+            _refuse_while_rendering(project, number)
+            ds.accept_feedback_revision(number, made["content"])
+        except SystemExit as e:
+            raise ValueError(str(e).replace("[dream_step] ", ""))
+    clip_ideas.forget(key)
+    return {"ok": True}
 
 
 def h_youtube_top(qs, body):
@@ -3288,6 +3420,12 @@ ROUTES = {
     ("GET", "/api/clips"): h_clips_get,
     ("POST", "/api/clips/watch"): h_clips_watch,
     ("POST", "/api/clips/ideas"): h_clips_ideas,
+    ("POST", "/api/clips/guides"): h_clips_guides,
+    ("POST", "/api/youtube/look"): h_youtube_look,
+    ("GET", "/api/youtube/look"): h_youtube_look_get,
+    ("POST", "/api/manage/rewrite"): h_rewrite,
+    ("GET", "/api/manage/rewrite"): h_rewrite_get,
+    ("POST", "/api/manage/rewrite/choose"): h_rewrite_choose,
     ("POST", "/api/youtube/top"): h_youtube_top,
     ("GET", "/api/concepts/trend-availability"): h_concepts_trend_availability,
     ("POST", "/api/generate"): lambda qs, body: h_generate_or_rework(qs, body, False),
@@ -3731,7 +3869,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.37.1</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.38.0</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
@@ -5984,7 +6122,7 @@ function positionSidebarToggle() {
 new ResizeObserver(() => positionSidebarToggle()).observe(sidebar);
 window.addEventListener('scroll', () => positionSidebarToggle(), { passive: true });
 window.addEventListener('resize', () => positionSidebarToggle());
-phoneLayout.addEventListener('change', () => { updateSidebarTabButtons(); positionSidebarToggle(); });
+phoneLayout.addEventListener('change', () => { updateSidebarTabButtons(); positionSidebarToggle(); if (inNewShell()) renderMainNav(); });
 // Belt-and-suspenders for the drag-resize handle specifically: a native
 // CSS resize drag ends with mouseup, so this catches the final size even
 // in a context where ResizeObserver doesn't fire promptly (confirmed).
@@ -7527,6 +7665,7 @@ function renderMenu(activeKey) {
     state.view = activeKey;
     renderMainNav();
     if (activeKey === 'tales') { renderTalesView(); return; }
+    if (activeKey === 'ideas') { renderIdeasView(); return; }
     if (activeKey === 'help') {
       app.innerHTML = `<div class="card place-card"><h2 class="place-title">Help</h2>
         <iframe src="${helpSrc()}" title="Help" style="width:100%; height:78vh; border:none; border-radius:var(--radius-sm); background:var(--bg)"></iframe></div>`;
@@ -7604,7 +7743,7 @@ function renderMenu(activeKey) {
 // then the plan; a Tale's page holds everything about it. Manage and the
 // side panel are still there as the classic layout (More > Classic
 // layout), kept until the new one has proved itself.
-const NEW_PLACES = new Set(['tales', 'analytics', 'upload', 'creative', 'help']);
+const NEW_PLACES = new Set(['tales', 'ideas', 'analytics', 'upload', 'creative', 'help']);
 function isClassicLayout() { return localStorage.getItem('layout') === 'classic'; }
 function inNewShell() { return document.body.classList.contains('new-shell'); }
 function setLayout(mode) {
@@ -7619,6 +7758,7 @@ function setLayout(mode) {
 
 const NAV_ICON = {
   tales: '<path d="M4 6h16M4 12h16M4 18h10"/>',
+  ideas: '<path d="M9 18h6M10 21h4M8.5 15a6 6 0 1 1 7 0c-.6.5-1 1.2-1 2v.5h-5V17c0-.8-.4-1.5-1-2z"/>',
   analytics: '<path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/>',
   upload: '<rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4"/>',
   chat: '<path d="M21 12a8 8 0 0 1-11.8 7L4 20l1-4.6A8 8 0 1 1 21 12z"/>',
@@ -7644,10 +7784,12 @@ function renderMainNav() {
     const name = key === 'tales' ? ` aria-label="${label}, ${esc(state.project)}"` : '';
     return `<button type="button" class="nav-item" data-nav="${key}"${name}${current ? ' aria-current="page"' : ''}>${icon}<span>${label}</span></button>`;
   };
-  const moreCurrent = !chatShown && (state.view === 'creative' || state.view === 'help');
+  // On a phone Chat is under More: five buttons is what the bar holds.
+  const chatInMore = onPhone && ideasHere();
+  const moreCurrent = (!chatShown && (state.view === 'creative' || state.view === 'help')) || (chatShown && chatInMore);
   nav.innerHTML = `
-    ${place('tales', esc(videoLabel(true)))}${place('analytics', 'Numbers')}${place('upload', 'Publish')}
-    <button type="button" class="nav-item" data-nav="chat" aria-pressed="${chatShown}">${navSvg('chat')}<span>Chat</span></button>
+    ${place('tales', esc(videoLabel(true)))}${ideasHere() ? place('ideas', 'Ideas') : ''}${place('analytics', 'Numbers')}${place('upload', 'Publish')}
+    ${chatInMore ? '' : `<button type="button" class="nav-item" data-nav="chat" aria-pressed="${chatShown}">${navSvg('chat')}<span>Chat</span></button>`}
     <span class="nav-gap"></span>
     <button type="button" class="nav-item" data-nav="more" aria-haspopup="menu" aria-expanded="false"${moreCurrent ? ' aria-current="page"' : ''}>${navSvg('more')}<span>More</span></button>`;
 }
@@ -7754,6 +7896,7 @@ function toggleMoreMenu(btn) {
   menu.setAttribute('role', 'menu');
   const item = (action, label, hint) => `<button type="button" role="menuitem" data-more="${action}"><span>${label}</span>${hint ? `<span class="more-hint">${hint}</span>` : ''}</button>`;
   menu.innerHTML = `
+    ${phoneLayout.matches && ideasHere() ? item('chat', 'Chat', 'Ask the AI') : ''}
     ${item('creative', 'Creative', 'The channel, its videos and rules')}
     ${item('settings', 'Settings', 'Connections, AI, videos, colour')}
     ${item('help', 'Help')}
@@ -7791,6 +7934,7 @@ document.addEventListener('click', async (ev) => {
     await selectProject(to);
     return;
   }
+  if (action === 'chat') { toggleChat(); return; }
   if (action === 'settings') { openSettings(); return; }
   if (action === 'classic') { setLayout('classic'); return; }
   if (!await leaveTaleOk()) return;
@@ -7818,6 +7962,8 @@ const TALE_FILTERS = [['todo', 'To do'], ['render', 'To render'], ['idea', 'Idea
 
 // What this project calls its videos (its episode label: Tale, Dream,
 // Video...), and whether it makes them or manages a channel's videos.
+// A project that only manages a channel's videos plans none.
+function ideasHere() { return projectKind() !== 'manage'; }
 function projectKind() { return (state.status && state.status.kind) || 'make'; }
 function videoLabel(plural) {
   const one = ((state.status && state.status.episode_label) || 'Tale').trim() || 'Tale';
@@ -7958,7 +8104,7 @@ function taleListEmptyHtml(managing) {
   if (managing) return '<div class="muted tl-pad">No videos yet. Import them from YouTube.</div>';
   const uploaded = (t.rows || []).filter(r => taleStage(r) === 'published').length;
   if (t.filter === 'todo' && !t.query && uploaded) {
-    return `<div class="tl-pad tl-empty-plan"><span class="muted">Nothing planned yet. Add ideas below to plan the next ${esc(videoLabel(true))}.</span>
+    return `<div class="tl-pad tl-empty-plan"><span class="muted">Nothing planned yet. Add ideas to plan the next ${esc(videoLabel(true))}.</span>
       <button type="button" data-tl-filter="published">Show the ${uploaded} uploaded</button></div>`;
   }
   return '<div class="muted tl-pad">Nothing here.</div>';
@@ -7968,7 +8114,6 @@ async function renderTalesView() {
   if (!state.tales || state.tales.project !== state.project) {
     state.tales = { project: state.project, rows: null, filter: projectKind() === 'manage' ? 'all' : 'todo', query: '', open: null, details: false };
   }
-  if (state.openIdeas) { state.tales.ideasOpen = true; state.openIdeas = false; }
   app.innerHTML = `
     <div class="tales" id="tales" data-open="${state.tales.open && phoneLayout.matches ? '1' : '0'}">
       <section class="tales-list" aria-label="${esc(videoLabel(true))}">
@@ -8014,7 +8159,7 @@ async function renderTalesView() {
     const pick = waiting ? null : want || keep || taleNeeds()[0]?.row || rows.find(r => taleStage(r) !== 'published') || rows[0];
     if (waiting) document.getElementById('tale-page').innerHTML = `<div class="tp-empty muted">Opening #${state.tales.want}...</div>`;
     else if (pick) openTale(pick.number, { push: false, scroll: false });
-    else document.getElementById('tale-page').innerHTML = `<div class="tp-empty muted">No ${esc(videoLabel(true))} yet. Add ideas below the list.</div>`;
+    else document.getElementById('tale-page').innerHTML = `<div class="tp-empty muted">No ${esc(videoLabel(true))} yet. Add some on the Ideas page.</div>`;
   }
 }
 
@@ -8076,14 +8221,6 @@ function pickableNumbers() {
   const stages = t.filter === 'idea' ? ['idea', 'empty'] : [t.filter];
   return t.rows.filter(r => stages.includes(taleStage(r))).map(r => r.number);
 }
-// Add ideas stays open or closed as the person left it, across redraws.
-document.addEventListener('toggle', (e) => {
-  if (e.target.classList && e.target.classList.contains('tl-ideas') && state.tales) {
-    state.tales.ideasOpen = e.target.open;
-    if (e.target.open) loadClips();
-  }
-}, true);
-
 // The ticked ideas that have one: an empty slot has nothing to write from.
 function writableNumbers() {
   const t = state.tales;
@@ -8208,12 +8345,7 @@ function renderTalesList() {
       ${writing ? `<button type="button" class="btn-primary" data-tl-review${writableNumbers().length ? '' : ' disabled'}>Write ${writableNumbers().length || ''} script${writableNumbers().length === 1 ? '' : 's'}</button>`
         : `<button type="button" class="btn-primary" data-tl-review${t.pick.size ? '' : ' disabled'}>Review ${t.pick.size || ''} and render</button>`}
     </div>` : ''}
-    <details class="tl-ideas"${managing ? ' hidden' : ''}${t.ideasOpen ? ' open' : ''}>
-      <summary>Add ideas <span class="muted">${conceptListLeftText()}</span></summary>
-      ${ideasCardHtml()}
-      <div id="clip-card" class="card"${clipCardShown() ? '' : ' hidden'}>${clipCardHtml()}</div>
-      <button type="button" onclick="openConceptListModal()">Edit the concept list</button>
-    </details>`;
+    ${managing ? '' : `<p class="tl-ideas"><button type="button" data-tl-ideas>Add ideas</button> <span class="muted">${conceptListLeftText()}</span></p>`}`;
   // A picture already loaded moves over to the new list: drawn afresh, every
   // one went blank for a moment whenever one video changed.
   body.querySelectorAll('video.tl-thumb').forEach(v => {
@@ -8230,6 +8362,7 @@ app.addEventListener('input', (ev) => {
 app.addEventListener('click', async (ev) => {
   const imp = ev.target.closest('[data-tl-import]');
   if (imp) { importFromChannel(imp); return; }
+  if (ev.target.closest('[data-tl-ideas]')) { goToPlace('ideas'); return; }
   if (ev.target.closest('[data-tl-setup]')) { openChannelSetup(); return; }
   const f = ev.target.closest('[data-tl-filter]');
   if (f) { state.tales.filter = f.dataset.tlFilter; state.tales.pick = null; state.tales.ideaNote = ''; renderTalesList(); return; }
@@ -8253,7 +8386,7 @@ app.addEventListener('click', async (ev) => {
   const g = ev.target.closest('[data-tl-group]');
   if (g) {
     if (g.dataset.tlGroup === 'upload') goToPlace('upload');
-    else if (g.dataset.tlGroup === 'empty') { state.tales.filter = 'idea'; state.tales.pick = null; renderTalesList(); const d = document.querySelector('.tl-ideas'); if (d) { d.open = true; d.scrollIntoView({ block: 'start' }); } }
+    else if (g.dataset.tlGroup === 'empty') goToPlace('ideas');
     else if (g.dataset.tlGroup === 'write') { state.tales.filter = 'idea'; state.tales.pick = new Set(ideasDueSoon()); renderTalesList(); document.getElementById('tl-body').scrollTop = 0; }
     else { state.tales.filter = 'render'; state.tales.pick = new Set(); renderTalesList(); document.getElementById('tl-body').scrollTop = 0; }
     return;
@@ -8575,7 +8708,7 @@ function taleIdeaHtml(row) {
   const c = row.concept || {};
   const empty = taleStage(row) === 'empty';
   return `<form class="tp-video tp-idea-form" data-tale-idea aria-label="Idea">
-      ${empty ? '<p class="muted m-0">No idea yet. Type one, or use Add ideas.</p>' : ''}
+      ${empty ? '<p class="muted m-0">No idea yet. Type one, or go to Ideas.</p>' : ''}
       <label>Title<input type="text" name="title" maxlength="120" value="${esc(c.title || '')}" required></label>
       <label>Idea<textarea name="idea" rows="3" required>${esc(c.idea || '')}</textarea></label>
       <label><span>Line <span class="muted">(optional)</span></span><textarea name="line" rows="2">${esc(c.line || '')}</textarea></label>
@@ -8740,6 +8873,7 @@ function renderTalePage(row) {
     <div class="tp-top"><button type="button" class="tp-back" data-tale-back><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="m15 6-6 6 6 6"/></svg>${esc(videoLabel(true))}</button></div>
     ${taleHeadHtml(row)}
     ${taleLinkHtml(row)}
+    ${rewriteCardHtml(row)}
     <div class="tp-body">
       ${taleVideoHtml(row)}
       <div class="tp-edit">
@@ -8755,6 +8889,7 @@ function renderTalePage(row) {
   state.manageRows = [row];
   renderManageTable();
   resumeActiveVideoGenJob();
+  loadRewrite();
   showTaleVideo();
   syncYouTubeUpdate();
 }
@@ -9698,9 +9833,6 @@ function workflowToType(workflow) {
 // "Need new ideas?": under Manage in the classic layout, under the plan in
 // Tales.
 function ideasCardHtml() {
-  // Empty slots first: coming from "1 empty slot", 1 is the number wanted.
-  const empty = (state.tales && state.tales.rows || []).filter(r => r.empty_slot).length;
-  const note = state.tales && state.tales.ideasNote;
   return `
     <div class="card">
       <h4>Need new ideas?</h4>
@@ -9708,17 +9840,24 @@ function ideasCardHtml() {
         Searches the web for what works in this genre and writes ideas in this project's style.
         They fill empty slots first, then go at the end of the plan. Takes a minute or two.
       </p>
-      <div class="row">
-        <label class="flex-1">How many <input id="concepts-count" type="number" min="1" value="${empty || 5}" class="w-6r"></label>
-        <button class="btn-primary" id="concepts-go" onclick="requestMoreConcepts()">Research &amp; add ideas</button>
-      </div>
+      ${ideasAskHtml()}
       <label class="w-auto gap-4 mt-4 row" title="Uses the titles and tags of this channel's best videos to guide the ideas. Needs Numbers refreshed once.">
         <input type="checkbox" id="concepts-use-trends" class="w-auto" onchange="onConceptsTrendToggle(this)">
         Use performance trends (optional)
       </label>
       <div id="concepts-trend-panel"></div>
-      <div id="concepts-result">${note ? `<p class="m-0">${esc(note)}</p>` : ''}</div>
+      <div id="concepts-result"></div>
     </div>`;
+}
+
+// How many, the button, and where the answer goes.
+function ideasAskHtml() {
+  // Empty slots first: coming from "1 empty slot", 1 is the number wanted.
+  const empty = ((state.ideas && state.ideas.rows) || (state.tales && state.tales.rows) || []).filter(r => r.empty_slot).length;
+  return `<div class="row">
+        <label class="flex-1">How many <input id="concepts-count" type="number" min="1" value="${empty || 5}" class="w-6r"></label>
+        <button class="btn-primary" id="concepts-go" onclick="requestMoreConcepts()">Research &amp; add ideas</button>
+      </div>`;
 }
 
 // From a video: Gemini lists the clips of a YouTube video, the person ticks
@@ -9741,7 +9880,6 @@ const clipCardShown = () => {
 
 function clipCardHtml() {
   const c = state.clips && state.clips.project === state.project ? state.clips : null, ui = clipUi();
-  const head = '<h5 class="clip-h">From a YouTube video</h5>';
   if (!c) return '';
   const list = clipList(), w = c.watching;
   const watch = c.on ? `
@@ -9751,11 +9889,10 @@ function clipCardHtml() {
       <div class="clip-row"><input id="clip-link" type="text" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://youtu.be/..." value="${esc(ui.link)}">
         <button type="submit" class="btn-primary"${w && !w.error ? ' disabled' : ''}>Watch</button>
         <span class="muted clip-hint">One billed Gemini call</span></div>
-      <p class="muted m-0 clip-hint"><button type="button" class="tl-fill" data-clip-top>Find top videos</button></p>
     </form>` : '';
   const busy = w && !w.error ? `<p class="m-0 muted" role="status"><span class="mf-spinner"></span> Watching the video, ${Math.floor(w.seconds / 60)}:${String(w.seconds % 60).padStart(2, '0')}. Half an hour of video takes about 3 minutes. You can leave this page.</p>`
     : w ? `<p class="m-0 clip-error" role="alert">Not watched: ${esc(w.error)}</p>` : '';
-  return `${head}${watch}${busy}${list ? clipListHtml(c, list, ui) : ''}`;
+  return `${watch}${busy}${list ? clipListHtml(c, list, ui) : ''}`;
 }
 
 function clipListHtml(c, list, ui) {
@@ -9792,7 +9929,6 @@ function drawClips() {
   const link = document.getElementById('clip-link');
   if (link) clipUi().link = link.value;
   card.innerHTML = clipCardHtml();
-  card.hidden = !clipCardShown();
   if (document.getElementById('clip-items')) document.getElementById('clip-items').scrollTop = top;
   if (focus && document.getElementById(focus)) document.getElementById(focus).focus({ preventScroll: true });
 }
@@ -9800,7 +9936,7 @@ function drawClips() {
 let clipTimer = null;
 async function loadClips() {
   clearTimeout(clipTimer);
-  if (!state.project || !document.getElementById('clip-card')) return;
+  if (!state.project || state.view !== 'ideas') return;
   const project = state.project;
   let answer;
   try { answer = await api('GET', `/api/clips?project=${encodeURIComponent(project)}`); }
@@ -9810,10 +9946,15 @@ async function loadClips() {
     const before = state.clips && state.clips.project === project && state.clips.watching;
     state.clips = { ...answer, project };
     if (before && !before.error && !answer.watching) { Object.assign(clipUi(), { video: before.video_id, picked: new Set(), find: '', note: '' }); clipUi().link = ''; const l = document.getElementById('clip-link'); if (l) l.value = ''; }
+    const ui = ideasUi(), g = answer.guides;
+    if (ui.guiding && g && g.step === undefined) { ui.guiding = false; ui.guided = true; state.topVideos && state.topVideos.picked && state.topVideos.picked.clear(); loadWaitingIdeas(); }
+    if (g && g.step !== undefined) ui.guiding = true;
+    drawIdeaSources();
     drawClips();
+    drawGuides();
   }
-  const waiting = state.clips && state.clips.watching && !state.clips.watching.error;
-  if (waiting && document.getElementById('clip-card')) clipTimer = setTimeout(loadClips, 5000);
+  const waiting = state.clips && ((state.clips.watching && !state.clips.watching.error) || (state.clips.guides && state.clips.guides.step !== undefined));
+  if (waiting && state.view === 'ideas') clipTimer = setTimeout(loadClips, 5000);
 }
 
 app.addEventListener('submit', async (ev) => {
@@ -9845,7 +9986,6 @@ app.addEventListener('change', (ev) => {
   drawClips();
 });
 app.addEventListener('click', async (ev) => {
-  if (ev.target.closest('[data-clip-top]')) { goToPlace('analytics'); return; }
   if (!ev.target.closest('[data-clip-ideas]')) return;
   const ui = clipUi(), list = clipList(), project = state.project;
   if (!ui.picked.size || ui.busy) return;
@@ -9854,8 +9994,8 @@ app.addEventListener('click', async (ev) => {
   try {
     const res = await api('POST', '/api/clips/ideas', { project, video_id: list.video_id, clips: [...ui.picked] });
     ui.picked = new Set();
-    ui.note = `Added as ${fmtRanges(res.numbers).split(',').map(x => '#' + x.trim()).join(', ')}. Read them under Ideas, then write their scripts.`;
-    if (state.project === project) { await refreshStatusCounts(); if (state.tales) state.tales.ideasOpen = true; await reloadTalesRows(); }
+    ui.note = `Added as ${fmtRanges(res.numbers).split(',').map(x => '#' + x.trim()).join(', ')}. They are in the list below.`;
+    if (state.project === project) { await refreshStatusCounts(); loadWaitingIdeas(); }
   } catch (e) {
     ui.note = `Not written: ${e.message}`;
   } finally {
@@ -9864,22 +10004,27 @@ app.addEventListener('click', async (ev) => {
   }
 });
 
-// Top videos on YouTube, on the Numbers page. Asked only by its button and
-// kept only on this page: a reload forgets it (YouTube's 30-day rule, and
-// the user's choice). Other channels' figures never mix with this one's.
-function topVideosHtml() {
-  const t = state.topVideos && state.topVideos.project === state.project ? state.topVideos : { words: '', period: 'year', length: 'any', same: true };
+// ---- Top videos on YouTube (v1.34.0, both pages v1.38.0) ----------------
+// One search, shown on Ideas (tick some as guides) and on Numbers (beside
+// this channel's own). Asked only by its button and kept only on this page:
+// a reload forgets it (YouTube's 30-day rule, and the user's choice).
+const TOP_SHOWN = [1, 5, 10, 25];
+function topState() {
+  if (!state.topVideos || state.topVideos.project !== state.project) {
+    state.topVideos = { project: state.project, words: '', period: 'year', length: 'any', same: true, show: 5, picked: new Set(), playing: null };
+  }
+  return state.topVideos;
+}
+const topShown = () => (topState().videos || []).slice(0, topState().show);
+const topPicked = () => (topState().videos || []).filter(v => topState().picked.has(v.video_id));
+const topLength = s => s == null ? '' : s >= 3600 ? `${Math.floor(s / 3600)}:${String(Math.floor(s / 60) % 60).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}` : `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+const topDate = d => d ? new Date(d).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' }) : '';
+const topGuides = () => !!(state.clips && state.clips.project === state.project && state.clips.on);
+
+function topSearchHtml() {
+  const t = topState();
   const opts = (list, on) => list.map(([v, label]) => `<option value="${v}"${v === on ? ' selected' : ''}>${label}</option>`).join('');
-  const mins = s => s == null ? '' : s >= 3600 ? `${Math.floor(s / 3600)}:${String(Math.floor(s / 60) % 60).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}` : `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
-  const row = v => `<li class="tv-item">
-      <div class="tv-text"><a href="${esc(v.url)}" target="_blank" rel="noopener">${esc(v.title)}</a>
-        <span class="muted">${[esc(v.channel), v.published_at ? new Date(v.published_at).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' }) : '', mins(v.seconds)].filter(Boolean).join(' · ')}</span>
-        <span class="muted">${[v.views == null ? '' : `${nbNum(v.views)} views`, v.likes == null ? '' : `${nbNum(v.likes)} likes`, v.comments == null ? '' : `${nbNum(v.comments)} comments`].filter(Boolean).join(' · ')}</span></div>
-      <div class="tv-do"><button type="button" data-tv-copy="${esc(v.url)}">Copy link</button>${t.canWatch ? `<button type="button" data-tv-ideas="${esc(v.url)}">Get ideas</button>` : ''}</div>
-    </li>`;
-  return `<div class="nb-card-head"><h3>Top videos on YouTube</h3></div>
-    <p class="nb-note">The most watched videos of any channel. Nothing here is saved.</p>
-    <form class="tv-form" data-tv-search>
+  return `<form class="tv-form" data-tv-search>
       <label class="tv-words">Words<input id="tv-words" type="search" maxlength="200" value="${esc(t.words)}"></label>
       <label>Published<select id="tv-period">${opts([['month', 'Past month'], ['year', 'Past year'], ['any', 'Any time']], t.period)}</select></label>
       <label>Length<select id="tv-length">${opts([['any', 'Any'], ['short', 'Under 4 min'], ['medium', '4 to 20 min'], ['long', 'Over 20 min']], t.length)}</select></label>
@@ -9887,39 +10032,379 @@ function topVideosHtml() {
       <button type="submit" class="btn-primary"${t.busy ? ' disabled' : ''}>${t.busy ? 'Searching...' : 'Search'}</button>
     </form>
     ${t.error ? `<p class="clip-error m-0" role="alert">Not found: ${esc(t.error)}</p>` : ''}
-    ${t.videos ? (t.videos.length ? `<ol class="tv-list">${t.videos.map(row).join('')}</ol><p class="nb-note m-0">From YouTube.</p>` : '<p class="nb-note m-0">Nothing found. Try other words.</p>') : ''}`;
+    ${t.videos && !t.videos.length ? '<p class="nb-note m-0">Nothing found. Try other words.</p>' : ''}
+    ${t.videos && t.videos.length ? `<div class="tv-bar">
+      <div class="tv-show" role="group" aria-label="Show top"><span class="muted">Show top</span>${TOP_SHOWN.map(n => `<button type="button" class="chip" data-tv-show="${n}" aria-pressed="${n === t.show}">${n}</button>`).join('')}</div>
+      <div class="tv-do"><button type="button" data-tv-copy-all>Copy links</button><button type="button" data-tv-csv>Save as CSV</button></div>
+    </div>` : ''}`;
 }
+
+// YouTube's own player, at least 200 px high and with nothing over it.
+function topPlayerHtml(id) {
+  return `<div class="tv-player"><iframe src="https://www.youtube-nocookie.com/embed/${esc(id)}?playsinline=1&rel=0&autoplay=1" title="Video on YouTube" allow="autoplay; encrypted-media; picture-in-picture; fullscreen" allowfullscreen referrerpolicy="strict-origin-when-cross-origin"></iframe></div>`;
+}
+const topNumbers = v => [v.views == null ? '' : `${nbNum(v.views)} views`, v.likes == null ? '' : `${nbNum(v.likes)} likes`, v.comments == null ? '' : `${nbNum(v.comments)} comments`].filter(Boolean).join(' · ');
+
+function topListHtml() {
+  const t = topState(), full = t.picked.size >= guidesMost(), forOne = ideasUi().forNumber;
+  return `<ol class="tv-list">${topShown().map(v => `<li class="tv-item">
+      ${topGuides() && !forOne ? `<input type="checkbox" data-tv-pick="${esc(v.video_id)}" aria-label="Use ${esc(v.title)} as a guide"${t.picked.has(v.video_id) ? ' checked' : full ? ' disabled' : ''}>` : ''}
+      <button type="button" class="tv-thumb" data-tv-play="${esc(v.video_id)}" aria-expanded="${t.playing === v.video_id}" aria-label="Play ${esc(v.title)}">${v.thumbnail ? `<img src="${esc(v.thumbnail)}" alt="" loading="lazy">` : ''}</button>
+      <div class="tv-text"><strong>${esc(v.title)}</strong>
+        <span class="muted">${[esc(v.channel), topDate(v.published_at), topLength(v.seconds)].filter(Boolean).join(' · ')}</span>
+        <span class="muted">${topNumbers(v)}</span></div>
+      <div class="tv-do">${forOne ? `<button type="button" class="btn-primary" data-tv-for="${esc(v.url)}">Use for #${forOne}</button>` : `<button type="button" data-tv-copy="${esc(v.url)}">Copy link</button>`}</div>
+      ${t.playing === v.video_id ? topPlayerHtml(v.video_id) : ''}
+    </li>`).join('')}</ol><p class="nb-note m-0">From YouTube. Nothing here is saved.</p>`;
+}
+
+// This channel's most watched of the same period and length, from the
+// numbers Refresh fetched. Public ones only.
+function ownTop() {
+  const t = topState(), days = { month: 30, year: 365 }[t.period], now = Date.now();
+  const fits = { short: s => s < 240, medium: s => s >= 240 && s <= 1200, long: s => s > 1200 }[t.length];
+  return ((state.analytics || {}).videos || []).filter(v => (!v.privacy_status || v.privacy_status === 'public') && v.published_at
+      && (!days || now - Date.parse(v.published_at) <= days * 864e5) && (!fits || v.seconds == null || fits(v.seconds)))
+    .sort((a, b) => (b.views || 0) - (a.views || 0)).slice(0, t.show);
+}
+
+function compareHtml() {
+  const t = topState();
+  const table = (list, ticks) => list.length ? `<div class="tc-table"><table class="nb-table">
+      <thead><tr><th scope="col">Video</th><th scope="col">Length</th><th scope="col">Views</th><th scope="col">Likes</th><th scope="col">Comments</th></tr></thead>
+      <tbody>${list.map(v => `<tr><th scope="row"><span class="tc-video">${ticks && topGuides() ? `<input type="checkbox" data-tv-pick="${esc(v.video_id)}" aria-label="Tick ${esc(v.title)}"${t.picked.has(v.video_id) ? ' checked' : t.picked.size >= guidesMost() ? ' disabled' : ''}>` : ''}<button type="button" class="tc-play" data-tv-play="${esc(v.video_id)}" aria-expanded="${t.playing === v.video_id}"><span aria-hidden="true">&#9654;</span> ${esc(v.title)}</button></span></th>
+        <td>${topLength(v.seconds) || '&ndash;'}</td>${['views', 'likes', 'comments'].map(k => `<td>${v[k] == null ? '&ndash;' : nbNum(v[k])}</td>`).join('')}</tr>${t.playing === v.video_id ? `<tr><td colspan="5">${topPlayerHtml(v.video_id)}</td></tr>` : ''}`).join('')}</tbody></table></div>`
+    : '<p class="nb-note">None in this period.</p>';
+  const n = t.picked.size, look = t.look, running = look && look.step !== undefined, mine = ownTop()[0];
+  const found = t.videos && t.videos.length;
+  return `<div class="nb-card-head"><h3>Compare with the top videos on YouTube</h3></div>
+    <p class="nb-note">The most watched of any channel, beside yours. Nothing here is saved.</p>
+    ${topSearchHtml()}
+    ${found ? `<div class="tc-two">
+      <div><h4 class="nb-sub">Top ${t.show} on YouTube</h4>${table(topShown(), true)}</div>
+      <div><h4 class="nb-sub">Your top ${t.show}, same period</h4>${table(ownTop(), false)}</div></div>` : ''}
+    ${found && topGuides() ? `<div class="tc-foot"><div><strong>What do they do differently?</strong>
+        <span class="muted">${n ? `Gemini watches the ${n} ticked${mine ? ' and your top one' : ''}: ${n + (mine ? 1 : 0)} billed call${n + (mine ? 1 : 0) === 1 ? '' : 's'}.` : 'Tick some videos first.'}</span></div>
+      <div class="tv-do"><button type="button" data-tv-look${n && !running ? '' : ' disabled'}>${running ? `Watching ${look.step} of ${look.of}...` : 'Look closer'}</button>
+        <button type="button" class="btn-primary" data-tv-guides${n ? '' : ' disabled'}>Use as guides</button></div></div>` : ''}
+    ${look && look.error ? `<p class="clip-error m-0" role="alert">Not watched: ${esc(look.error)}</p>` : ''}
+    ${look && look.result ? lookHtml(look.result) : ''}`;
+}
+
+function lookHtml(result) {
+  const own = (state.analytics || {}).videos || [], top = topState().videos || [];
+  const title = id => { const v = own.find(x => x.video_id === id); return v ? `Yours: ${v.title}` : (top.find(x => x.video_id === id) || {}).title || id; };
+  return `<div class="tc-look">${result.map(x => `<section><h4 class="nb-sub">${esc(title(x.video_id))}</h4>${x.error ? `<p class="clip-error m-0">${esc(x.error)}</p>`
+    : `<dl>${[['opening', 'Opening'], ['cuts', 'Cuts'], ['speech', 'Speech'], ['ending', 'Ending']].map(([k, label]) => `<div><dt>${label}</dt><dd>${esc(x[k])}</dd></div>`).join('')}</dl>`}</section>`).join('')}</div>
+    <p class="nb-note m-0">What Gemini saw. It can be wrong in places.</p>`;
+}
+
 function drawTopVideos() {
   const card = document.getElementById('top-videos');
-  if (card) card.innerHTML = topVideosHtml();
+  if (card) card.innerHTML = state.view === 'ideas' ? topSearchHtml() + (topShown().length ? topListHtml() : '') : compareHtml();
+  drawGuides();
 }
+
+let lookTimer = null;
+async function loadLook() {
+  clearTimeout(lookTimer);
+  const t = topState();
+  if (state.view !== 'analytics') return;
+  try { t.look = (await api('GET', `/api/youtube/look?project=${encodeURIComponent(t.project)}`)).look; } catch (e) { return; }
+  if (state.topVideos !== t || state.view !== 'analytics') return;
+  drawTopVideos();
+  if (t.look && t.look.step !== undefined) lookTimer = setTimeout(loadLook, 3000);
+}
+
+// A cell a spreadsheet would run as a formula is kept as text.
+function topCsv(list) {
+  const cell = v => { let s = v == null ? '' : String(v); if (typeof v === 'string' && /^[=+\-@\t\r]/.test(s)) s = `'${s}`; return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; };
+  return [['Place', 'Title', 'Channel', 'Published', 'Seconds', 'Views', 'Likes', 'Comments', 'Link'],
+    ...list.map((v, i) => [i + 1, v.title, v.channel, (v.published_at || '').slice(0, 10), v.seconds, v.views, v.likes, v.comments, v.url])]
+    .map(row => row.map(cell).join(',')).join('\r\n') + '\r\n';
+}
+
 app.addEventListener('submit', async (ev) => {
   if (!ev.target.closest('[data-tv-search]')) return;
   ev.preventDefault();
-  const val = id => document.getElementById(id).value;
-  const t = state.topVideos = { project: state.project, words: val('tv-words').trim(), period: val('tv-period'), length: val('tv-length'),
-                                same: document.getElementById('tv-same').checked, busy: true };
+  const val = id => document.getElementById(id).value, t = topState();
+  Object.assign(t, { words: val('tv-words').trim(), period: val('tv-period'), length: val('tv-length'), same: document.getElementById('tv-same').checked,
+                     busy: true, error: '', videos: null, picked: new Set(), playing: null, look: null });
   drawTopVideos();
   try {
-    const found = await api('POST', '/api/youtube/top', { project: t.project, words: t.words, period: t.period, length: t.length, same_category: t.same });
-    t.videos = found.videos; t.canWatch = found.can_watch;
+    t.videos = (await api('POST', '/api/youtube/top', { project: t.project, words: t.words, period: t.period, length: t.length, same_category: t.same })).videos;
   } catch (e) { t.error = e.message; }
   t.busy = false;
   if (state.topVideos === t) drawTopVideos();
 });
+app.addEventListener('change', (ev) => {
+  const id = ev.target.dataset && ev.target.dataset.tvPick;
+  if (!id) return;
+  const t = topState();
+  if (ev.target.checked) t.picked.add(id); else t.picked.delete(id);
+  // A video that is playing goes on: only what depends on the ticks changes.
+  if (t.playing) { drawGuides(); if (state.view === 'analytics') { t.playing = null; drawTopVideos(); } }
+  else drawTopVideos();
+  const again = document.querySelector(`[data-tv-pick="${CSS.escape(id)}"]`);
+  if (again) again.focus({ preventScroll: true });
+});
 app.addEventListener('click', async (ev) => {
-  const copy = ev.target.closest('[data-tv-copy]'), use = ev.target.closest('[data-tv-ideas]');
-  if (copy) {
-    try { await navigator.clipboard.writeText(copy.dataset.tvCopy); copy.textContent = 'Copied'; }
-    catch (e) { copy.textContent = 'Copy failed'; }
-    setTimeout(() => { copy.textContent = 'Copy link'; }, 1500);
-  } else if (use) {
-    clipUi().link = use.dataset.tvIdeas;
-    const field = document.getElementById('clip-link');
-    if (field) field.value = clipUi().link;
-    if (state.tales && state.tales.project === state.project) state.tales.ideasOpen = true; else state.openIdeas = true;
-    await goToPlace('tales');
+  const on = name => ev.target.closest(`[data-tv-${name}]`), t = topState();
+  const copied = async (btn, text) => {
+    const label = btn.textContent;
+    try { await navigator.clipboard.writeText(text); btn.textContent = 'Copied'; } catch (e) { btn.textContent = 'Copy failed'; }
+    setTimeout(() => { btn.textContent = label; }, 1500);
+  };
+  let el;
+  if ((el = on('copy'))) copied(el, el.dataset.tvCopy);
+  else if ((el = on('copy-all'))) copied(el, topShown().map(v => v.url).join('\n'));
+  else if (on('csv')) {
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob(['\ufeff', topCsv(topShown())], { type: 'text/csv' }));
+    a.download = `top-${topShown().length}-videos.csv`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  } else if ((el = on('show'))) {
+    t.show = Number(el.dataset.tvShow);
+    // A tick on a row no longer shown would be paid for unseen.
+    t.picked = new Set(topShown().map(v => v.video_id).filter(id => t.picked.has(id)));
+    drawTopVideos();
+  } else if ((el = on('play'))) { t.playing = t.playing === el.dataset.tvPlay ? null : el.dataset.tvPlay; drawTopVideos(); }
+  else if (on('guides')) { Object.assign(ideasUi(), { source: 'top', forNumber: null, guided: false }); goToPlace('ideas'); }
+  else if ((el = on('for'))) {
+    const n = ideasUi().forNumber;
+    rewriteUi(n).mode = 'video'; rewriteUi(n).link = el.dataset.tvFor; rewriteUi(n).open = true;
+    ideasUi().forNumber = null;
+    openTaleFromNumbers(n);
+  } else if (on('look')) {
+    const mine = ownTop()[0];
+    try {
+      await api('POST', '/api/youtube/look', { project: t.project, links: [...topPicked().map(v => v.url), ...(mine ? [mine.video_id] : [])] });
+    } catch (e) { t.look = { error: e.message }; drawTopVideos(); return; }
+    loadLook();
   }
+});
+
+// ---- Ideas (v1.38.0) ------------------------------------------------------
+// Where the ideas come from, what guides them, and the ideas waiting for a
+// script. Until now this was folded away under the plan.
+function ideasUi() {
+  if (!state.ideas || state.ideas.project !== state.project) state.ideas = { project: state.project, source: 'web', rows: null, forNumber: null, guiding: false, guided: false };
+  return state.ideas;
+}
+const guidesMost = () => (state.clips && state.clips.guides_at_once) || 5;
+const IDEA_SOURCES = [
+  ['web', 'The web', 'What works in this genre now'],
+  ['top', 'Top videos on YouTube', 'Pick from the most watched'],
+  ['link', 'A YouTube link', 'One video, clip by clip'],
+  ['own', 'Your own best', 'More like what worked here'],
+];
+function ideaSourcesHtml() {
+  const ui = ideasUi();
+  return IDEA_SOURCES.filter(([key]) => key !== 'link' || clipCardShown()).map(([key, label, hint]) =>
+    `<button type="button" class="id-source" data-id-source="${key}" aria-pressed="${ui.source === key}"><strong>${label}</strong><span class="muted">${hint}</span></button>`).join('');
+}
+function drawIdeaSources() {
+  const el = document.getElementById('id-sources');
+  const html = ideaSourcesHtml();
+  if (el && el.innerHTML !== html) el.innerHTML = html;
+}
+
+function ideaPartHtml() {
+  const ui = ideasUi();
+  if (ui.source === 'top') return `<section class="card"><h3>2. ${ui.forNumber ? `Pick a video for #${ui.forNumber}` : 'Pick the guides'}</h3>
+      ${ui.forNumber ? `<p class="mt-0"><button type="button" data-id-back>Back to #${ui.forNumber}</button></p>` : ''}
+      <div id="top-videos"></div></section>
+    ${ui.forNumber ? '' : '<section class="card" id="id-guides"></section>'}`;
+  if (ui.source === 'link') return '<section class="card"><h3>2. Pick the clips</h3><div id="clip-card"></div></section>';
+  const own = ui.source === 'own';
+  return `<section class="card"><h3>2. Make the ideas</h3>
+      <p class="mt-0 muted">${own ? "Uses the titles and tags of this channel's best videos, and searches the web." : 'Searches the web for what works in this genre.'} Ideas fill empty numbers first, then go at the end. Takes a minute or two.</p>
+      ${ideasAskHtml()}
+      ${own ? '<input type="checkbox" id="concepts-use-trends" checked hidden><div id="concepts-trend-panel"></div>' : ''}
+      <div id="concepts-result"></div></section>`;
+}
+
+function renderIdeasView() {
+  const scrollY = window.scrollY;
+  app.innerHTML = `<div class="place-card card place-bare ideas-page"><h2 class="place-title">Ideas</h2>
+      <p class="muted id-count" id="id-count"></p>
+      <section class="card"><h3>1. Where should the ideas come from?</h3><div class="id-sources" id="id-sources">${ideaSourcesHtml()}</div></section>
+      <div id="id-part"></div>
+      <section class="card" id="id-waiting"></section></div>`;
+  drawIdeaPart();
+  window.scrollTo(0, scrollY);
+  loadClips();
+  loadWaitingIdeas();
+}
+
+function drawIdeaPart() {
+  const part = document.getElementById('id-part');
+  if (!part) return;
+  part.innerHTML = ideaPartHtml();
+  drawIdeaSources();
+  drawTopVideos();
+  drawClips();
+  const own = document.getElementById('concepts-use-trends');
+  if (own && ideasUi().source === 'own') {
+    _conceptsTrendChecked = false;      // the panel it filled is gone
+    onConceptsTrendToggle(own).then(() => { const go = document.getElementById('concepts-go'); if (go && ideasUi().source === 'own') go.disabled = !own.checked; });
+  }
+  drawWaitingIdeas();
+}
+
+// Step 3 for top videos: what will be watched, and what came of it.
+function drawGuides() {
+  const el = document.getElementById('id-guides');
+  if (!el) return;
+  const ui = ideasUi(), n = topPicked().length, work = state.clips && state.clips.guides, running = work && work.step !== undefined;
+  const r = !running && ui.guided && work && work.result;
+  const said = !running && ui.guided && work && work.error ? `<p class="clip-error m-0" role="alert">Not written: ${esc(work.error)}</p>` : r ? `<div role="status">
+      ${r.numbers.length ? `<p class="m-0">Added as ${esc(fmtRanges(r.numbers).split(',').map(x => '#' + x.trim()).join(', '))}. They are in the list below.</p>` : ''}
+      ${r.pick.length ? `<p class="m-0">${r.pick.length === 1 ? 'One video is' : `${r.pick.length} videos are`} many clips cut together. <button type="button" class="tl-fill" data-id-clips="${esc(r.pick[0])}">Pick from the clips</button></p>` : ''}
+      ${r.failed.map(f => `<p class="clip-error m-0">Not watched: ${esc(f.error)}</p>`).join('')}</div>` : '';
+  const off = state.clips && state.clips.project === state.project && !state.clips.on;
+  el.innerHTML = `<h3>3. Make the ideas</h3>
+    <div class="id-go"><span class="muted">${off ? 'Watching a video needs a Gemini key, in Settings, AI services.' : running ? `${work.step < work.of ? `Watching video ${work.step} of ${work.of - 1}` : 'Writing'}, ${topLength(work.seconds)}. You can leave this page.`
+      : n ? `${n} video${n === 1 ? '' : 's'} ticked, one idea from each. Gemini watches each one: ${n} billed call${n === 1 ? '' : 's'}.` : `Tick up to ${guidesMost()} videos.`}</span>
+      ${off ? '' : `<button type="button" class="btn-primary" data-id-guides${n && !running ? '' : ' disabled'}>${running ? 'Working...' : `Watch ${n || ''} and write ideas`}</button>`}</div>${said}`;
+}
+
+// The ideas without a script, and the empty numbers.
+async function loadWaitingIdeas() {
+  const ui = ideasUi();
+  if (state.view !== 'ideas') return;
+  try {
+    const res = await api('GET', `/api/manage-rows?project=${encodeURIComponent(ui.project)}&numbers=${encodeURIComponent(tableRange())}`);
+    ui.rows = takeWorkflows(res).rows.filter(r => r.from_concept_list && !r.exists && !r.uploaded || r.empty_slot);
+    ui.rowsError = '';
+  } catch (e) { ui.rowsError = e.message; }
+  if (state.ideas === ui) drawWaitingIdeas();
+}
+function drawWaitingIdeas() {
+  const el = document.getElementById('id-waiting'), ui = ideasUi();
+  if (!el) return;
+  const rows = ui.rows || [], empty = rows.filter(r => r.empty_slot).length, ideas = rows.length - empty;
+  const count = document.getElementById('id-count');
+  if (count) count.textContent = ui.rows ? `${ideas} waiting${empty ? `, ${empty} empty number${empty === 1 ? '' : 's'}` : ''}` : '';
+  el.innerHTML = `<div class="nb-card-head"><h3>Waiting for a script</h3><div class="tv-do">
+      ${ideas ? '<button type="button" data-id-write>Write scripts</button>' : ''}<button type="button" onclick="openConceptListModal()">Edit the list</button></div></div>
+    ${ui.rowsError ? `<p class="clip-error m-0">${esc(ui.rowsError)}</p>` : !ui.rows ? '<p class="muted m-0">Loading...</p>' : rows.length ? `<div class="tl-rows">${rows.map(r => `<button type="button" class="tl-row" data-id-open="${r.number}">
+        <span class="tl-num">#${r.number}</span><span class="tl-date muted">${esc(fmtTaleDate(r.number))}</span><span class="tl-title">${esc(taleTitle(r)) || '<span class="muted">(no title)</span>'}</span>
+        <span class="pill ${r.empty_slot ? 'st-empty' : 'st-idea'}">${r.empty_slot ? 'Empty' : 'Idea'}</span></button>`).join('')}</div>` : '<p class="muted m-0">None. Make some above.</p>'}`;
+}
+
+app.addEventListener('click', async (ev) => {
+  const on = name => ev.target.closest(`[data-id-${name}]`), ui = ideasUi();
+  let el;
+  if ((el = on('source'))) {
+    if (ui.source === el.dataset.idSource) return;
+    Object.assign(ui, { source: el.dataset.idSource, forNumber: null });
+    drawIdeaPart();
+    const again = document.querySelector(`[data-id-source="${ui.source}"]`);
+    if (again) again.focus({ preventScroll: true });
+  } else if ((el = on('clips'))) { Object.assign(clipUi(), { video: el.dataset.idClips, picked: new Set(), find: '', note: '' }); ui.source = 'link'; drawIdeaPart(); }
+  else if (on('back')) { const n = ui.forNumber; ui.forNumber = null; openTaleFromNumbers(n); }
+  else if ((el = on('open'))) openTaleFromNumbers(Number(el.dataset.idOpen));
+  else if (on('write')) {
+    await goToPlace('tales');
+    if (state.tales) { state.tales.filter = 'idea'; state.tales.pick = new Set(); renderTalesList(); }
+  } else if ((el = on('guides'))) {
+    el.disabled = true;
+    try { await api('POST', '/api/clips/guides', { project: ui.project, links: topPicked().map(v => v.url) }); Object.assign(ui, { guiding: true, guided: false }); }
+    catch (e) { await noticeModal(e.message); }
+    loadClips();
+  }
+});
+
+// ---- Rewrite this video (v1.38.0) -----------------------------------------
+// Another script beside the one there. Nothing changes until it is chosen,
+// and choosing it renders nothing. Not for an approved or uploaded video.
+function rewriteUi(n) {
+  if (!state.rewrites || state.rewrites.project !== state.project) state.rewrites = { project: state.project };
+  return state.rewrites[n] = state.rewrites[n] || { mode: 'joke', link: '', words: '', open: false, work: null, error: '' };
+}
+const canRewrite = row => !!String(row.positive_prompt || '').trim() && row.exists && ['script', 'render', 'watch'].includes(taleStage(row));
+
+function rewriteCardHtml(row) {
+  if (!canRewrite(row)) return '';
+  return `<details class="card tp-rewrite" id="tp-rewrite"${rewriteUi(row.number).open ? ' open' : ''}><summary>Rewrite this ${esc(videoLabel())}</summary><div id="rw-body">${rewriteBodyHtml(row)}</div></details>`;
+}
+function rewriteBodyHtml(row) {
+  const ui = rewriteUi(row.number), w = ui.work, busy = w && w.step !== undefined, made = w && w.result;
+  const video = topGuides() || ui.canWatch;
+  const modes = [['joke', 'New joke, same idea'], ...(video ? [['video', 'From a YouTube video']] : []), ['words', 'In my words']];
+  const field = ui.mode === 'video' ? `<label for="rw-link">Link</label><div class="clip-row"><input id="rw-link" type="text" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://youtu.be/..." value="${esc(ui.link)}"><button type="button" data-rw-top>Pick from top videos</button></div>`
+    : ui.mode === 'words' ? `<label for="rw-words">What to change</label><textarea id="rw-words" rows="3">${esc(ui.words)}</textarea>` : '';
+  return `<p class="muted mt-0">The number, date and title stay. Your script stays until you choose the new one.</p>
+    <div class="rw-modes" role="group" aria-label="How">${modes.map(([k, label]) => `<button type="button" class="chip" data-rw-mode="${k}" aria-pressed="${ui.mode === k}">${label}</button>`).join('')}</div>
+    <form data-rw-form>${field}
+      <div class="id-go"><span class="muted" role="status">${busy ? `${w.of > w.step ? 'Watching' : 'Writing'}, ${topLength(w.seconds)}. You can leave this page.` : ui.mode === 'video' ? 'One billed Gemini call to watch, then the writing.' : ''}</span>
+      <button type="submit" class="${made ? '' : 'btn-primary'}"${busy ? ' disabled' : ''}>${busy ? 'Working...' : made ? 'Try again' : 'Write a new version'}</button></div></form>
+    ${ui.error || (w && w.error) ? `<p class="clip-error m-0" role="alert">${esc(ui.error || `Not written: ${w.error}`)}</p>` : ''}
+    ${made && made.kind === 'advice' ? `<p class="rw-advice">${esc(made.text)}</p>` : ''}
+    ${made && made.script ? `<div class="tc-two rw-two"><div><h4 class="nb-sub">Now</h4><p>${esc(row.positive_prompt)}</p></div><div class="is-new"><h4 class="nb-sub">New version</h4><p>${esc(made.script)}</p></div></div>
+      ${made.summary ? `<p class="muted m-0">${esc(made.summary)}</p>` : ''}
+      <div class="tv-do rw-choose"><button type="button" data-rw-keep>Keep mine</button><button type="button" class="btn-primary" data-rw-use>Use the new version</button></div>` : ''}`;
+}
+const rewriteRow = () => state.tales && (state.tales.rows || []).find(r => r.number === state.tales.open);
+function drawRewrite() {
+  const body = document.getElementById('rw-body'), row = rewriteRow();
+  if (!body || !row) return;
+  const typing = body.contains(document.activeElement) ? document.activeElement.id : '';
+  takeRewriteWords();
+  body.innerHTML = rewriteBodyHtml(row);
+  if (typing && document.getElementById(typing)) document.getElementById(typing).focus({ preventScroll: true });
+}
+function takeRewriteWords() {
+  const row = rewriteRow(), link = document.getElementById('rw-link'), words = document.getElementById('rw-words');
+  if (!row) return;
+  if (link) rewriteUi(row.number).link = link.value;
+  if (words) rewriteUi(row.number).words = words.value;
+}
+let rewriteTimer = null;
+async function loadRewrite() {
+  clearTimeout(rewriteTimer);
+  const row = rewriteRow(), project = state.project;
+  if (!row || !document.getElementById('rw-body')) return;
+  const ui = rewriteUi(row.number);
+  try {
+    if (ui.canWatch === undefined) ui.canWatch = (await api('GET', `/api/clips?project=${encodeURIComponent(project)}`)).on;
+    ui.work = (await api('GET', `/api/manage/rewrite?project=${encodeURIComponent(project)}&number=${row.number}`)).rewrite;
+  } catch (e) { return; }
+  if (state.project !== project || rewriteRow() !== row) return;
+  if (ui.work && !ui.open) { ui.open = true; const d = document.getElementById('tp-rewrite'); if (d) d.open = true; }
+  drawRewrite();
+  if (ui.work && ui.work.step !== undefined) rewriteTimer = setTimeout(loadRewrite, 3000);
+}
+document.addEventListener('toggle', (ev) => {
+  const row = ev.target.id === 'tp-rewrite' && rewriteRow();
+  if (row) rewriteUi(row.number).open = ev.target.open;
+}, true);
+app.addEventListener('submit', async (ev) => {
+  if (!ev.target.closest('[data-rw-form]')) return;
+  ev.preventDefault();
+  takeRewriteWords();
+  const row = rewriteRow(), ui = rewriteUi(row.number);
+  ui.error = '';
+  try { await api('POST', '/api/manage/rewrite', { project: state.project, number: row.number, mode: ui.mode, link: ui.link, words: ui.words }); }
+  catch (e) { ui.error = e.message; drawRewrite(); return; }
+  loadRewrite();
+});
+app.addEventListener('click', async (ev) => {
+  const on = name => ev.target.closest(`[data-rw-${name}]`), row = rewriteRow();
+  if (!row || !ev.target.closest('#tp-rewrite')) return;
+  const ui = rewriteUi(row.number), mode = on('mode');
+  if (mode) { takeRewriteWords(); ui.mode = mode.dataset.rwMode; drawRewrite(); return; }
+  if (on('top')) { takeRewriteWords(); if (!await leaveTaleOk()) return; Object.assign(ideasUi(), { source: 'top', forNumber: row.number }); goToPlace('ideas'); return; }
+  const use = !!on('use');
+  if (!use && !on('keep')) return;
+  if (use && manageEditedNumbers().includes(row.number)
+      && !await confirmModal(`#${row.number} has changes that are not saved. Replace them with the new version?`, 'Replace')) return;
+  try { await api('POST', '/api/manage/rewrite/choose', { project: state.project, number: row.number, use }); }
+  catch (e) { ui.error = e.message; drawRewrite(); return; }
+  Object.assign(ui, { work: null, error: '', open: !use });
+  if (use) await reloadTaleRow(row.number); else drawRewrite();
 });
 
 function manageNumbersKey() { return `manageNumbers:${state.project}`; }
@@ -9992,7 +10477,6 @@ async function requestMoreConcepts() {
   const go = document.getElementById('concepts-go');
   // One request at a time: a second tap would pay for a second batch.
   if (go) { go.disabled = true; go.textContent = 'Researching...'; }
-  if (state.tales) state.tales.ideasNote = '';
   result.innerHTML = `<p class="m-0 muted" role="status"><span class="mf-spinner"></span> Finding ${count} idea${count === 1 ? '' : 's'}. This takes a minute or two.</p>`;
   try {
     const data = await api('POST', '/api/concepts', {
@@ -10000,14 +10484,9 @@ async function requestMoreConcepts() {
     });
     const done = `Added ${data.count} idea${data.count === 1 ? '' : 's'}.`;
     state.status = await api('GET', `/api/status?project=${encodeURIComponent(state.project)}`);
-    if (state.view === 'tales' && state.tales) {
-      // The plan shows them at once, with the card still open on the result.
-      state.tales.ideasNote = done;
-      state.tales.ideasOpen = true;
-      await reloadTalesRows();
-    } else {
-      result.innerHTML = `<p class="m-0">${done}</p>`;
-    }
+    const out = document.getElementById('concepts-result');
+    if (out) out.innerHTML = `<p class="m-0">${done}</p>`;
+    loadWaitingIdeas();
   } catch (e) {
     result.innerHTML = `<pre>ERROR: ${esc(e.message)}</pre>`;
   } finally {
@@ -13672,7 +14151,7 @@ function renderAnalyticsTab() {
       + nbChartCard('bynumber', 'Stay rate over time', `Dots are single ${esc(videoLabel(true))}; the line is the median of each 7 in a row.`)
       + '</div>' + numbersGroupsHtml(sm) : ''}
     ${hasData ? analyticsAiReviewHtml(a.ai_review, hasData, a.ai_review_current, a.judge_best_by) : ''}
-    <section class="card nb-card" id="top-videos">${topVideosHtml()}</section>
+    <section class="card nb-card" id="top-videos">${compareHtml()}</section>
     <p class="nb-note">Views, likes and comments are live. Stay rate, the first-days figures and the charts come from YouTube's reports, 1 to 3 days behind.
       <span class="mf-help" title="Live counts match Studio to the minute. Reports are YouTube's day-by-day figures; the last 3 days can still change. The two are never added together.">?</span></p>`;
   drawNumbersCharts();

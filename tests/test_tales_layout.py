@@ -34,11 +34,11 @@ class TalesLayoutTest(unittest.TestCase):
     def test_every_place_in_the_menu_has_a_screen(self):
         nav = function_body("renderMainNav")
         places = set(re.findall(r"place\('(\w+)'", nav))
-        self.assertEqual(places, {"tales", "analytics", "upload"})
+        self.assertEqual(places, {"tales", "ideas", "analytics", "upload"})
         allowed = set(re.search(r"const NEW_PLACES = new Set\(\[([^\]]+)\]\)", PAGE).group(1).replace("'", "").replace(" ", "").split(","))
         self.assertTrue(places <= allowed)
         more = set(re.findall(r"item\('(\w+)'", function_body("toggleMoreMenu")))
-        self.assertEqual(more, {"creative", "settings", "help", "projects", "classic"})
+        self.assertEqual(more, {"chat", "creative", "settings", "help", "projects", "classic"})
 
     def test_the_editor_reloads_without_the_numbers_box(self):
         """Saving on a Tale's page reloads through loadManageTable, which read

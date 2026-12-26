@@ -187,10 +187,11 @@ def _fetch_video_snippets(v3_client, video_ids):
     published one still waiting on YouTube's own reporting lag otherwise."""
     snippets = {}
     for batch in _chunks(video_ids, _VIDEO_LIST_BATCH):
-        result = v3_client.videos().list(part="snippet,status,statistics", id=",".join(batch)).execute()
+        result = v3_client.videos().list(part="snippet,status,statistics,contentDetails", id=",".join(batch)).execute()
         for item in result.get("items", []):
             merged = dict(item.get("snippet", {}))
             status = item.get("status", {})
+            merged["seconds"] = _iso_seconds((item.get("contentDetails") or {}).get("duration"))
             merged["privacy_status"] = status.get("privacyStatus")
             merged["scheduled_publish_at"] = status.get("publishAt")
             stats = item.get("statistics") or {}
@@ -246,6 +247,7 @@ def top_videos(v3_client, words="", period="year", length="any", category_id=Non
         snippet, stats = item.get("snippet") or {}, item.get("statistics") or {}
         number = lambda key: int(stats[key]) if stats.get(key) is not None else None    # hidden is not zero
         out.append({"video_id": item["id"], "url": f"https://youtu.be/{item['id']}", "title": snippet.get("title") or "",
+                    "thumbnail": ((snippet.get("thumbnails") or {}).get("medium") or {}).get("url"),
                     "channel": snippet.get("channelTitle") or "", "published_at": snippet.get("publishedAt"),
                     "seconds": _iso_seconds((item.get("contentDetails") or {}).get("duration")),
                     "views": number("viewCount"), "likes": number("likeCount"), "comments": number("commentCount")})
@@ -403,6 +405,7 @@ def fetch_channel_analytics(youtube_dir, expected_channel_handle=None, previous_
             "video_id": vid,
             "title": snippet.get("title", ""),
             "published_at": snippet.get("publishedAt"),
+            "seconds": snippet.get("seconds"),
             "privacy_status": snippet.get("privacy_status"),
             "scheduled_publish_at": snippet.get("scheduled_publish_at"),
             "views": views,

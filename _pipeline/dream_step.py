@@ -2347,7 +2347,45 @@ def write_row_spec(number, workflow, fields, note, verbose=False, show_existing_
                           f"direction, or fill in the field(s) yourself instead.")
 
 
-def generate_feedback_revision(number, workflow, fields, note, verbose=False, max_validation_retries=3):
+def rewrite_refusal(number):
+    """Why this video's script can't be rewritten now, or None."""
+    spec = load_json(DATA_DIR / f"spec_{number:03d}.json", {})
+    if not (spec.get("positive_prompt") or "").strip():
+        return f"#{number} has no script yet."
+    if number in _published_numbers():
+        return f"#{number} is on YouTube."
+    if any(e.get("number") == number and e.get("location") == "reviewed" for e in list_media_folders(None)):
+        return f"#{number} is approved."
+    return None
+
+
+def propose_rewrite(number, mode, words="", clip=None):
+    """Another script for this video, not saved: see
+    generate_feedback_revision. mode: "joke" (a new joke for the same idea),
+    "video" (after a moment in somebody else's video, clip) or "words" (what
+    the person typed). The title stays, so it is still the same video."""
+    if mode == "joke":
+        note = ("Rewrite the script with a different joke. Keep the same characters, the same place and the same idea; "
+                "change what happens, what is said and how it ends.")
+    elif mode == "video":
+        note = ("Rewrite the script so that it follows this moment from somebody else's video. Keep what makes the moment "
+                "work: what is done and how it goes. The characters, the place and every spoken word are this project's "
+                "own. The moment: " + json.dumps({k: clip.get(k) for k in clip_ideas.FIELDS if k != "start"}, ensure_ascii=False))
+    else:
+        note = (words or "").strip()
+        if not note:
+            raise SystemExit("[dream_step] say what to change.")
+    spec = load_json(DATA_DIR / f"spec_{number:03d}.json", {})
+    result, model = generate_feedback_revision(
+        number, spec.get("workflow", "fp8_t2v"), {k: spec.get(k, "") for k in ROW_SPEC_FIELDS}, note, keep_title=True)
+    if result is None:
+        raise SystemExit("[dream_step] nothing left to rewrite.")
+    if result["kind"] == "error":
+        raise SystemExit(f"[dream_step] {result['text']}")
+    return {**result, "model": model, "was": spec["positive_prompt"]}
+
+
+def generate_feedback_revision(number, workflow, fields, note, verbose=False, max_validation_retries=3, keep_title=False):
     """Feedback-review preview step for the video-review "Provide
     feedback" flow -- generates a proposed revision WITHOUT writing to
     disk, so the human can see (and approve, or ask for another attempt
@@ -2386,7 +2424,7 @@ def generate_feedback_revision(number, workflow, fields, note, verbose=False, ma
     existing_on_disk = json.loads(spec_path.read_text(encoding="utf-8")) if spec_path.exists() else {}
     locked_fields = {k: v for k, v in naive_locked_fields.items()
                       if v.strip() != (existing_on_disk.get(k) or "").strip()}
-    if existing_on_disk.get("title") and _videos_of(number):
+    if existing_on_disk.get("title") and (keep_title or _videos_of(number)):
         locked_fields["title"] = existing_on_disk["title"]     # a remake keeps its title
     code_owned, error = determine_code_owned_spec_fields(number, workflow)
     if error:
@@ -2822,7 +2860,18 @@ def add_clip_ideas(project_name, video_id, picked):
         raise SystemExit("[dream_step] pick at least one clip from the list.")
     if len(picked) > CLIP_IDEAS_AT_ONCE:
         raise SystemExit(f"[dream_step] at most {CLIP_IDEAS_AT_ONCE} clips at once.")
-    clips = [watched["clips"][i] for i in picked]
+    return _ideas_from_clips(project_name, [(video_id, watched["clips"][i]) for i in picked])
+
+
+def add_video_ideas(project_name, watched):
+    """One new idea from each watched video as a whole (clip_ideas.whole).
+    Returns their numbers."""
+    return _ideas_from_clips(project_name, [(x["video_id"], clip_ideas.whole(x)) for x in watched])
+
+
+def _ideas_from_clips(project_name, from_videos):
+    """from_videos: (video id, clip) pairs, one idea for each."""
+    clips = [clip for _, clip in from_videos]
     payload = build_concepts_request_payload(project_name, len(clips), web_search_available=False)
     numbers = payload["numbers"]
     payload["clips"] = [{"clip": n, **{k: c[k] for k in clip_ideas.FIELDS if k != "start"}} for n, c in enumerate(clips, 1)]
@@ -2843,7 +2892,7 @@ def add_clip_ideas(project_name, video_id, picked):
     said = [e.get("clip") for e in response]
     in_order = sorted(map(str, said)) != sorted(str(n) for n in range(1, len(clips) + 1))
     for n, entry in enumerate(response):
-        clip = clips[n if in_order else int(entry["clip"]) - 1]
+        video_id, clip = from_videos[n if in_order else int(entry["clip"]) - 1]
         sources[_same_title_key(bare_title(entry["title"]))] = {
             "video_id": video_id, "url": clip_ideas.clip_url(video_id, clip["start"]), **clip}
     _idea_sources_path().write_text(json.dumps(sources, indent=2, ensure_ascii=False), encoding="utf-8")

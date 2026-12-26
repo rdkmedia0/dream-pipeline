@@ -94,7 +94,7 @@ class WatchTest(ProjectCase):
 
     def test_the_list_is_kept_and_the_oldest_goes(self):
         for i in range(clip_ideas.KEEP_LISTS):
-            self.keep([clip("0:01")], vid=f"oldvideo_0{i}x"[:11], when=f"2026-01-0{i + 1}T00:00:00")
+            self.keep([clip("0:01")], vid=f"oldvideo_0{i}x"[:11], when=f"2026-01-{i + 1:02d}T00:00:00")
         with mock.patch.object(clip_ideas, "watch", return_value=[clip("0:04")]):
             clip_ideas.start(self.folder, VID)
             self.assertIsNone(self.wait())
@@ -162,6 +162,142 @@ class IdeasTest(ProjectCase):
                 with self.assertRaises(SystemExit):
                     ds.add_clip_ideas(PROJECT, vid, picked)
             ai.assert_not_called()
+
+
+def finished(key):
+    for _ in range(300):
+        now = clip_ideas.work(key)
+        if now and "step" not in now:
+            return now
+        time.sleep(0.01)
+    raise AssertionError("still working")
+
+
+class GuidesTest(ProjectCase):
+    """Several ticked videos, one idea from each."""
+    def run_guides(self, watch, links, answer=None):
+        clip_ideas._WORK.clear()
+        with mock.patch.object(web_ui, "_clips_on", return_value=True), mock.patch.object(clip_ideas, "watch", side_effect=watch) as watched, \
+                mock.patch.object(ds, "_creative_completion", return_value=(answer or [], [])) as ai:
+            web_ui.h_clips_guides({}, {"project": PROJECT, "links": links})
+            return finished((PROJECT, "guides")), watched, ai
+
+    def test_one_idea_from_each_and_a_kept_video_is_not_paid_for_again(self):
+        self.keep([clip("0:00", "rolls"), clip("0:05", "breaks")])
+        now, watched, ai = self.run_guides(lambda vid: [clip("0:00", "sings")], [VID, "https://youtu.be/othervideo1"],
+                                           [{"clip": 1, "title": "Roll", "idea": "A lamp rolls", "line": "Wee"}, {"clip": 2, "title": "Song", "idea": "A lamp sings", "line": "La"}])
+        self.assertEqual(now["result"], {"numbers": [2, 4], "failed": [], "pick": []})
+        watched.assert_called_once_with("othervideo1")
+        self.assertIn("rolls Then: breaks", ai.call_args.args[0])
+        self.assertEqual(ds.idea_source(2)["video_id"], VID)
+        self.assertEqual(ds.idea_source(4)["video_id"], "othervideo1")
+
+    def test_a_compilation_is_left_to_pick_from(self):
+        now, _, ai = self.run_guides(lambda vid: [clip(f"0:{i:02d}") for i in range(clip_ideas.ONE_STORY + 1)], [VID])
+        self.assertEqual(now["result"], {"numbers": [], "failed": [], "pick": [VID]})
+        ai.assert_not_called()
+
+    def test_one_that_fails_does_not_stop_the_others(self):
+        def watch(vid):
+            if vid == VID:
+                raise RuntimeError("private")
+            return [clip("0:00")]
+        now, _, _ = self.run_guides(watch, [VID, "othervideo1"], [{"title": "A", "idea": "A lamp", "line": "La"}])
+        self.assertEqual(now["result"]["failed"], [{"video_id": VID, "error": "private"}])
+        self.assertEqual(now["result"]["numbers"], [2])
+
+    def test_too_many_none_or_no_gemini_costs_nothing(self):
+        with mock.patch.object(clip_ideas, "begin") as begin:
+            for on, links in ((True, []), (True, ["nonsense"]), (True, [f"video_{i:05d}" for i in range(clip_ideas.AT_ONCE + 1)]), (False, [VID])):
+                with mock.patch.object(web_ui, "_clips_on", return_value=on), self.assertRaises(ValueError):
+                    web_ui.h_clips_guides({}, {"project": PROJECT, "links": links})
+            begin.assert_not_called()
+
+    def test_a_second_request_waits_for_the_first(self):
+        clip_ideas._WORK.clear()
+        clip_ideas._WORK["k"] = {"since": time.time(), "step": 1, "of": 1}
+        with self.assertRaises(ValueError):
+            clip_ideas.begin("k", 1, lambda at: None)
+        clip_ideas.forget("k")
+        self.assertEqual(clip_ideas.work("k")["step"], 1)
+
+
+class LookTest(ProjectCase):
+    def test_each_video_is_one_call_and_nothing_is_kept(self):
+        clip_ideas._WORK.clear()
+        said = {"opening": "A cup", "cuts": "None", "speech": "Nobody speaks", "ending": "It falls"}
+        with mock.patch.object(web_ui, "_clips_on", return_value=True), mock.patch.object(gemini_image, "load_api_key", return_value="k"), \
+                mock.patch.object(gemini_text, "_post", return_value=gemini_says(said)) as post:
+            web_ui.h_youtube_look({}, {"project": PROJECT, "links": [VID, "othervideo1"]})
+            now = finished((PROJECT, "look"))
+        self.assertEqual(now["result"], [{"video_id": VID, **said}, {"video_id": "othervideo1", **said}])
+        self.assertEqual(post.call_count, 2)
+        self.assertEqual(list(self.folder.iterdir()), [])
+
+
+class RewriteTest(ProjectCase):
+    SPEC = {"number": 1, "title": "First", "premise": "p", "positive_prompt": "Old script", "description": "d", "tags": "t",
+            "negative_prompt": "n", "workflow": "fp8_t2v"}
+
+    def setUp(self):
+        super().setUp()
+        clip_ideas._WORK.clear()
+        self.path = ds.DATA_DIR / "spec_001.json"
+        self.path.write_text(json.dumps(self.SPEC), encoding="utf-8")
+
+    def ask(self, result=None, **body):
+        result = result or {"kind": "revision", "content": {**self.SPEC, "positive_prompt": "New script"}, "change_summary": "Shorter."}
+        with mock.patch.object(web_ui, "_clips_on", return_value=True), \
+                mock.patch.object(ds, "generate_feedback_revision", return_value=(result, "m")) as ai:
+            web_ui.h_rewrite({}, {"project": PROJECT, "number": 1, **body})
+            finished((PROJECT, "rewrite", 1))
+        return ai, web_ui.h_rewrite_get({"project": [PROJECT], "number": ["1"]}, {})["rewrite"]
+
+    def script(self):
+        return json.loads(self.path.read_text(encoding="utf-8"))["positive_prompt"]
+
+    def test_nothing_changes_until_it_is_chosen(self):
+        ai, now = self.ask(mode="joke")
+        self.assertTrue(ai.call_args.kwargs["keep_title"])
+        self.assertEqual((now["result"]["script"], now["result"]["summary"], self.script()), ("New script", "Shorter.", "Old script"))
+        with mock.patch.object(ds, "do_write_spec") as write:
+            web_ui.h_rewrite_choose({}, {"project": PROJECT, "number": 1})
+            write.assert_not_called()
+        self.assertIsNone(clip_ideas.work((PROJECT, "rewrite", 1)))
+
+    def test_the_new_one_is_written_when_chosen(self):
+        self.ask(mode="words", words="Make it shorter")
+        with mock.patch.object(ds, "do_write_spec") as write:
+            web_ui.h_rewrite_choose({}, {"project": PROJECT, "number": 1, "use": True})
+        self.assertEqual(json.loads(write.call_args.args[1])["positive_prompt"], "New script")
+
+    def test_a_script_changed_meanwhile_is_not_overwritten(self):
+        self.ask(mode="joke")
+        self.path.write_text(json.dumps({**self.SPEC, "positive_prompt": "Typed by hand"}), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "changed after"):
+            web_ui.h_rewrite_choose({}, {"project": PROJECT, "number": 1, "use": True})
+        self.assertEqual(self.script(), "Typed by hand")
+
+    def test_a_video_guides_it_by_its_clip(self):
+        self.keep([clip("0:00", "rolls")])
+        ai, _ = self.ask(mode="video", link=VID)
+        self.assertIn("rolls", ai.call_args.args[3])
+
+    def test_not_for_an_approved_uploaded_or_unwritten_one(self):
+        self.assertIsNone(ds.rewrite_refusal(1))
+        self.assertIn("no script", ds.rewrite_refusal(3))
+        with mock.patch.object(ds, "_published_numbers", return_value={1}):
+            self.assertIn("on YouTube", ds.rewrite_refusal(1))
+        with mock.patch.object(ds, "list_media_folders", return_value=[{"number": 1, "location": "reviewed"}]):
+            with self.assertRaisesRegex(ValueError, "approved"):
+                web_ui.h_rewrite({}, {"project": PROJECT, "number": 1, "mode": "joke"})
+
+    def test_an_incomplete_request_is_not_sent(self):
+        with mock.patch.object(clip_ideas, "begin") as begin:
+            for body in ({"mode": "words", "words": " "}, {"mode": "video", "link": ""}, {"mode": "x"}):
+                with self.assertRaises(ValueError):
+                    web_ui.h_rewrite({}, {"project": PROJECT, "number": 1, **body})
+            begin.assert_not_called()
 
 
 class TopVideosTest(unittest.TestCase):
