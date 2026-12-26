@@ -196,7 +196,6 @@ DEFAULT_CONFIG = {
     # override -- the model-name dropdown in chat is hidden entirely
     # rather than shown-but-pointless. Off by default so the picker
     # stays available (e.g. for comparing models).
-    "lock_creative_model": False,
     # Optional, off by default. When on, every manage-table spec
     # generation (both "S" per-row AI compose and the CLI --interactive
     # path) quietly checks this project's own YouTube Analytics cache for
@@ -258,27 +257,17 @@ DEFAULT_CONFIG = {
     # reusing creative_
     # backend's value: a user may want strong-model creative writing but
     # keep vision review on cheap/free local Ollama, or vice versa -- see
-    # gemini_text.generate_vision_text.
-    "vision_backend": "ollama",
+    # gemini_text.generate_vision_text. "same": whoever writes, with the
+    # model it writes with (v1.33.0, see picture_checker).
+    "vision_backend": "same",
     # fml2v/i2v keyframe image GENERATION (not review/QC -- see
     # vision_backend for that) -- distinct from the other *_backend
     # settings above since this picks between LOCAL ComfyUI generation and
     # a REAL BILLED Gemini image call, not a free/local vs API-key text-
-    # completion choice. A pipeline-wide 2x2: first frame and middle/last
-    # are each independently local or Gemini (see generate_dream.py's
-    # generate_keyframes for the full per-combination behavior):
-    #   "all_local" (default, cheapest): unchanged from before this
-    #     setting existed -- first frame respects each Tale's OWN
-    #     first_frame_source=="online" toggle (may still be Gemini-seeded
-    #     per-Tale); middle/last always local I2I.
-    #   "all_gemini": first frame ALWAYS via Gemini (every Tale, ignoring
-    #     its own first_frame_source), middle/last always a Gemini image-
-    #     EDIT call off that first frame.
-    #   "first_local_rest_gemini": first respects the per-Tale toggle,
-    #     same as all_local; middle/last always Gemini image-edit.
-    #   "first_gemini_rest_local": first ALWAYS via Gemini (every Tale);
-    #     middle/last always local I2I, conditioned on that Gemini first
-    #     frame same as any other first-frame image.
+    # completion choice. "all_local" or "all_gemini", for every picture; one
+    # picture can be drawn by the other from its video's page. The two mixed
+    # choices of before v1.33.0 are read as "all_local", which is never
+    # billed more than they were.
     "kf_backend": "all_local",
     # No hardcoded fallback, same reasoning as creative_model -- Google
     # renames/retires text models too. None means gemini_text.py's own
@@ -327,12 +316,17 @@ def load_config():
     could point at something deleted. Only triggers before Settings has
     ever saved a real choice; silently leaves the key unset if Ollama
     itself isn't reachable (nothing sensible to default to)."""
-    config = dict(DEFAULT_CONFIG)
+    config, saved = dict(DEFAULT_CONFIG), {}
     if CONFIG_PATH.exists():
         try:
-            config.update(json.loads(CONFIG_PATH.read_text(encoding="utf-8")))
+            saved = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            config.update(saved)
         except Exception:
-            pass
+            saved = {}
+    if config.get("kf_backend") != "all_gemini":
+        config["kf_backend"] = "all_local"
+    if "vision_backend" not in saved and saved.get("vision_model"):
+        config["vision_backend"] = "ollama"     # chosen before "same" was there
     if not config.get("creative_model") or not config.get("vision_model"):
         try:
             models = list_ollama_models(config["ollama_url"])
@@ -2519,12 +2513,6 @@ def write_row_keyframes(number, workflow, fields, verbose=False, text_only=False
     present, all three prompts are needed (each individually still locked
     verbatim if the human typed it; the model only fills the rest.
 
-    Whenever this function is the one actually composing a first-frame
-    prompt (never when the human typed it verbatim), it sets
-    "first_frame_source": "online" on the spec, so Gemini draws the first
-    frame from that prompt -- fixes the species accuracy an AI-authored
-    image prompt alone can't guarantee.
-
     Only the slots whose words changed have anything done to their
     picture, see _settle_changed_prompts; keep_pictures names the slots
     whose picture the human chose to keep all the same.
@@ -2568,7 +2556,7 @@ def write_row_keyframes(number, workflow, fields, verbose=False, text_only=False
         payload = build_keyframes_request_payload(number, slots)
         if payload is None:
             raise SystemExit(f"[dream_step] #{number}: no spec exists yet.")
-        locked_fields = {"first_frame_source": "online"}
+        locked_fields = {}
         if typed:
             # Same verbatim-wins pattern as the spec row: only ask the
             # model for whichever of first/middle/last isn't already locked.
@@ -3095,7 +3083,7 @@ def get_manage_row(number):
     for slot in ("image", "first", "middle", "last"):
         path = resolve_slot_image_lenient(number, "i2v" if slot == "image" else "fml2v", slot)
         pictures[slot] = {"info": picture_info(path) if path else None,
-                          "service": picture_service(spec, "first" if slot == "image" else slot),
+                          "service": picture_service(spec),
                           "earlier": len(_earlier_files(number, slot))}
     guide_strengths = spec.get("fml2v_guide_strengths") or {}
     if not isinstance(guide_strengths, dict):
@@ -3461,10 +3449,9 @@ CHAT_BASE_TOOL_FNS = {
 
 def chat_with_agent(project_name, message, history, numbers, model, model_name=None,
                      extra_tools=None, extra_tool_fns=None):
-    """Dispatches one chat turn to the local Ollama model -- fast,
-    offline, no account/CLI dependency beyond Ollama itself, with real
-    web_search/wikipedia_search access via _ollama_tool_completion's
-    local tool-calling loop, plus CHAT_BASE_TOOLS (read/write content
+    """Dispatches one chat turn to Ollama or Gemini (model: "ollama",
+    "gemini", or "" for whoever writes, see Settings), with web_search/
+    wikipedia_search access via that service's tool-calling loop, plus CHAT_BASE_TOOLS (read/write content
     tools this function owns directly -- get_spec_content, Creative
     fields, golden rules, list_videos) merged with extra_tools/
     extra_tool_fns the CALLER supplies for anything that needs web_ui.py's
@@ -3480,8 +3467,18 @@ def chat_with_agent(project_name, message, history, numbers, model, model_name=N
     prompt = _render_creative_prompt(payload, rules_for="scripts")
     tools = CHAT_BASE_TOOLS + (extra_tools or [])
     tool_fns = {**CHAT_BASE_TOOL_FNS, **(extra_tool_fns or {})}
-    response, _history = _ollama_tool_completion(
-        prompt, model=model_name, extra_tools=tools, extra_tool_fns=tool_fns)
+    config = load_config()
+    if model not in ("ollama", "gemini"):
+        model = config.get("creative_backend", "ollama")
+    if model == "gemini":
+        import gemini_text
+        model_name = model_name or config.get("gemini_text_model") or gemini_text.MODEL
+        search_fns, search_tools = _search_tools()
+        response, _history = _log_ai_call("chat", "gemini", model_name, lambda: gemini_text.generate_json_with_tools(
+            prompt, search_tools + tools, {**search_fns, **tool_fns}, model=model_name))
+    else:
+        response, _history = _ollama_tool_completion(
+            prompt, model=model_name, extra_tools=tools, extra_tool_fns=tool_fns)
     proposals = response.get("proposals")
     return {
         "reply": response.get("reply", ""),
@@ -4152,6 +4149,16 @@ def _log_ai_call(label, backend, model, fn):
     return result
 
 
+def picture_checker(config):
+    """(service, model) that looks at pictures: its own choice in Settings,
+    or the writer and its model."""
+    service = config.get("vision_backend")
+    if service in ("ollama", "gemini"):
+        return service, config.get("vision_model" if service == "ollama" else "gemini_vision_model")
+    service = config.get("creative_backend", "ollama")
+    return service, config.get("creative_model" if service == "ollama" else "gemini_text_model")
+
+
 def _vision_query(prompt, b64_images):
     """Image-in/text-out vision query -- backend picked by config.json's
     vision_backend (2026-08-12), same "ollama" (default, local/free) /
@@ -4163,22 +4170,22 @@ def _vision_query(prompt, b64_images):
     review_image_against_description/review_keyframe_pair) never need to
     know which backend answered."""
     config = load_config()
-    backend = config.get("vision_backend", "ollama")
+    backend, model = picture_checker(config)
     if backend == "gemini":
         import gemini_text
-        return _log_ai_call("vision query", "gemini", config.get("gemini_vision_model"),
-                             lambda: gemini_text.generate_vision_text(prompt, b64_images))
+        return _log_ai_call("vision query", "gemini", model,
+                             lambda: gemini_text.generate_vision_text(prompt, b64_images, model=model))
 
     def _ollama_call():
         req = urllib.request.Request(
             f"{config['ollama_url']}/api/generate",
-            data=json.dumps({"model": config["vision_model"], "prompt": prompt, "images": b64_images,
+            data=json.dumps({"model": model, "prompt": prompt, "images": b64_images,
                               "stream": False, "think": False,
                               "options": VISION_OPTIONS}).encode("utf-8"),
             headers={"Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=120) as resp:
             return json.loads(resp.read().decode("utf-8")).get("response", "(no response)")
-    return _log_ai_call("vision query", "ollama", config.get("vision_model"), _ollama_call)
+    return _log_ai_call("vision query", "ollama", model, _ollama_call)
 
 
 # num_ctx was 49152 -- measured (2026-08-18) against a real feedback-
@@ -4330,6 +4337,13 @@ def tool_completion(prompt, retries=3, model=None):
                          lambda: _ollama_tool_completion(prompt, retries=retries, model=resolved_model))
 
 
+def _search_tools():
+    """The web searches every tool-calling model gets: (functions, their descriptions)."""
+    import web_search_mcp
+    return ({"web_search": web_search_mcp.web_search, "wikipedia_search": web_search_mcp.wikipedia_search},
+            _OLLAMA_SEARCH_TOOLS)
+
+
 def _ollama_tool_completion(prompt, retries=3, max_tool_rounds=4, model=None,
                              extra_tools=None, extra_tool_fns=None):
     """Local tool-calling loop against Ollama's OWN /api/chat 'tools'
@@ -4354,10 +4368,9 @@ def _ollama_tool_completion(prompt, retries=3, max_tool_rounds=4, model=None,
     (tool_completion, for concept generation) would silently inherit
     whatever gets added there too. Scoping per-call keeps each caller's
     tool set exactly as narrow as that caller actually needs."""
-    import web_search_mcp
-    tool_fns = {"web_search": web_search_mcp.web_search, "wikipedia_search": web_search_mcp.wikipedia_search}
-    tool_fns.update(extra_tool_fns or {})
-    tools = _OLLAMA_SEARCH_TOOLS + (extra_tools or [])
+    search_fns, search_tools = _search_tools()
+    tool_fns = {**search_fns, **(extra_tool_fns or {})}
+    tools = search_tools + (extra_tools or [])
     config = load_config()
     history = []
     # Not every model Settings lets you pick actually supports Ollama's
@@ -4688,20 +4701,17 @@ def note_picture(path, note):
     _write_picture_info(path, {**picture_info(path), "note": note[:600]})
 
 
-def gemini_wanted(spec, role):
-    """Whether Gemini was asked for to draw this Tale's frame: in Settings,
-    or for this Tale's first frame alone (first_frame_source)."""
-    backend = load_config().get("kf_backend", "all_local")
-    if role == "first":
-        return backend in ("all_gemini", "first_gemini_rest_local") or spec.get("first_frame_source") == "online"
-    return backend in ("all_gemini", "first_local_rest_gemini")
+def gemini_wanted(spec):
+    """Whether Gemini was asked to draw: for this one picture (draw_with, on
+    the copy Generate now passes along, never saved), or in Settings."""
+    return (spec.get("draw_with") or load_config().get("kf_backend")) in ("gemini", "all_gemini")
 
 
-def picture_service(spec, role):
-    """Who draws this frame, "gemini" or "local". The only place that
+def picture_service(spec):
+    """Who draws this video's pictures, "gemini" or "local". The only place that
     decides it, so what Manage says is what a render and Generate now do."""
     import gemini_image
-    return "gemini" if gemini_wanted(spec, role) and gemini_image.is_enabled() else "local"
+    return "gemini" if gemini_wanted(spec) and gemini_image.is_enabled() else "local"
 
 
 def _earlier_dir(number, slot):
@@ -5023,14 +5033,13 @@ def keyframe_base_path(number, workflow, slot, base=None):
     return path
 
 
-def generate_keyframe_image_to_slot(number, workflow, slot, prompt_text, base=None):
+def generate_keyframe_image_to_slot(number, workflow, slot, prompt_text, base=None, draw_with=None):
     """Manage's "Generate now" for one keyframe slot: one new picture from
     the slot's prompt, which REPLACES the slot's picture (replace_slot_image
     -- what is visible is what the next render uses). Local-vs-Gemini for
     this slot follows picture_service, the same decision a real render
-    makes (see generate_dream.generate_one_keyframe_candidate) -- never a
-    per-click override, so this can't drift from what Render/
-    Rework would actually produce for this role.
+    makes (see generate_dream.generate_one_keyframe_candidate), unless
+    draw_with ("gemini" or "local") says otherwise for this one picture.
 
     The picture it is drawn from: keyframe_base_path (the "Start from"
     choice under the picture)."""
@@ -5040,6 +5049,12 @@ def generate_keyframe_image_to_slot(number, workflow, slot, prompt_text, base=No
 
     spec_path = DATA_DIR / f"spec_{number:03d}.json"
     spec = json.loads(spec_path.read_text(encoding="utf-8")) if spec_path.exists() else {"number": number}
+    if draw_with:
+        if draw_with not in ("gemini", "local"):
+            raise ValueError(f"unknown picture service {draw_with!r}")
+        spec["draw_with"] = draw_with
+        if draw_with == "gemini" and picture_service(spec) != "gemini":
+            raise SystemExit("[dream_step] Gemini is switched off or has no key. See Settings.")
 
     tmp_path = DATA_DIR / f"_kf_tmp_{number}_{slot}.png"
     try:

@@ -1089,7 +1089,7 @@ def h_chat(qs, body):
         raise ValueError("message is required")
     history = body.get("history") or []
     numbers_context = body.get("numbers") or ""
-    model = "ollama"
+    model = body.get("model") or ""        # "": whoever writes, see Settings
     model_name = (body.get("model_name") or "").strip() or None
 
     # Destructive/expensive tools live here, not in dream_step.py's own
@@ -1632,7 +1632,14 @@ def _workflows_for_page():
     """The workflows to choose from, and the one a new video starts with."""
     return {"workflows": ds.workflow_choices(), "default_workflow_id": ds.project_default_choice()["id"],
             "duration_s": ds.project_render_settings()[2], "workflow_settings": ds.project_workflow_settings(),
-            "script_formats": _script_formats(), "script_format": ds.project_script_format()}
+            "script_formats": _script_formats(), "script_format": ds.project_script_format(),
+            "draw_with": _draw_with()}
+
+
+def _draw_with():
+    """Who draws pictures unless told otherwise, and who else could."""
+    import gemini_image
+    return {"default": ds.picture_service({}), "choices": ["local"] + (["gemini"] if gemini_image.is_enabled() else [])}
 
 
 def h_manage_rows(qs, body):
@@ -1910,7 +1917,7 @@ def h_manage_generate_keyframe_image(qs, body):
     if not prompt_text:
         raise ValueError(f"no prompt text given for slot {slot!r} -- type one in first.")
     return ds.generate_keyframe_image_to_slot(number, workflow, slot, prompt_text,
-                                              base=(body.get("base") or None))
+                                              base=(body.get("base") or None), draw_with=body.get("draw_with") or None)
 
 
 def h_draft_keyframe_prompts(qs, body):
@@ -3567,7 +3574,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.32.0</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.33.0</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
@@ -3755,19 +3762,11 @@ function updateGeminiOptionsVisibility() {
   });
   const kfSel = document.getElementById('cfg-kf-backend');
   if (kfSel) {
-    ['all_gemini', 'first_local_rest_gemini', 'first_gemini_rest_local'].forEach(v => {
-      const opt = kfSel.querySelector(`option[value="${v}"]`);
-      if (opt) opt.style.display = authed ? '' : 'none';
-    });
-    if (!authed && kfSel.value !== 'all_local') kfSel.value = 'all_local';
+    kfSel.querySelector('option[value="all_gemini"]').style.display = authed ? '' : 'none';
+    if (!authed) kfSel.value = 'all_local';
   }
-  // Gemini image model only makes sense if kf_backend actually USES
-  // Gemini for at least one frame -- showing it whenever a Gemini key is
-  // merely authenticated, regardless of the selected backend, would keep
-  // it visible even with "All local" picked, where it's entirely
-  // irrelevant since no frame ever goes through Gemini in that mode.
   const kfModelWrap = document.getElementById('kf-gemini-model-wrap');
-  if (kfModelWrap) kfModelWrap.style.display = (authed && kfSel && kfSel.value !== 'all_local') ? '' : 'none';
+  if (kfModelWrap) kfModelWrap.style.display = kfSel && kfSel.value === 'all_gemini' ? '' : 'none';
   // Re-sync each section's own ollama/gemini sub-panel visibility now
   // that a "gemini" selection may have just been force-reset to ollama
   // above.
@@ -4037,8 +4036,6 @@ function updateVisionBackendUI() {
     const el = document.getElementById(`vision-backend-${b}`);
     if (el) el.style.display = (b === backend) ? '' : 'none';
   });
-  const note = document.getElementById('vision-backend-gemini-note');
-  if (note) note.style.display = (backend === 'gemini') ? '' : 'none';
 }
 
 // ONE button in the Gemini section populates every Gemini model dropdown
@@ -4692,17 +4689,14 @@ const ST_TIPS = {
   gemini: "Google's online AI, billed per call. Off: nothing goes to Gemini and the key stays saved.",
   limit: 'Stops Gemini pictures for the rest of the month at this number. Pictures are then drawn locally.',
   youtube: 'The file from Google that lets this tool upload. Each project then signs in to its own channel on Publish.',
-  writing: 'Writes ideas, titles, scripts and prompts, and researches new ideas.',
-  lock: 'Chat always uses this model, and its model picker is hidden.',
+  writing: 'Writes ideas, titles, scripts and prompts, and answers in Chat. Chat can use another model there.',
   trend: "Ideas and scripts borrow style from the channel's best titles and tags. The idea itself stays as it is.",
   excerpts: "Also reads those videos' scripts, when they're still on disk.",
-  vision: "Looks at each Tale's pictures before its video is rendered.",
-  pictures: "Where each Tale's pictures are drawn. Gemini is billed per picture. A Tale set to Online photo uses Gemini anyway.",
+  vision: "Looks at each video's pictures before it is rendered.",
+  pictures: "Draws the pictures a video starts from. One picture can be drawn by the other: pick it next to Generate now.",
 };
 const ST_THEMES = [['ocean', 'Ocean', '#2f6db5'], ['forest', 'Forest', '#2f9e59'], ['sunset', 'Sunset', '#e2703a'],
                    ['grape', 'Grape', '#8a4fe2'], ['rose', 'Rose', '#e2437a'], ['slate', 'Slate', '#546e7a']];
-const ST_KF_SHORT = { all_local: 'All local', all_gemini: 'All by Gemini',
-                      first_local_rest_gemini: 'First local, the rest by Gemini', first_gemini_rest_local: 'First by Gemini, the rest local' };
 const ST_NAMES = { comfyui: 'ComfyUI', ollama: 'Ollama', gemini: 'Gemini', youtube: 'YouTube app file' };
 
 function stQ(key, label) {
@@ -4720,10 +4714,10 @@ function stSwitch(id, label, checked, onchange, tip, extra = '') {
 // the value the checks and autosave already read, and stSyncSegments keeps
 // the buttons in step with it, including a Gemini choice hidden until a
 // key works.
-function stSeg(selectId, labelId) {
+const ST_SERVICES = { ollama: 'Ollama · free', gemini: 'Gemini · billed', all_local: 'ComfyUI · free', all_gemini: 'Gemini · billed', same: 'Same as writing' };
+function stSeg(selectId, labelId, values = ['ollama', 'gemini']) {
   return `<div class="st-seg" role="group" aria-labelledby="${labelId}" data-st-seg="${selectId}">
-    <button type="button" data-st-val="ollama" aria-pressed="false">Ollama · free</button>
-    <button type="button" data-st-val="gemini" aria-pressed="false">Gemini · billed</button></div>`;
+    ${values.map(v => `<button type="button" data-st-val="${v}" aria-pressed="false">${ST_SERVICES[v]}</button>`).join('')}</div>`;
 }
 function stRow(key, name, body, dot) {
   return `<details class="st-row${dot ? ' st-has-dot' : ''}" id="st-row-${key}" data-st-row="${key}">
@@ -4739,11 +4733,8 @@ function stHelpLink(anchor, text) {
 function settingsFormHtml(config) {
   const modelOption = (id, current, cfgKey) =>
     `<select id="${id}"${cfgKey ? ` onchange="autoSaveField(this,'${cfgKey}')"` : ''}>${current ? `<option value="${esc(current)}" selected>${esc(current)}</option>` : '<option value="">(none set)</option>'}</select>`;
-  const backendSelect = (id, value, onchange) => `<select id="${id}" hidden onchange="${onchange}">
-      <option value="ollama" ${value !== 'gemini' ? 'selected' : ''}>Ollama</option>
-      <option value="gemini" ${value === 'gemini' ? 'selected' : ''}>Gemini</option></select>`;
-  const kf = ['all_gemini', 'first_local_rest_gemini', 'first_gemini_rest_local'].includes(config.kf_backend) ? config.kf_backend : 'all_local';
-  const kfOption = (v, label) => `<option value="${v}" ${kf === v ? 'selected' : ''}>${label}</option>`;
+  const backendSelect = (id, value, onchange, options = [['ollama', 'Ollama'], ['gemini', 'Gemini']]) => `<select id="${id}" hidden onchange="${onchange}">
+      ${options.map(([v, label], i) => `<option value="${v}" ${v === value || (!i && !options.some(o => o[0] === value)) ? 'selected' : ''}>${label}</option>`).join('')}</select>`;
   const theme = localStorage.getItem('theme') || 'ocean';
   const button = (label, onclick, extra = '') => `<button type="button" onclick="${onclick}"${extra}>${label}</button>`;
   return `
@@ -4802,38 +4793,33 @@ function settingsFormHtml(config) {
     </section>
 
     <section class="cp-card st-group" aria-labelledby="st-g-ai">
-      <h3 class="cp-h" id="st-g-ai">AI</h3>
-      ${stRow('writing', 'Writing', `
-        <div class="cp-label-row"><span class="cp-label" id="st-l-writing">Written by</span>${stQ('writing', 'Writing')}</div>${stTip('writing')}
+      <h3 class="cp-h" id="st-g-ai">AI services</h3>
+      ${stRow('writing', 'Write with', `
+        <div class="cp-label-row"><span class="cp-label" id="st-l-writing">Written by</span>${stQ('writing', 'Write with')}</div>${stTip('writing')}
         ${backendSelect('cfg-creative-backend', config.creative_backend, "updateCreativeBackendUI(); autoSaveField(this,'creative_backend')")}
         ${stSeg('cfg-creative-backend', 'st-l-writing')}
         <div id="creative-backend-ollama" class="cp-field"><label class="cp-label" for="cfg-creative-model">Model</label>${modelOption('cfg-creative-model', config.creative_model, 'creative_model')}</div>
         <div id="creative-backend-gemini" class="cp-field" style="display:none"><label class="cp-label" for="cfg-gemini-text-model">Model</label>${modelOption('cfg-gemini-text-model', config.gemini_text_model, 'gemini_text_model')}</div>
-        ${stSwitch('cfg-lock-creative-model', 'Chat uses this model', config.lock_creative_model, "autoSaveField(this,'lock_creative_model','checkbox')", 'lock')}
-        ${stSwitch('cfg-spec-trend-mode', 'Learn from top videos', config.spec_trend_mode_enabled, "autoSaveField(this,'spec_trend_mode_enabled','checkbox'); updateSpecTrendUI();", 'trend')}
-        <div id="cfg-spec-trend-excerpts-row" class="st-sub"${config.spec_trend_mode_enabled ? '' : ' style="display:none"'}>
-          ${stSwitch('cfg-spec-trend-excerpts', 'Include their scripts', config.spec_trend_include_script_excerpts, "autoSaveField(this,'spec_trend_include_script_excerpts','checkbox')", 'excerpts')}</div>`)}
-      ${stRow('vision', 'Picture check', `
-        <div class="cp-label-row"><span class="cp-label" id="st-l-vision">Checked by</span>${stQ('vision', 'Picture check')}</div>${stTip('vision')}
-        ${backendSelect('cfg-vision-backend', config.vision_backend, "updateVisionBackendUI(); autoSaveField(this,'vision_backend')")}
-        ${stSeg('cfg-vision-backend', 'st-l-vision')}
+        <div class="cp-label-row"><span class="cp-label" id="st-l-vision">Pictures checked by</span>${stQ('vision', 'Pictures checked by')}</div>${stTip('vision')}
+        ${backendSelect('cfg-vision-backend', config.vision_backend, "updateVisionBackendUI(); autoSaveField(this,'vision_backend')", [['same', 'Same'], ['ollama', 'Ollama'], ['gemini', 'Gemini']])}
+        ${stSeg('cfg-vision-backend', 'st-l-vision', ['same', 'ollama', 'gemini'])}
         <div id="vision-backend-ollama" class="cp-field"><label class="cp-label" for="cfg-vision-model">Model</label>${modelOption('cfg-vision-model', config.vision_model, 'vision_model')}</div>
         <div id="vision-backend-gemini" class="cp-field" style="display:none"><label class="cp-label" for="cfg-gemini-vision-model">Model</label>${modelOption('cfg-gemini-vision-model', config.gemini_vision_model, 'gemini_vision_model')}</div>
-        <p id="vision-backend-gemini-note" class="cp-help" style="display:none">Pick a model that can see pictures.</p>`)}
-      ${stRow('pictures', 'Pictures', `
-        ${stLabel('cfg-kf-backend', 'Drawn by', 'pictures')}
-        <select id="cfg-kf-backend" onchange="autoSaveField(this,'kf_backend'); updateGeminiOptionsVisibility();">
-          ${kfOption('all_local', 'All local · free')}${kfOption('all_gemini', 'All by Gemini · billed per picture')}
-          ${kfOption('first_local_rest_gemini', 'First local, the rest by Gemini')}${kfOption('first_gemini_rest_local', 'First by Gemini, the rest local')}
-        </select>
-        <div id="kf-gemini-model-wrap" class="cp-field" style="display:none"><label class="cp-label" for="cfg-gemini-model">Gemini model</label>${modelOption('cfg-gemini-model', config.gemini_model, 'gemini_model')}</div>
-        <p class="cp-help" id="st-kf-needs-key" hidden>Gemini choices show once a Gemini key works.</p>`)}
+        <p class="cp-help">Pick a model that can see pictures.</p>
+        ${stSwitch('cfg-spec-trend-mode', 'Learn from top videos', config.spec_trend_mode_enabled, "autoSaveField(this,'spec_trend_mode_enabled','checkbox'); updateSpecTrendUI();", 'trend')}
+        <div id="cfg-spec-trend-excerpts-row" class="st-sub"${config.spec_trend_mode_enabled ? '' : ' style="display:none"'}>
+          ${stSwitch('cfg-spec-trend-excerpts', 'Include their scripts', config.spec_trend_include_script_excerpts, "autoSaveField(this,'spec_trend_include_script_excerpts','checkbox')", 'excerpts')}</div>`, true)}
+      ${stRow('pictures', 'Draw with', `
+        <div class="cp-label-row"><span class="cp-label" id="st-l-pictures">Drawn by</span>${stQ('pictures', 'Draw with')}</div>${stTip('pictures')}
+        ${backendSelect('cfg-kf-backend', config.kf_backend, "updateGeminiOptionsVisibility(); autoSaveField(this,'kf_backend')", [['all_local', 'ComfyUI'], ['all_gemini', 'Gemini']])}
+        ${stSeg('cfg-kf-backend', 'st-l-pictures', ['all_local', 'all_gemini'])}
+        <div id="kf-gemini-model-wrap" class="cp-field" style="display:none"><label class="cp-label" for="cfg-gemini-model">Model</label>${modelOption('cfg-gemini-model', config.gemini_model, 'gemini_model')}</div>`, true)}
+      ${stRow('workflows', 'Render with', `
+        <div id="workflow-files-section">loading...</div>`, true)}
     </section>
 
     <section class="cp-card st-group" aria-labelledby="st-g-vid">
       <h3 class="cp-h" id="st-g-vid">Videos</h3>
-      ${stRow('workflows', 'Video workflows', `
-        <div id="workflow-files-section">loading...</div>`)}
       ${stRow('reserve', 'Previous renders kept', `
         <div class="st-inline-num"><input id="cfg-reserve-limit" type="number" min="0" max="20" aria-label="Previous renders kept per video" value="${esc(config.reserve_limit)}" onchange="autoSaveField(this,'reserve_limit','int')"><span>per video</span></div>
         <p class="cp-help">A re-render keeps the old video, so you can go back to it. 0 keeps none.</p>`)}
@@ -4931,8 +4917,7 @@ function stSyncSegments() {
       const opt = sel.querySelector(`option[value="${b.dataset.stVal}"]`);
       const off = !opt || opt.style.display === 'none';
       if (b.disabled !== off) b.disabled = off;
-      const label = b.dataset.stVal === 'gemini' ? (off ? 'Gemini · add a key' : 'Gemini · billed') : 'Ollama · free';
-      stSetText(b, label);
+      stSetText(b, off ? 'Gemini · add a key' : ST_SERVICES[b.dataset.stVal]);
       const pressed = String(sel.value === b.dataset.stVal);
       if (b.getAttribute('aria-pressed') !== pressed) b.setAttribute('aria-pressed', pressed);
     });
@@ -4987,14 +4972,21 @@ function stSync() {
     const sel = document.getElementById(backendId);
     return sel && sel.value === 'gemini' ? `Gemini · ${stSelectedText(geminiModel)}` : `Ollama · ${stSelectedText(ollamaModel)}`;
   };
-  stSetText('st-sum-writing', backendLine('cfg-creative-backend', 'cfg-creative-model', 'cfg-gemini-text-model'));
-  stSetText('st-sum-vision', backendLine('cfg-vision-backend', 'cfg-vision-model', 'cfg-gemini-vision-model'));
-  const kf = document.getElementById('cfg-kf-backend');
-  stSetText('st-sum-pictures', ST_KF_SHORT[kf && kf.value] || 'All local');
-  const needsKey = document.getElementById('st-kf-needs-key');
-  if (needsKey && needsKey.hidden !== !!state.geminiEnabled) needsKey.hidden = !!state.geminiEnabled;
+  // Each service row: who does it, and whether that one works (the state of
+  // its connection above).
+  const service = (key, connection, summary) => {
+    const c = rows[connection], row = document.getElementById(`st-row-${key}`), works = c.state === 'ok' || c.state === 'checking';
+    const st = c.state === 'warn' ? 'bad' : c.state;
+    if (row && row.dataset.state !== st) row.dataset.state = st;
+    stSetText(`st-sum-${key}`, works ? summary : `${ST_NAMES[connection]} doesn't work: see Connections`);
+  };
+  const value = id => (document.getElementById(id) || {}).value;
+  service('writing', value('cfg-creative-backend') === 'gemini' ? 'gemini' : 'ollama',
+    backendLine('cfg-creative-backend', 'cfg-creative-model', 'cfg-gemini-text-model'));
+  const drawsGemini = value('cfg-kf-backend') === 'all_gemini';
+  service('pictures', drawsGemini ? 'gemini' : 'comfyui', drawsGemini ? `Gemini · ${stSelectedText('cfg-gemini-model')}` : 'ComfyUI');
   const wfDefault = workflowFilesData && workflowFilesData.workflows.find(w => w.id === workflowFilesData.default);
-  stSetText('st-sum-workflows', wfDefault ? wfName(wfDefault) : 'Checking...');
+  service('workflows', 'comfyui', wfDefault ? `ComfyUI · ${wfName(wfDefault)}` : 'Checking...');
   const reserve = parseInt((document.getElementById('cfg-reserve-limit') || {}).value, 10) || 0;
   stSetText('st-sum-reserve', reserve ? `${reserve} per video` : 'None, turned off');
   stSetText('st-sum-gpu', `Up to ${(document.getElementById('cfg-stop-timeout') || {}).value || 0} seconds`);
@@ -6572,15 +6564,10 @@ if (state.chatHistory === undefined) state.chatHistory = [];
 async function renderChatCard() {
   const el = document.getElementById('chat-card');
   if (!el) return;
-  state.chatModelLocked = false;
-  try {
-    const config = await api('GET', '/api/config');
-    state.chatModelLocked = !!config.lock_creative_model;
-  } catch (e) { /* default to unlocked if config can't be read */ }
   el.innerHTML = `
     <h3>Chat</h3>
     <div class="mb-4 row">
-      <select id="chat-model-name" class="w-auto"></select>
+      <select id="chat-model-name" class="w-auto" aria-label="Chat with" onchange="state.chatPick = this.value"></select>
     </div>
     <div id="chat-log" class="chat-log"></div>
     <div class="mt-4 items-start row">
@@ -6591,30 +6578,23 @@ async function renderChatCard() {
   onChatBackendChange();
 }
 
+// Starts with whoever writes (Settings, Write with). Another one holds
+// while the page is open.
 async function onChatBackendChange() {
   const sel = document.getElementById('chat-model-name');
-  if (state.chatModelLocked) {
-    // Locked to one model (Settings) -- no picker to show, hide the
-    // select entirely rather than show a single, unchangeable option.
-    sel.style.display = 'none';
-    try {
-      const config = await api('GET', '/api/config');
-      sel.innerHTML = `<option value="${esc(config.creative_model)}" selected>${esc(config.creative_model)}</option>`;
-    } catch (e) {
-      sel.innerHTML = '<option value="">(could not load model)</option>';
-    }
-    return;
-  }
-  sel.style.display = '';
-  sel.innerHTML = '<option value="">loading models...</option>';
+  sel.innerHTML = '<option value="">Loading models...</option>';
   try {
-    const config = await api('GET', '/api/config');
+    const [config, key] = await Promise.all([api('GET', '/api/config'), api('GET', '/api/gemini/key-status').catch(() => ({}))]);
     const data = await api('GET', `/api/config/ollama-models?url=${encodeURIComponent(config.ollama_url)}`);
-    const models = (data.ok && data.models.length) ? data.models : [config.creative_model];
-    const match = findModelMatch(models, config.creative_model);
-    sel.innerHTML = models.map(m => `<option value="${esc(m)}" ${m === match ? 'selected' : ''}>${esc(m)}</option>`).join('');
+    const local = data.ok && data.models.length ? data.models : [config.creative_model].filter(Boolean);
+    const gemini = key.present && key.enabled ? [config.gemini_text_model || ''] : [];
+    const options = [...gemini.map(m => [`gemini:${m}`, `Gemini (billed)${m ? ` · ${m}` : ''}`]), ...local.map(m => [`ollama:${m}`, `Ollama · ${m}`])];
+    const wanted = state.chatPick || (config.creative_backend === 'gemini' && gemini.length ? options[0][0]
+      : `ollama:${findModelMatch(local, config.creative_model) || local[0] || ''}`);
+    sel.innerHTML = options.map(([v, label]) => `<option value="${esc(v)}"${v === wanted ? ' selected' : ''}>${esc(label)}</option>`).join('')
+      || '<option value="">No AI set up</option>';
   } catch (e) {
-    sel.innerHTML = '<option value="">(could not load models)</option>';
+    sel.innerHTML = '<option value="">Could not load models</option>';
   }
 }
 
@@ -6680,8 +6660,8 @@ async function sendChatMessage() {
   const input = document.getElementById('chat-input');
   const text = input.value.trim();
   if (!text) return;
-  const model = 'ollama';
-  const modelName = document.getElementById('chat-model-name').value;
+  const picked = document.getElementById('chat-model-name').value, at = picked.indexOf(':');
+  const model = picked.slice(0, Math.max(at, 0)), modelName = picked.slice(at + 1);
   const historyForRequest = state.chatHistory.map(m => ({ role: m.role, text: m.text }));
   state.chatHistory.push({ role: 'user', text });
   input.value = '';
@@ -10431,6 +10411,7 @@ function takeWorkflows(data) {
   state.projectWorkflowSettings = data.workflow_settings;
   state.scriptFormats = data.script_formats || [];
   state.projectScriptFormat = data.script_format;
+  state.drawWith = data.draw_with;
   return data;
 }
 // A row read again after a save replaces the old one in the list too, or a
@@ -10655,6 +10636,19 @@ function manageSlotsHtml(row, wf) {
   return taleFieldHelpHtml('workflow') + tabs + (locked ? '<p class="mf-wf-none muted">Uploaded: the workflow is fixed.</p>' : '') + body + videoSettingsHtml(row, wf);
 }
 
+// Draw with: another service for the pictures drawn from here, until they are
+// drawn. Only where there is a choice; what is set in Settings stays.
+function drawWithHtml(number) {
+  const d = state.drawWith || {}, pick = drawWithOf(number);
+  if (!(d.choices || []).includes('gemini')) return '';
+  return `<label class="mf-draw-with"><span>Draw with</span><select onchange="state.drawPick = { number: ${number}, by: this.value }">
+    ${d.choices.map(c => `<option value="${c}"${c === pick ? ' selected' : ''}>${c === 'gemini' ? 'Gemini (billed)' : 'ComfyUI'}${c === d.default ? ', the default' : ''}</option>`).join('')}</select></label>`;
+}
+function drawWithOf(number) {
+  const pick = state.drawPick, d = state.drawWith || {};
+  return pick && pick.number === number && (d.choices || []).includes(pick.by) ? pick.by : d.default || 'local';
+}
+
 function manageSlotsInnerHtml(row, wf) {
   const type = wf.type;
   if (type === 't2v') return '<span class="muted">n/a</span>';
@@ -10677,7 +10671,7 @@ function manageSlotsInnerHtml(row, wf) {
   const guideStrengths = row.guide_strengths || {};
   // One "Generate now" below all three pictures, for whichever of F/M/L
   // are ticked under their pictures -- see generateTickedKeyframes.
-  const generateBtn = `<button type="button" class="text-xs w-full mt-3 mf-generate-ticked-btn"
+  const generateBtn = `${drawWithHtml(row.number)}<button type="button" class="text-xs w-full mt-3 mf-generate-ticked-btn"
        onclick="generateTickedKeyframes(${row.number})"
        title="Writes the prompts and draws the frames you switched on, F first. Asks before it starts.">
        Generate now
@@ -10871,6 +10865,7 @@ function manageSlotHtml(number, workflow, slot, hasImage, promptValue, promptFie
         ${refNote}
         ${prompt}
         ${weight}
+        ${fml ? '' : drawWithHtml(number)}
         <div class="mf-ctl-row">${file}${generateNew}</div>
       </div>
     </div>`;
@@ -11128,10 +11123,8 @@ async function renameSlotImage(number, workflow, fromSlot, toSlot) {
   } catch (e) { alert(e.message); }
 }
 
-// Renders directly from the slot's own keyframe prompt via whichever backend Settings' kf_backend
-// says for this role (local ComfyUI or Gemini image-edit) -- never a
-// per-click override, so it can't drift from what an actual render would
-// do. Always the LIVE (possibly unsaved) textarea value. The result
+// Draws from the slot's own prompt with the service picked in Draw with
+// (Settings' own unless changed there). Always the LIVE (possibly unsaved) textarea value. The result
 // replaces the slot's picture. i2v's single slot only -- fml2v rows use
 // generateTickedKeyframes.
 async function generateSlotKeyframeImage(number, slot, type) {
@@ -11142,25 +11135,26 @@ async function generateSlotKeyframeImage(number, slot, type) {
     alert('Type a prompt for the picture first, or switch on Write prompt.'); return;
   }
   const row = (state.manageRows || []).find(r => r.number === number);
-  const base = slotBaseFor(number, row, slot);
+  const base = slotBaseFor(number, row, slot), by = drawWithOf(number);
   if (write || slotHasPicture(row, slot)) {
     const ok = await confirmModal(
       (write ? 'The AI writes the prompt from the script first. Save keeps it.\n\n' : '') +
-      `This will generate a new picture for #${number}, using ${keyframeServiceText(row, [slot])}, ` +
+      `This will generate a new picture for #${number}, using ${drawServiceText(by)}, ` +
       `from ${base === 'own' ? 'this picture' : 'the prompt only'}. ` +
       (slotHasPicture(row, slot) ? 'The current one is kept as a previous image. ' : '') + 'Continue?');
     if (!ok) return;
   }
   const btn = tr.querySelector(`.mf-slot[data-slot="${slot}"] .mf-generate-keyframe-btn`);
-  if (!await comfyuiReadyFor(row, [slot], btn)) return;
+  if (!await comfyuiReadyFor(by, btn)) return;
   if (btn) { btn.disabled = true; btn.textContent = write ? 'Writing the prompt...' : 'Generating...'; }
   try {
     if (write && !await writeSlotPrompts(number, [slot])) return;
     if (btn) btn.textContent = 'Generating...';
     const promptText = tr.querySelector(`.mf-slot[data-slot="${slot}"] .mf-slot-prompt`).value.trim();
     await api('POST', '/api/manage/generate-keyframe-image', {
-      project: state.project, number, type, slot, prompt_text: promptText, base,
+      project: state.project, number, type, slot, prompt_text: promptText, base, draw_with: by,
     });
+    state.drawPick = null;
     const data = takeWorkflows(await api('GET', `/api/manage-rows?project=${encodeURIComponent(state.project)}&numbers=${number}`));
     keepFreshRow(data.rows[0]);
     renderManageRowSlots(number);
@@ -11198,22 +11192,12 @@ function slotHasPicture(row, slot) {
   return slot === 'image' ? !!(row.image_status || {}).single : !!(row.slot_has_image || {})[slot];
 }
 
-// Which service draws each of these frames: the server's own decision
-// (ds.picture_service), said up front because Gemini is billed per picture.
-function drawnByGemini(row, slot) { return (((row || {}).pictures || {})[slot] || {}).service === 'gemini'; }
-function keyframeServiceText(row, slots) {
-  const letters = list => list.map(s => SLOT_LETTER[s]).join(', ');
-  const gemini = slots.filter(s => drawnByGemini(row, s));
-  const local = slots.filter(s => !drawnByGemini(row, s));
-  if (!gemini.length) return 'ComfyUI';
-  if (!local.length) return 'Gemini (billed per picture)';
-  return `Gemini (billed) for ${letters(gemini)} and ComfyUI for ${letters(local)}`;
-}
+// Said up front, because Gemini is billed per picture.
+function drawServiceText(by) { return by === 'gemini' ? 'Gemini (billed per picture)' : 'ComfyUI'; }
 
 // Drawing with ComfyUI only makes sense when it answers.
-async function comfyuiReadyFor(row, slots, btn) {
-  return slots.every(s => drawnByGemini(row, s)) ||
-    await comfyuiReady('Drawing waits 20 seconds for it, then gives up.', btn);
+async function comfyuiReadyFor(by, btn) {
+  return by === 'gemini' || await comfyuiReady('Drawing waits 20 seconds for it, then gives up.', btn);
 }
 
 // "Generate now" (2026-12-18, the human's design): tick F, M and/or L
@@ -11239,7 +11223,7 @@ async function generateTickedKeyframes(number) {
       'Close this, then switch on Draw for F as well, or draw F on its own first.');
     return;
   }
-  const lines = [];
+  const lines = [], by = drawWithOf(number);
   const slots = FML2V_SLOTS.filter(s => ticked.has(s));
   const promptOf = slot => {
     const textarea = tr.querySelector(`.mf-slot[data-slot="${slot}"] .mf-slot-prompt`);
@@ -11262,7 +11246,7 @@ async function generateTickedKeyframes(number) {
   }
   if (slots.length) {
     lines.push(`${toWrite.length ? 'Then you' : 'You'} will generate ${slots.length > 1 ? 'frames' : 'frame'} ${letters(slots)}, ` +
-      `using ${keyframeServiceText(row, slots)}: ${slots.map(s => `${SLOT_LETTER[s]} from ${fromText(s)}`).join(', ')}.`);
+      `using ${drawServiceText(by)}: ${slots.map(s => `${SLOT_LETTER[s]} from ${fromText(s)}`).join(', ')}.`);
   }
   const overwritten = slots.filter(s => slotHasPicture(row, s));
   if (overwritten.length) {
@@ -11271,7 +11255,7 @@ async function generateTickedKeyframes(number) {
   }
   lines.push('Click Proceed, or Cancel to go back.');
   if (!(await confirmModal(lines.join('\n\n'), 'Proceed'))) return;
-  if (slots.length && !await comfyuiReadyFor(row, slots, tr.querySelector('.mf-generate-ticked-btn'))) return;
+  if (slots.length && !await comfyuiReadyFor(by, tr.querySelector('.mf-generate-ticked-btn'))) return;
   if (toWrite.length) {
     const btn = tr.querySelector('.mf-generate-ticked-btn');
     if (btn) { btn.disabled = true; btn.textContent = `Writing ${toWrite.length > 1 ? 'prompts' : 'the prompt'} for ${letters(toWrite)}...`; }
@@ -11295,7 +11279,7 @@ async function generateTickedKeyframes(number) {
     for (let i = 0; i < slots.length; i++) {
       showProgress(`Generating ${SLOT_LETTER[slots[i]]} (${i + 1} of ${slots.length})...`);
       await api('POST', '/api/manage/generate-keyframe-image', {
-        project: state.project, number, type: 'fml', slot: slots[i], prompt_text: prompts[slots[i]], base: bases[slots[i]],
+        project: state.project, number, type: 'fml', slot: slots[i], prompt_text: prompts[slots[i]], base: bases[slots[i]], draw_with: by,
       });
       done.push(slots[i]);
       await refreshManageRow(number);
@@ -11305,6 +11289,7 @@ async function generateTickedKeyframes(number) {
         if (tick) tick.checked = true;
       });
     }
+    state.drawPick = null;
     if (results) results.innerHTML = `<pre>#${number}: generated ${letters(done)} -- the next render uses them.</pre>`;
   } catch (e) {
     alert(`#${number}: generating ${SLOT_LETTER[slots[done.length]]} failed` +
@@ -12123,7 +12108,7 @@ function picturesDrawnFirst(rows, keep) {
     const missing = slots.filter(s => going.includes(s) || !slotHasPicture(row, s));
     if (!missing.length) return '';
     return `#${row.number} gets ${missing.length === 1 ? `a new ${SLOT_NAME[missing[0]]}` : `new pictures (${missing.map(s => SLOT_LETTER[s]).join(', ')})`} first, ` +
-      `drawn with ${keyframeServiceText(row, missing)}.`;
+      `drawn with ${drawServiceText((state.drawWith || {}).default)}.`;
   }).filter(Boolean).join('\n');
 }
 

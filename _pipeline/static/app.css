@@ -922,6 +922,8 @@ button.badge { border: none; min-height: 0; line-height: inherit; cursor: pointe
 .mf-chip:has(> input:focus-visible), .mf-file-btn:has(> input:focus-visible) { box-shadow: 0 0 0 3px var(--accent-soft); border-color: var(--accent); }
 .mf-ctl textarea.mf-slot-prompt { height: 3.4rem; min-height: 3.4rem; font-size: 13px; line-height: 1.4; resize: vertical; }
 .mf-ctl textarea.mf-slot-prompt:focus { height: 8rem; }
+.mf-draw-with { grid-column: 1 / -1; display: flex; align-items: center; gap: 8px; margin: 12px 0 0; font-size: 13px; }
+.mf-draw-with select { width: auto; min-width: 0; min-height: 44px; margin: 0; }
 .mf-weight { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted-fg); }
 .mf-slot .mf-weight input[type="range"] { flex: 1; width: auto; min-width: 0; min-height: 32px; padding: 0; border: 0; background: none; box-shadow: none; accent-color: var(--accent); }
 .mf-weight output { min-width: 2.2em; text-align: right; font-variant-numeric: tabular-nums; color: var(--fg); }
@@ -1617,7 +1619,8 @@ body.new-shell:not(.chat-open) .sidebar { display: none; }
   #tale-page .mf-wf-fml .mf-pic-right { bottom: 4px; right: 4px; }
   #tale-page .mf-wf-fml .mf-pic-marks { top: 34px; }
   #tale-page .mf-wf-fml .mf-pic-ref { bottom: 38px; }
-  #tale-page .mf-wf-fml > .mf-generate-ticked-btn { grid-row: 4; margin-top: 4px; }
+  #tale-page .mf-wf-fml > .mf-draw-with { grid-row: 4; }
+  #tale-page .mf-wf-fml > .mf-generate-ticked-btn { grid-row: 5; margin-top: 4px; }
   #tale-page .mf-wf-i2v .mf-slot { grid-template-columns: 120px minmax(0, 1fr); gap: 8px 12px; }
 }
 
@@ -2265,6 +2268,8 @@ a.st-file-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 
 .st-sub { padding-left: 14px; border-left: 2px solid var(--border); }
 .st-sub > .st-switch-row .cp-label { font-weight: 400; }
 .st-seg { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px; padding: 3px; border: 1px solid var(--border); border-radius: 10px; background: var(--field-bg); }
+.st-seg:has(> :nth-child(3)) { grid-template-columns: 1fr; }
+@media (min-width: 560px) { .st-seg:has(> :nth-child(3)) { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
 .st-seg > button { min-height: 44px; border: 0; border-radius: 8px; background: none; font-weight: 600; color: var(--muted-fg); }
 .st-seg > button[aria-pressed="true"] { background: var(--fg); color: var(--bg); }
 .st-seg > button:active { transform: none; }

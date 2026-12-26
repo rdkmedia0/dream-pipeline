@@ -1047,8 +1047,8 @@ def _ask_gemini(role, call):
             if attempt == GEMINI_TRIES or not passing or out_of_time:
                 raise PictureFailed(
                     f"Gemini did not draw {ROLE_NAMES[role]}: {_gemini_reason(e).rstrip('.')}. Nothing was drawn "
-                    f"in its place. Try again, choose a picture yourself, or switch Keyframe images to "
-                    f"local in Settings.") from e
+                    f"in its place. Try again, choose a picture yourself, or switch Draw with "
+                    f"to ComfyUI in Settings.") from e
             if not declined:
                 time.sleep(5 * attempt)
 
@@ -1056,9 +1056,9 @@ def _ask_gemini(role, call):
 def _by_gemini(spec, role):
     """Whether Gemini draws this frame. Says so when it was asked for in
     Settings but is switched off or has no key, so ComfyUI draws instead."""
-    if dream_step.picture_service(spec, role) == "gemini":
+    if dream_step.picture_service(spec) == "gemini":
         return True
-    if dream_step.gemini_wanted(spec, role):
+    if dream_step.gemini_wanted(spec):
         print(f"[generate_dream] {ROLE_NAMES[role]}: Gemini is chosen for it, but is switched off or has no "
               f"key in Settings, so ComfyUI draws it.", flush=True)
     return False
@@ -1243,7 +1243,7 @@ def generate_keyframes(spec, keyframe_prompts, comfyui_base, comfyui_output_dir,
     if "first" in missing:
         # One try with Gemini, which is billed per picture; its result is
         # used with a note rather than thrown away.
-        by_gemini = dream_step.picture_service(spec, "first") == "gemini"
+        by_gemini = dream_step.picture_service(spec) == "gemini"
         _draw_checked(
             spec, "first", paths["first"],
             lambda: draw_first_from_prompt(spec, "first", keyframe_prompts["first"], paths["first"],
@@ -1279,7 +1279,7 @@ def generate_i2v_first_frame(spec, prompt_text, comfyui_base, comfyui_output_dir
     the actual video render once this image exists).
     """
     dest_path = dest_dir / "1.png"
-    by_gemini = dream_step.picture_service(spec, "first") == "gemini"
+    by_gemini = dream_step.picture_service(spec) == "gemini"
     return _draw_checked(
         spec, "first", dest_path,
         lambda: draw_first_from_prompt(spec, "first", prompt_text, dest_path, comfyui_base, comfyui_output_dir),

@@ -178,6 +178,70 @@ def generate_json_with_search(prompt, retries=3, model=None, api_key=None):
         "\n".join(history))
 
 
+def _post(url, body, api_key):
+    req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), method="POST",
+                                 headers={"Content-Type": "application/json", "x-goog-api-key": api_key})
+    try:
+        with urllib.request.urlopen(req, timeout=180) as r:
+            return json.loads(r.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"Gemini API error {e.code}: {e.read().decode('utf-8', errors='replace')[:300]}") from e
+
+
+def generate_json_with_tools(prompt, tools, tool_fns, retries=2, max_rounds=6, model=None, api_key=None):
+    """The Chat tab on Gemini: the same contract as
+    dream_step._ollama_tool_completion, with the same tools (described the
+    way Ollama wants them, turned into Gemini's shape here). Every round is
+    one billed call, so a refused one is not repeated.
+
+    The model's own turn goes back exactly as it came: it carries a
+    signature that Gemini asks for on the next round."""
+    api_key = api_key or gemini_image.load_api_key()
+    url = f"{API_BASE}/models/{model or _resolve_model()}:generateContent"
+    declared = []
+    for tool in tools:
+        f = dict(tool["function"])
+        if not (f.get("parameters") or {}).get("properties"):
+            f.pop("parameters", None)       # Gemini refuses an object without properties
+        declared.append(f)
+    import dream_step
+    history = []
+    contents = [{"role": "user", "parts": [{"text": prompt}]}]
+    for attempt in range(1, retries + 1):
+        raw = None
+        for _round in range(max_rounds):
+            data = _post(url, {"contents": contents, "tools": [{"functionDeclarations": declared}]}, api_key)
+            candidates = data.get("candidates") or []
+            if not candidates:
+                reason = (data.get("promptFeedback") or {}).get("blockReason")
+                raise RuntimeError("Gemini gave no answer" + (f" (blocked: {reason})" if reason else ""))
+            turn = candidates[0].get("content") or {}
+            parts = turn.get("parts") or []
+            calls = [p["functionCall"] for p in parts if p.get("functionCall")]
+            if not calls:
+                raw = "".join(p.get("text", "") for p in parts if not p.get("thought"))
+                break
+            contents.append({**turn, "role": "model"})
+            answers = []
+            for call in calls:
+                name, fn = call.get("name"), tool_fns.get(call.get("name"))
+                try:
+                    result = fn(**(call.get("args") or {})) if fn else f"ERROR: unknown tool '{name}'"
+                except Exception as e:
+                    result = f"ERROR running {name}: {e}"
+                answers.append({"functionResponse": {**({"id": call["id"]} if call.get("id") else {}),
+                                                     "name": name, "response": {"result": str(result)}}})
+            contents.append({"role": "user", "parts": answers})
+        if raw is None:
+            history.append(f"attempt {attempt}: more than {max_rounds} rounds of tools without an answer")
+            break
+        parsed, note = dream_step._extract_json_from_text(raw, "answer", attempt, history)
+        if parsed is not None:
+            return parsed, history
+        contents += [{"role": "model", "parts": [{"text": raw or "(nothing)"}]}, {"role": "user", "parts": [{"text": note}]}]
+    raise RuntimeError("Gemini's answer could not be used:\n" + "\n".join(history))
+
+
 def generate_json(prompt, retries=3, model=None, api_key=None):
     """Direct, single-shot call to Gemini for creative content -- same
     contract as dream_step._creative_completion (JSON in, JSON out,

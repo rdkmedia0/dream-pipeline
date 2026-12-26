@@ -31,18 +31,18 @@ gemini-key-input-section gemini-key-input gemini-key-save-btn gemini-key-remove-
 gemini-models-status cfg-gemini-pay-guard-enabled cfg-gemini-pay-guard-limit gemini-usage-count
 yt-client-secret-status yt-client-secret-file yt-client-secret-save-btn yt-client-secret-remove-btn
 yt-client-secret-loaded cfg-creative-backend cfg-creative-model cfg-gemini-text-model creative-backend-ollama
-creative-backend-gemini cfg-lock-creative-model cfg-spec-trend-mode cfg-spec-trend-excerpts
+creative-backend-gemini cfg-spec-trend-mode cfg-spec-trend-excerpts
 cfg-spec-trend-excerpts-row cfg-vision-backend cfg-vision-model cfg-gemini-vision-model vision-backend-ollama
-vision-backend-gemini vision-backend-gemini-note cfg-kf-backend kf-gemini-model-wrap cfg-gemini-model
+vision-backend-gemini cfg-kf-backend kf-gemini-model-wrap cfg-gemini-model
 workflow-files-section cfg-reserve-limit cfg-stop-timeout cfg-projects-root""".split()
-ROWS = "comfyui ollama gemini youtube writing vision pictures workflows reserve gpu theme folder".split()
+ROWS = "comfyui ollama gemini youtube writing pictures workflows reserve gpu theme folder".split()
 
 CONFIG = {"comfyui_url": "http://gpu:8188", "ollama_url": "http://gpu:11434", "creative_backend": "ollama",
           "creative_model": "qwen3:14b", "vision_backend": "gemini", "vision_model": "", "gemini_vision_model": "g-v",
-          "kf_backend": "first_local_rest_gemini", "gemini_model": "", "gemini_text_model": "",
+          "kf_backend": "all_gemini", "gemini_model": "", "gemini_text_model": "",
           "gemini_pay_guard_enabled": True, "gemini_pay_guard_monthly_limit": 200, "reserve_limit": 3,
           "graceful_stop_timeout_s": 25, "projects_root": "", "pipeline_dir_parent": "/srv",
-          "lock_creative_model": False, "spec_trend_mode_enabled": False, "spec_trend_include_script_excerpts": False}
+          "spec_trend_mode_enabled": False, "spec_trend_include_script_excerpts": False}
 
 
 def js_function(name):
@@ -67,7 +67,7 @@ def run_js(functions, consts, setup, expr):
 
 
 FORM_FUNCS = ["stQ", "stTip", "stLabel", "stSwitch", "stSeg", "stRow", "stHelpLink", "settingsFormHtml"]
-FORM_CONSTS = ["ST_TIPS", "ST_THEMES"]
+FORM_CONSTS = ["ST_TIPS", "ST_THEMES", "ST_SERVICES"]
 LOCAL = "const localStorage = { getItem: () => 'forest' };\nconst location = { hostname: 'x.example', origin: 'https://x.example' };\n"
 
 
@@ -84,7 +84,7 @@ class SettingsFormTest(unittest.TestCase):
     def test_one_row_per_setting_in_four_groups(self):
         self.assertEqual(re.findall(r'data-st-row="([a-z]+)"', self.html), ROWS)
         self.assertEqual(re.findall(r'<h3 class="cp-h" id="st-g-[a-z]+">([^<]+)</h3>', self.html),
-                         ["Connections", "AI", "Videos", "This tool"])
+                         ["Connections", "AI services", "Videos", "This tool"])
 
     def test_every_question_mark_has_its_tip(self):
         asked = re.findall(r'aria-controls="st-tip-([a-z]+)"', self.html)
@@ -96,7 +96,7 @@ class SettingsFormTest(unittest.TestCase):
 
     def test_values_come_from_the_config(self):
         self.assertIn('value="http://gpu:8188"', self.html)
-        self.assertIn('<option value="first_local_rest_gemini" selected>', self.html)
+        self.assertIn('<option value="all_gemini" selected>', self.html)
         self.assertIn('<option value="gemini" selected>Gemini</option>', self.html)  # vision
         self.assertIn('id="cfg-gemini-pay-guard-enabled" checked', self.html)
         self.assertIn('data-st-theme="forest" aria-pressed="true"', self.html)
