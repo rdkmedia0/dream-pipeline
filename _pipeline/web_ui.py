@@ -33,6 +33,7 @@ already established for the CLI.
 """
 import base64
 import concurrent.futures
+import email.utils
 import io
 import json
 import os
@@ -3457,6 +3458,35 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _serve_help_picture(self, name):
+        """One of Help's screenshots. A retaken picture keeps its name, so
+        a browser that kept one for a day showed the old screen after an
+        update. Instead it asks each time, with the date of its copy, and
+        an unchanged picture is a short 304 instead of the file again."""
+        path = ds.PIPELINE_DIR / "help" / name
+        if not path.is_file():
+            self.send_response(404)
+            self.end_headers()
+            return
+        changed = int(path.stat().st_mtime)
+        try:
+            kept = email.utils.parsedate_to_datetime(self.headers.get("If-Modified-Since", "")).timestamp()
+        except (TypeError, ValueError):
+            kept = None
+        if kept is not None and kept >= changed:
+            self.send_response(304)
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            return
+        data = path.read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", "image/webp")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Last-Modified", email.utils.formatdate(changed, usegmt=True))
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
     @staticmethod
     def _scrub_secret_text(text):
         # Unlike the explicit HTTPError branch below, this catch-all
@@ -3564,6 +3594,13 @@ class Handler(BaseHTTPRequestHandler):
             self._serve_static(m.group(1))
             return
 
+        # Help's screenshots, _pipeline/help/<name>-light|dark.webp. A bare
+        # file name, as for /static/, is the whole traversal defence.
+        m = re.match(r"^/help/([a-z0-9-]+\.webp)$", parsed.path)
+        if method == "GET" and m:
+            self._serve_help_picture(m.group(1))
+            return
+
         if parsed.path == "/help" and method == "GET":
             # Read from disk fresh each time (not embedded like INDEX_HTML)
             # so editing help.html directly takes effect without a server
@@ -3631,7 +3668,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.34.0</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.35.0</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
@@ -3697,7 +3734,7 @@ function openSettings() {
   stUserTouched = false;
   stAutoOpened = false;
   modal.style.display = 'flex';
-  modal.scrollTop = 0;
+  modal.querySelector('.st-card').scrollTop = 0;   // the sheet scrolls, not the overlay
   const loaded = loadSettingsForm();
   document.getElementById('st-title').focus({ preventScroll: true });
   return loaded;

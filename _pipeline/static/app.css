@@ -2227,8 +2227,14 @@ body.new-shell:not(.chat-open) .sidebar { display: none; }
 /* Settings (v1.14.0): a sheet that scrolls as one, its title and Close
    with it: a status card, then one row per setting in four groups. A row says what
    it is set to; tapping it opens it in place (details/summary). */
-.st-overlay { padding-top: 3rem; }
-.st-card { max-width: 36rem; padding: 0; background: var(--bg); }
+/* The sheet scrolls inside itself, so its title stays at its top edge.
+   When the overlay scrolled instead, the sticky title stopped 3rem down,
+   at the overlay's padding, and rows scrolled past above it. */
+.st-overlay { padding: 3rem 1rem; }
+.st-card {
+  max-width: 36rem; padding: 0; background: var(--bg);
+  max-height: calc(100vh - 6rem); max-height: calc(100dvh - 6rem); overflow-y: auto; overscroll-behavior: contain;
+}
 .st-head {
   display: flex; align-items: center; gap: 8px;
   padding: 10px 10px 10px 16px; background: var(--bg); border-bottom: 1px solid var(--border);
@@ -2350,7 +2356,7 @@ a.st-file-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 
 .st-reset > button { min-height: 44px; }
 @media (max-width: 900px) {
   .st-overlay { padding: 0; }
-  .st-card { max-width: none; min-height: 100%; border: 0; border-radius: 0; box-shadow: none; }
+  .st-card { max-width: none; height: 100%; max-height: none; border: 0; border-radius: 0; box-shadow: none; }
   .st-head { border-radius: 0; padding-top: calc(10px + env(safe-area-inset-top, 0px)); }
   #settings-card-body { padding-bottom: calc(24px + env(safe-area-inset-bottom, 0px) + var(--job-bars, 0px)); }
   .st-row-body input:not([type="checkbox"]):not([type="file"]), .st-row-body select { font-size: 16px; }
