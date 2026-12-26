@@ -1708,8 +1708,8 @@ body.new-shell:not(.chat-open) .sidebar { display: none; }
 /* ---- From a video, Top videos (v1.34.0) ---- */
 .clip-h { margin: 0 0 4px; font-size: 15px; font-weight: 650; }
 .clip-form { display: flex; flex-direction: column; gap: 6px; }
-.clip-row { display: flex; gap: 8px; }
-.clip-row input { flex: 1 1 auto; min-width: 0; width: auto; }
+.clip-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.clip-row input { flex: 1 1 220px; min-width: 0; width: auto; }
 .clip-row button { flex: none; min-height: 40px; }
 .clip-hint { font-size: 13px; }
 .clip-error { color: var(--danger); overflow-wrap: anywhere; }

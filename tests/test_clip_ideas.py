@@ -110,12 +110,19 @@ class WatchTest(ProjectCase):
             clip_ideas.start(self.folder, VID)
             self.wait()
 
-    def test_nothing_is_watched_while_it_is_off(self):
-        self.assertEqual(ds.DEFAULT_CONFIG["clips_backend"], "off")
-        with mock.patch.object(clip_ideas, "start") as start, mock.patch.object(gemini_image, "is_enabled", return_value=True):
-            with self.assertRaises(ValueError):
-                web_ui.h_clips_watch({}, {"project": PROJECT, "link": VID})
+    def test_watching_needs_gemini_and_nothing_else(self):
+        # No switch of its own, and an old saved "off" no longer counts.
+        self.assertNotIn("clips_backend", ds.DEFAULT_CONFIG)
+        body = {"project": PROJECT, "link": VID}
+        with mock.patch.object(clip_ideas, "start") as start, mock.patch.object(web_ui, "_project_from_body", return_value=PROJECT), \
+                mock.patch.object(ds, "load_config", return_value={**ds.DEFAULT_CONFIG, "clips_backend": "off"}):
+            with mock.patch.object(gemini_image, "is_enabled", return_value=False):
+                with self.assertRaisesRegex(ValueError, "needs Gemini"):
+                    web_ui.h_clips_watch({}, body)
             start.assert_not_called()
+            with mock.patch.object(gemini_image, "is_enabled", return_value=True):
+                web_ui.h_clips_watch({}, body)
+            start.assert_called_once()
 
 
 class IdeasTest(ProjectCase):

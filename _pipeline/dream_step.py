@@ -261,12 +261,6 @@ DEFAULT_CONFIG = {
     # gemini_text.generate_vision_text. "same": whoever writes, with the
     # model it writes with (v1.33.0, see picture_checker).
     "vision_backend": "same",
-    # Who watches a YouTube video and lists its clips, for ideas ("From a
-    # video", clip_ideas.py): "off" or "gemini". Off until someone turns it
-    # on, since every video is a billed call. Ollama can't be chosen: it
-    # takes pictures, not links, and YouTube's terms don't allow fetching
-    # the file.
-    "clips_backend": "off",
     # fml2v/i2v keyframe image GENERATION (not review/QC -- see
     # vision_backend for that) -- distinct from the other *_backend
     # settings above since this picks between LOCAL ComfyUI generation and
