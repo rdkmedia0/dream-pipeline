@@ -51,6 +51,13 @@ class PlayerTest(unittest.TestCase):
         self.assertTrue(synced)
         self.assertLessEqual(synced, markup)
 
+    def test_syncing_the_bar_never_replaces_an_unchanged_icon(self):
+        """It runs several times a second during playback. An icon replaced
+        between press and release loses the click."""
+        self.assertNotIn(".innerHTML", function_body("syncPlayerBar"))
+        draw = function_body("setPlayerIcon")
+        self.assertLess(draw.index("dataset.icon === html) return"), draw.index("button.innerHTML = html"))
+
     def test_full_screen_falls_back_to_covering_the_page(self):
         """Refused, or never answered (the desktop app's browser), the
         button must still do something."""

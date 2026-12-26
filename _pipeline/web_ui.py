@@ -3731,7 +3731,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.37.0</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.37.1</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
@@ -6150,6 +6150,16 @@ function bindPlayer() {
   syncPlayerBar();
 }
 
+// Draws a button's icon only when it changes. The bar is synced about four
+// times a second while a video plays, and an icon replaced between the press
+// and the release takes the click with it: 9 of 25 presses on Pause did
+// nothing (measured 26 Dec 2026).
+function setPlayerIcon(button, html) {
+  if (button.dataset.icon === html) return;
+  button.dataset.icon = html;
+  button.innerHTML = html;
+}
+
 // Writes the video's state into the bar in place: re-rendering the bar
 // would cost nothing, but re-rendering #player restarts the video.
 function syncPlayerBar() {
@@ -6167,18 +6177,18 @@ function syncPlayerBar() {
   if (durEl) durEl.textContent = fmtPlayerTime(dur);
   const play = document.getElementById('pl-play');
   if (play) {
-    play.innerHTML = video.paused ? PL_ICON.play : PL_ICON.pause;
+    setPlayerIcon(play, video.paused ? PL_ICON.play : PL_ICON.pause);
     play.setAttribute('aria-label', video.paused ? 'Play' : 'Pause');
     play.title = `${video.paused ? 'Play' : 'Pause'} (Space)`;
   }
   const rate = document.getElementById('pl-rate');
-  if (rate) { rate.innerHTML = PLAYER_RATE_LABEL[state.player.rate]; rate.classList.toggle('pl-on', state.player.rate !== 1); }
+  if (rate) { setPlayerIcon(rate, PLAYER_RATE_LABEL[state.player.rate]); rate.classList.toggle('pl-on', state.player.rate !== 1); }
   const loop = document.getElementById('pl-loop');
   if (loop) loop.setAttribute('aria-pressed', String(state.player.loop));
   const silent = video.muted || video.volume === 0;
   const mute = document.getElementById('pl-mute');
   if (mute) {
-    mute.innerHTML = silent ? PL_ICON.muted : PL_ICON.sound;
+    setPlayerIcon(mute, silent ? PL_ICON.muted : PL_ICON.sound);
     const label = playerSoundSlides() ? 'Volume' : (silent ? 'Sound on' : 'Mute');
     mute.setAttribute('aria-label', label);
     mute.title = `${label} (M)`;
@@ -6188,7 +6198,7 @@ function syncPlayerBar() {
   const full = document.getElementById('pl-full');
   if (full) {
     const isFull = isPlayerFull(wrap);
-    full.innerHTML = isFull ? PL_ICON.unfull : PL_ICON.full;
+    setPlayerIcon(full, isFull ? PL_ICON.unfull : PL_ICON.full);
     full.setAttribute('aria-label', isFull ? 'Close full screen' : 'Full screen');
     full.title = `${isFull ? 'Close full screen' : 'Full screen'} (F)`;
   }
