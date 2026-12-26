@@ -250,6 +250,7 @@ class _LiveLog(io.TextIOBase):
                 m = re.search(r"\[dream_step\] rendering #(\d+) via render_dream\.py", line)
                 if m:
                     JOBS[self.job_id]["current_number"] = int(m.group(1))
+                    JOBS[self.job_id]["number_started_at"] = time.time()
         return len(s)
 
     def flush(self):
@@ -319,7 +320,8 @@ def _run_job(job_id, fn, *args, **kwargs):
         # gap instead of misleadingly stale numbers.
         with _COMFYUI_PROGRESS_LOCK:
             _COMFYUI_LAST_PROGRESS.update(
-                {"percent": None, "step": None, "total_steps": None, "node": None, "updated_at": 0.0})
+                {"percent": None, "step": None, "total_steps": None, "node": None, "updated_at": 0.0,
+                 "moved_at": None})
     if kind in ("generate", "rework", "feedback-rework"):
         before = _comfy_log_entries()
         with JOBS_LOCK:
@@ -544,6 +546,36 @@ def h_feedback_queue_status(qs, body):
     return status
 
 
+# ComfyUI stops a render only between two steps, and one that hangs not at
+# all. Then the next render waits behind it without anybody knowing why.
+_CANCEL_GRACE_S = 300
+_CANCEL_LOOK_EVERY_S = 10
+_STILL_BUSY = {"since": None}
+
+
+def _running_in_comfyui():
+    """The IDs of what ComfyUI is running; None when it doesn't answer."""
+    try:
+        with urllib.request.urlopen(f"{ds.load_config()['comfyui_url']}/queue", timeout=5) as resp:
+            return {item[1] for item in json.loads(resp.read().decode("utf-8"))["queue_running"]}
+    except Exception:
+        return None
+
+
+def _watch_cancelled(ids):
+    """Until ComfyUI has let go of what it ran at the cancel. After
+    _CANCEL_GRACE_S the pages are told (h_health)."""
+    since = time.time()
+    while ids:
+        time.sleep(_CANCEL_LOOK_EVERY_S)
+        now = _running_in_comfyui()
+        if now is not None and not ids & now:
+            break
+        if now is not None and time.time() - since >= _CANCEL_GRACE_S:
+            _STILL_BUSY["since"] = int(since)
+    _STILL_BUSY["since"] = None
+
+
 def h_cancel_job(qs, body, job_id):
     """Cancels through ComfyUI's own API, plus the "cancelled" flag that
     dream_step passes on to the render (see _run_render_command), so one
@@ -573,6 +605,7 @@ def h_cancel_job(qs, body, job_id):
         if job["status"] not in ("queued", "running"):
             return {"ok": False, "message": f"job is already {job['status']}, nothing to cancel"}
         job["cancelled"] = True
+    threading.Thread(target=_watch_cancelled, args=(_running_in_comfyui(),), daemon=True).start()
     try:
         comfyui_url = ds.load_config()["comfyui_url"]
         req = urllib.request.Request(f"{comfyui_url}/interrupt", method="POST")
@@ -593,7 +626,8 @@ def h_cancel_job(qs, body, job_id):
     return {"ok": True}
 
 
-_COMFYUI_LAST_PROGRESS = {"percent": None, "step": None, "total_steps": None, "node": None, "updated_at": 0.0}
+_COMFYUI_LAST_PROGRESS = {"percent": None, "step": None, "total_steps": None, "node": None, "updated_at": 0.0,
+                          "moved_at": None}   # when the step or the node last changed
 _COMFYUI_PROGRESS_LOCK = threading.Lock()
 
 
@@ -657,6 +691,8 @@ def _comfyui_progress_listener():
                                     # One step only (loading a model, turning the frames
                                     # into a video) is no progress to show: 0% for minutes
                                     # looked stuck. Its name says what it is at.
+                                    if (node["id"], step) != (_COMFYUI_LAST_PROGRESS["node"], _COMFYUI_LAST_PROGRESS["step"]):
+                                        _COMFYUI_LAST_PROGRESS["moved_at"] = time.time()
                                     _COMFYUI_LAST_PROGRESS.update({
                                         "percent": int(step / total * 100) if total > 1 else None,
                                         "step": step, "total_steps": total, "node": node["id"],
@@ -1458,8 +1494,26 @@ def h_videos(qs, body):
     return {"videos": ds.list_media_folders(project), "reserve_limit": ds.reserve_limit()}
 
 
+def _refuse_folder_in_use(project, folder):
+    """A render puts its video into the folder it found at the start, so one
+    moved away meanwhile lost the new video (#148, December 2026). In a batch
+    the ones already done can go."""
+    m = re.search(r"#(\d+) ", folder)
+    number = int(m.group(1)) if m else None
+    with JOBS_LOCK:
+        for job in JOBS.values():
+            numbers = job.get("numbers") or []
+            if job.get("status") not in ("queued", "running") or job.get("project") != project \
+                    or job.get("kind") not in ("generate", "rework", "feedback-rework") or number not in numbers:
+                continue
+            at = job.get("current_number")
+            if at in numbers and numbers.index(number) < numbers.index(at):
+                continue
+            raise ValueError(f"#{number} is being rendered again. Wait until that is done, then look at the new video.")
+
+
 def h_move_video(qs, body):
-    _project_from_body(body)
+    _refuse_folder_in_use(_project_from_body(body), body["folder"])
     ds.move_media_folder(body["folder"], body["from"], body["to"])
     return {"ok": True}
 
@@ -1484,7 +1538,7 @@ def h_delete_reserve(qs, body):
 
 
 def h_renumber_video(qs, body):
-    _project_from_body(body)
+    _refuse_folder_in_use(_project_from_body(body), body["folder"])
     log = io.StringIO()
     _STDOUT_ROUTER.set_target(log)
     try:
@@ -1565,7 +1619,7 @@ def h_sync_video_list(qs, body):
 
 
 def h_delete_video(qs, body):
-    _project_from_body(body)
+    _refuse_folder_in_use(_project_from_body(body), body["folder"])
     ds.delete_media_folder(body["folder"], body["location"])
     return {"ok": True}
 
@@ -2945,6 +2999,37 @@ def _job_subject(job):
             "workflow": workflow["title"] if workflow else ""}
 
 
+# A render far behind its workflow's usual time, or without a step for this
+# long, is pointed out. Until December 2026 one stood at 0% for 41 minutes and
+# others took 30 minutes instead of 5, without a word.
+_SLOW_FACTOR = 2
+_NO_STEP_S = 600
+_SLOW_HELP = ("Another program may be using the graphics card. Close it, or restart ComfyUI. "
+              "A lower Frames at a time in the workflow's settings can help too.")
+
+
+def _minutes(seconds):
+    return f"{seconds / 60:.0f} min" if seconds >= 570 else f"{seconds / 60:.1f} min".replace(".0 ", " ")
+
+
+def _slow_note(job):
+    """What to say about a render that takes much longer than usual, or None."""
+    started = job.get("number_started_at")
+    if job["status"] != "running" or job["kind"] not in ("generate", "rework", "feedback-rework") or not started \
+            or job.get("cancelled") or job.get("stage") == "waiting for ComfyUI":
+        return None
+    with _COMFYUI_PROGRESS_LOCK:
+        moved = _COMFYUI_LAST_PROGRESS["moved_at"]
+    if moved and time.time() - max(moved, started) > _NO_STEP_S:
+        return f"No progress for {_minutes(time.time() - max(moved, started))}. {_SLOW_HELP}"
+    took = time.time() - started
+    data = ds.projects_root() / job["project"] / "_data"
+    usual = ds.usual_render_seconds(data, ds.load_json(data / f"spec_{job['current_number']:03d}.json", {}))
+    if usual and took > _SLOW_FACTOR * usual:
+        return f"Slower than usual: {_minutes(took)} so far, usually {_minutes(usual)}. {_SLOW_HELP}"
+    return None
+
+
 def h_job(qs, body, job_id):
     with JOBS_LOCK:
         job = JOBS.get(job_id)
@@ -2960,6 +3045,11 @@ def h_job(qs, body, job_id):
     except Exception as e:      # only words: never in the way of the job's own status
         print(f"[web_ui] job {job_id}: {type(e).__name__}: {e}")
         result["subject"] = None
+    try:
+        result["slow"] = _slow_note(job)
+    except Exception as e:      # the same
+        print(f"[web_ui] job {job_id}: {type(e).__name__}: {e}")
+        result["slow"] = None
     return result
 
 
@@ -3050,7 +3140,8 @@ def h_health(qs, body):
     tool to another project the way opening one does (a render may be
     running in it)."""
     force = qs.get("force", [""])[0] == "1"
-    out = {"comfyui": _remembered("comfyui", COMFYUI_CHECK_S, _check_comfyui, force), "youtube": None}
+    out = {"comfyui": {**_remembered("comfyui", COMFYUI_CHECK_S, _check_comfyui, force),
+                       "still_busy_since": _STILL_BUSY["since"]}, "youtube": None}
     if qs.get("project", [""])[0] and qs.get("only", [""])[0] != "comfyui":
         folder = ds._validate_project_folder_name(qs["project"][0])
         out["youtube"] = _remembered(f"youtube:{folder.name}", YOUTUBE_CHECK_S,
@@ -3476,7 +3567,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.30.1</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.31.0</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
@@ -11784,8 +11875,9 @@ function renderBarFrom(jobs) {
     const pj = jobs.find(j => j.comfyui === 'rendering' && j.percent !== undefined && j.percent !== null);
     const step = active.some(j => j.stage === 'waiting for ComfyUI') ? 'Waiting for the video server. '
       : pj ? `This stage ${pj.percent}% done. ` : jobs.some(j => j.node) ? 'Rendering. ' : active.every(j => j.status === 'queued') ? 'Queued. ' : 'Starting. ';
+    const slow = active.map(j => j.slow).find(Boolean);
     showJobBar({ id: 'render-bar', state: 'running', title: `Rendering ${cur !== undefined ? `#${cur}` : which}${time}`,
-      about: [subject.title, subject.workflow], goTo, detail: `${step}You can leave this page.` });
+      about: [subject.title, subject.workflow], goTo, detail: slow || `${step}You can leave this page.` });
   } else if (failed.some(j => j.error === 'Cancelled by user')) {
     showJobBar({ id: 'render-bar', state: 'failed', title: `Render of ${which} cancelled`, about: title, goTo });
   } else if (failed.length) {
@@ -12352,6 +12444,7 @@ async function pollManageJobs(jobIds, btn, originalLabel) {
   }).filter(Boolean).join('\n');
   const combinedError = jobs.map(j => j.error).filter(Boolean).join('\n');
   const spinner = active.length ? '<span class="mf-spinner"></span>' : '';
+  const slow = active.map(j => j.slow).find(Boolean);
   const elapsedJob = jobs.find(j => j.elapsed_s !== undefined && j.elapsed_s !== null);
   const elapsedText = elapsedJob
     ? `${Math.floor(elapsedJob.elapsed_s / 60)}m ${elapsedJob.elapsed_s % 60}s elapsed` : '';
@@ -12374,6 +12467,7 @@ async function pollManageJobs(jobIds, btn, originalLabel) {
   const html = `<div class="card">
     <div class="row">${spinner}<span class="badge ${statusBadgeClass}">${esc(overallStatus)}</span>${waiting || comfy ? `<span class="muted">${esc(waiting || comfy)}</span>` : ''}${elapsedText ? `<span class="muted">${esc(elapsedText)}</span>` : ''}</div>
     ${progressBar}
+    ${slow ? `<p class="mf-slow" role="status">${esc(slow)}</p>` : ''}
     ${failureCallout}
     ${logBlock}
   </div>`;
@@ -14769,6 +14863,11 @@ function healthProblems() {
                text: `ComfyUI (the GPU machine) has not answered since ${sinceText(h.comfyui.since)}. Drawing and rendering wait for it.`,
                button: '<button type="button" onclick="checkHealthNow(this)">Check again</button>' });
   }
+  if (h.comfyui && h.comfyui.state === 'ok' && h.comfyui.still_busy_since) {
+    out.push({ key: `busy ${h.comfyui.still_busy_since}`, short: 'ComfyUI still busy',
+               text: `ComfyUI is still working on the render cancelled at ${sinceText(h.comfyui.still_busy_since)}. New renders wait behind it. If it doesn't end, restart ComfyUI.`,
+               button: '<button type="button" onclick="checkHealthNow(this)">Check again</button>' });
+  }
   if (h.youtube && h.youtube.state === 'expired') {
     out.push({ key: 'youtube', short: 'YouTube sign-in expired',
                text: 'The YouTube sign-in has expired. Uploads fail and the numbers stand still until you reconnect.',
@@ -14789,7 +14888,7 @@ function renderHealth() {
   const light = document.getElementById('health-light');
   light.classList.toggle('is-bad', problems.length > 0);
   light.classList.toggle('is-ok', !problems.length && !!health);
-  const label = problems.length > 1 ? `${problems.length} connections down`
+  const label = problems.length > 1 ? `${problems.length} problems`
     : problems.length ? problems[0].short : health ? 'Connected' : 'Checking...';
   light.querySelector('.health-label').textContent = label;
   light.setAttribute('aria-label', `Connections: ${label}`);

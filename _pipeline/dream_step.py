@@ -6823,6 +6823,34 @@ def _run_render_command(cmd, cancel_check):
     return result
 
 
+RENDER_TIMES_KEPT = 20
+
+
+def _render_times_key(spec):
+    return (chosen_workflow(spec) or {}).get("id") or spec.get("workflow") or "fp8_t2v"
+
+
+def note_render_seconds(data_dir, spec, seconds):
+    """Remembers how long this workflow took, so a slow render can be told
+    from a normal one. Never in the way of the render itself."""
+    try:
+        path = Path(data_dir) / "render_times.json"
+        times = load_json(path, {})
+        key = _render_times_key(spec)
+        times[key] = (times.get(key) or [])[1 - RENDER_TIMES_KEPT:] + [round(seconds)]
+        save_json(path, times)
+    except Exception as e:
+        print(f"[dream_step] the render time was not noted: {type(e).__name__}: {e}", flush=True)
+
+
+def usual_render_seconds(data_dir, spec):
+    """The middle one of the faster half of this workflow's last renders, so
+    that a bad day doesn't become the usual. None with fewer than 3."""
+    times = sorted(load_json(Path(data_dir) / "render_times.json", {}).get(_render_times_key(spec)) or [])
+    faster = times[:(len(times) + 1) // 2]
+    return faster[len(faster) // 2] if len(times) >= 3 else None
+
+
 def run_render(number, event_type, randomize_seeds=False, verbose=False, cancel_check=None,
                keep_reserve=None):
     """Call render_dream.py for one number. Raises RenderFailed with the
@@ -6906,6 +6934,7 @@ def run_render(number, event_type, randomize_seeds=False, verbose=False, cancel_
             raise RenderFailed("cancelled", stop=True)
         # Out of memory: the next ones would each render for minutes and fail too.
         raise RenderFailed(result["error"], stop=bool(result.get("comfyui_down") or result.get("out_of_memory")))
+    note_render_seconds(DATA_DIR, spec, time.monotonic() - started)
     print(f"[dream_step] #{number} rendered in {round((time.monotonic() - started) / 60, 1)} min"
           + (f" (seeds {', '.join(map(str, result['seeds']))})" if result.get("seeds") else ""), flush=True)
     if staged:
