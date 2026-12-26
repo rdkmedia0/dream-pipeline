@@ -78,35 +78,64 @@ class PageTest(unittest.TestCase):
 
 class ConsoleTest(unittest.TestCase):
     """The user (25 December 2026): "should we not be intercepting the same console log from comfyui"."""
-    def job(self):
-        return {"status": "running", "log": [], "comfy_since": "2026-12-25T10:00:00", "comfy_read": 0, "comfy_raw": ""}
+    def job(self, **more):
+        return {"status": "running", "log": [], "comfy_since": "2026-12-25T10:00:00", **more}
+
+    def lines(self, job):
+        return [line[11:] for line in job["log"]]     # without the time
 
     def test_only_what_came_since_the_job_started(self):
-        entries = [{"t": "2026-12-25T10:00:00", "m": "the render before\n"}, {"t": "2026-12-25T10:00:05", "m": "Prompt "}]
+        entries = [{"t": "2026-12-25T10:00:00", "m": "the render before\n"}, {"t": "2026-12-25T10:00:05", "m": "[INFO] Prompt "}]
         with mock.patch.dict(web_ui.JOBS, {"j": self.job()}), \
                 mock.patch.object(web_ui, "_comfy_log_entries", side_effect=lambda: list(entries)):
-            web_ui._update_comfy_log("j", final=True)
+            web_ui._update_comfy_log("j")
             entries.append({"t": "2026-12-25T10:00:06", "m": "executed\n"})
-            web_ui._update_comfy_log("j")               # too soon after the last look
-            self.assertEqual(web_ui.JOBS["j"]["comfy_raw"], "Prompt ")
-            web_ui._update_comfy_log("j", final=True)
-            web_ui._update_comfy_log("j", final=True)   # nothing twice
-            self.assertEqual(web_ui.JOBS["j"]["comfy_raw"], "Prompt executed\n")
+            web_ui._update_comfy_log("j")
+            web_ui._update_comfy_log("j")   # nothing twice
+            self.assertEqual(self.lines(web_ui.JOBS["j"]), ["[comfyui] [info] Prompt executed"])
 
-    def test_the_job_shows_it_and_nothing_internal(self):
-        job = {**self.job(), "comfy_raw": "loading\n", "project": None, "kind": "generate", "numbers": [1], "started_at": None}
-        with mock.patch.dict(web_ui.JOBS, {"j": job}), mock.patch.object(web_ui, "_comfyui_progress", return_value={}), \
-                mock.patch.object(web_ui, "_comfy_log_entries", return_value=[]):
-            out = web_ui.h_job({}, None, "j")
-        self.assertEqual(out["comfy_log"], "loading")
-        self.assertFalse([k for k in out if k.startswith("comfy_") and k != "comfy_log"])
+    def test_one_log_says_whose_each_line_is(self):
+        """The user (26 December 2026): the two logs "can appear as one log with correct headers"."""
+        job = self.job(project=None, kind="generate", numbers=[1], started_at=None)
+        with mock.patch.dict(web_ui.JOBS, {"j": job}), mock.patch.object(web_ui, "_comfyui_progress", return_value={}):
+            out = web_ui._LiveLog("j")
+            out.write("[generate_dream] stage: making the video\n")
+            web_ui._add_comfy_text(job, "[INFO] got prompt\n[WARNING] slow\nplain\n")
+            out.write("no name\n\n")
+            result = web_ui.h_job({}, None, "j")
+        self.assertEqual([line[11:] for line in result["log"].split("\n")],
+                         ["[generate_dream] stage: making the video", "[comfyui] [info] got prompt",
+                          "[comfyui] [warning] slow", "[comfyui] plain", "[tool] no name", ""])
+        self.assertEqual(result["stage"], "making the video")
+        self.assertFalse([k for k in result if k.startswith("comfy_")])
+
+    def test_a_job_without_comfyui_keeps_its_lines_as_they_are(self):
+        with mock.patch.dict(web_ui.JOBS, {"j": {"log": []}}):
+            web_ui._LiveLog("j").write("Connected as channel: X\n")
+            self.assertEqual(self.lines(web_ui.JOBS["j"]), ["Connected as channel: X"])
 
     def test_a_comfyui_without_it_is_no_error(self):
         with mock.patch.object(web_ui.urllib.request, "urlopen", side_effect=OSError("404")):
             self.assertEqual(web_ui._comfy_log_entries(), [])
 
-    def test_a_progress_bar_is_one_line(self):
-        self.assertEqual(web_ui._console_text("a\r\n\x1b[32m 33%|#\x1b[0m\r 66%|##\r100%|###\nb\n"), "a\n100%|###\nb")
+    def test_a_progress_bar_is_one_line_that_moves(self):
+        job = self.job()
+        web_ui._add_comfy_text(job, "a\r\n\x1b[32m 33%|#\x1b[0m\r")
+        self.assertEqual(self.lines(job), ["[comfyui] a", "[comfyui]  33%|#"])
+        job["log"].append("[10:00:00] [dream_step] ours")
+        web_ui._add_comfy_text(job, " 66%|##\r100%|###")
+        self.assertEqual(self.lines(job), ["[comfyui] a", "[comfyui] 100%|###", "[dream_step] ours"])
+        web_ui._add_comfy_text(job, "\nb\n")
+        self.assertEqual(self.lines(job), ["[comfyui] a", "[comfyui] 100%|###", "[dream_step] ours", "[comfyui] b"])
+
+    def test_it_is_read_without_a_page_open_and_stops_with_the_job(self):
+        job = self.job()
+        def look(job_id):
+            job["status"] = "done"
+        with mock.patch.dict(web_ui.JOBS, {"j": job}), mock.patch.object(web_ui, "_COMFY_LOG_EVERY_S", 0), \
+                mock.patch.object(web_ui, "_update_comfy_log", side_effect=look) as update:
+            web_ui._follow_comfy_log("j")
+        update.assert_called_once_with("j")
 
     def test_the_node_that_runs_is_named(self):
         queue = {"queue_running": [[0, "id", {"5:1": {"class_type": "VAEDecodeTiled", "_meta": {"title": "Decode"}}}]]}
@@ -153,7 +182,16 @@ class FullLogTest(unittest.TestCase):
         code = PAGE.replace("\r\n", "\n")
         part = code[code.index("function saveResultsHtml("):code.index("function logHtml(")]
         self.assertIn("renderFailureCallout(", part)
-        self.assertIn("logHtml('own', 'Log', log)", part)
+        self.assertIn("logHtml(log)", part)
+        self.assertNotIn("ComfyUI log", PAGE)
+
+    def test_the_log_stays_where_it_is_read(self):
+        """The user (26 December 2026): "should scroll from the bottom and stick while selected then resume when clicked out"."""
+        code = PAGE.replace("\r\n", "\n")
+        part = code[code.index("function applyResultsHtmlFollowingLogTail("):code.index("function showResult(html)")]
+        self.assertIn("if (n !== log) n.remove();", part)       # the box is kept, not built again
+        self.assertLess(part.index("logHold.text = text; return;"), part.index("pre.textContent = text;"))
+        self.assertIn("if (pre) holdLog(pre, true); else releaseLog();", code)
 
 
 if __name__ == "__main__":

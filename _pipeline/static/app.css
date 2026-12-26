@@ -621,6 +621,7 @@ pre {
 .badge-danger { background: var(--danger); color: #fff; }
 .badge-warn { background: var(--warning); color: #fff; }
 
+.mf-log.held > summary::after { content: "held still. Click outside it to follow again."; margin-left: 0.5rem; color: var(--muted-fg); font-weight: 400; font-size: 0.8125rem; }
 /* Failure callout -- the human-readable "what happened /
    what to do" summary shown above the raw log on a failed render, see
    renderFailureCallout. Warning-tinted, not danger-red -- most of what

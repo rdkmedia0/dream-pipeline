@@ -224,9 +224,12 @@ class _LiveLog(io.TextIOBase):
             # happened, or how stale the last few lines are versus right
             # now. Blank lines (pure spacing in a multi-paragraph print)
             # skip the prefix so they stay genuinely blank.
-            if line.strip():
-                line = f"[{time.strftime('%H:%M:%S')}] {line}"
             with JOBS_LOCK:
+                if line.strip():
+                    # ComfyUI writes in a render's log too, so there each line says whose it is.
+                    if "comfy_since" in JOBS[self.job_id] and not re.match(r"\[\w+\] ", line):
+                        line = f"[tool] {line}"
+                    line = f"[{time.strftime('%H:%M:%S')}] {line}"
                 JOBS[self.job_id]["log"].append(line)
                 # generate_dream.py prints one of these right before EVERY
                 # queue_prompt() call (T2I keyframes/first-frame, and the
@@ -320,11 +323,12 @@ def _run_job(job_id, fn, *args, **kwargs):
     if kind in ("generate", "rework", "feedback-rework"):
         before = _comfy_log_entries()
         with JOBS_LOCK:
-            JOBS[job_id].update(comfy_since=before[-1]["t"] if before else "", comfy_read=time.time(), comfy_raw="")
+            JOBS[job_id].update(comfy_since=before[-1]["t"] if before else "")
+        threading.Thread(target=_follow_comfy_log, args=(job_id,), daemon=True).start()
     _STDOUT_ROUTER.set_target(_LiveLog(job_id))
     try:
         result = fn(*args, **kwargs)
-        _update_comfy_log(job_id, final=True)
+        _update_comfy_log(job_id)
         with JOBS_LOCK:
             # A cancelled batch returns normally, like a finished one. The
             # "cancelled" flag is set by h_cancel_job BEFORE it stops
@@ -341,7 +345,7 @@ def _run_job(job_id, fn, *args, **kwargs):
         # SystemExit too: it is how dream_step refuses things, and a job
         # that ended with one stayed "running" forever.
         why = str(e)
-        _update_comfy_log(job_id, final=True)
+        _update_comfy_log(job_id)
         if not isinstance(e, (SystemExit, RuntimeError, ValueError)):
             traceback.print_exc(file=sys.stdout)  # a fault in the tool: the log says where
             why = f"{type(e).__name__}: {e}"
@@ -732,11 +736,10 @@ def _comfyui_progress():
     return result
 
 
-# ComfyUI's own console, beside ours: it says which models load, how fast a
-# step is and, when a render hangs, where. /internal/logs/raw is what its own
-# log panel reads. It is not a promised address, so a ComfyUI without it
-# just shows no second log.
-_COMFY_LOG_LINES = 400
+# ComfyUI's own console, in the job's log: it says which models load, how fast
+# a step is and, when a render hangs, where. /internal/logs/raw is what its own
+# log panel reads. It is not a promised address, so with a ComfyUI without it
+# the log just has our own lines.
 _COMFY_LOG_EVERY_S = 3
 
 
@@ -750,28 +753,48 @@ def _comfy_log_entries():
         return []
 
 
-def _console_text(text):
-    """Console output as it reads on screen: a progress bar writes itself
-    over and over on one line, and only its last state counts."""
-    text = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", text).replace("\r\n", "\n")
-    lines = [next((part for part in reversed(line.split("\r")) if part.strip()), "") for line in text.split("\n")]
-    return "\n".join(lines[-_COMFY_LOG_LINES:]).strip("\n")
+def _add_comfy_text(job, text):
+    """Adds console output to the job's log, each line marked as ComfyUI's
+    and with the time it was read. A progress bar writes itself over and over
+    on one line, so that line is replaced and not repeated."""
+    text = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", job.get("comfy_open", "") + text).replace("\r\n", "\n")
+    lines = text.split("\n")
+    at = job.get("comfy_at")        # where the unfinished line is in the log
+    for i, line in enumerate(lines):
+        line = next((part for part in reversed(line.split("\r")) if part.strip()), "").rstrip()
+        if line:
+            line = re.sub(r"^\[(DEBUG|INFO|WARNING|ERROR|CRITICAL)\]", lambda m: m.group(0).lower(), line)
+            line = f"[{time.strftime('%H:%M:%S')}] [comfyui] {line}"
+            if at is None:
+                at = len(job["log"])
+                job["log"].append(line)
+            else:
+                job["log"][at] = line
+        if i < len(lines) - 1:
+            at = None
+    job["comfy_open"], job["comfy_at"] = lines[-1][-5000:], at
 
 
-def _update_comfy_log(job_id, final=False):
+def _update_comfy_log(job_id):
     """Adds what ComfyUI wrote since the last look to the job. Told apart by
     ComfyUI's own times: its clock need not agree with ours."""
-    with JOBS_LOCK:
-        job = JOBS.get(job_id)
-        if not job or "comfy_since" not in job or not final and time.time() - job["comfy_read"] < _COMFY_LOG_EVERY_S:
-            return
-        job["comfy_read"] = time.time()
     entries = _comfy_log_entries()
     with JOBS_LOCK:
+        job = JOBS.get(job_id)
+        if not job or "comfy_since" not in job:
+            return
         new = [e for e in entries if e["t"] > job["comfy_since"]]
         if new:
             job["comfy_since"] = new[-1]["t"]
-            job["comfy_raw"] = (job["comfy_raw"] + "".join(e["m"] for e in new))[-200_000:]
+            _add_comfy_text(job, "".join(e["m"] for e in new))
+
+
+def _follow_comfy_log(job_id):
+    """Reads along while the job runs, whether or not a page is open, so
+    ComfyUI's lines stand where they belong between ours."""
+    while JOBS.get(job_id, {}).get("status") == "running":
+        _update_comfy_log(job_id)
+        time.sleep(_COMFY_LOG_EVERY_S)
 
 
 # ---------------------------------------------------------------------------
@@ -2927,11 +2950,8 @@ def h_job(qs, body, job_id):
         job = JOBS.get(job_id)
     if job is None:
         raise ValueError("unknown job id")
-    if job["status"] == "running":
-        _update_comfy_log(job_id)
     result = {k: v for k, v in job.items() if not k.startswith("comfy_")}
     result["log"] = "\n".join(job["log"])
-    result["comfy_log"] = _console_text(job.get("comfy_raw") or "")
     if job.get("started_at") is not None:
         result["elapsed_s"] = int(time.time() - job["started_at"])
     result.update(_comfyui_progress())
@@ -3456,7 +3476,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.29.1</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.30.0</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
@@ -12166,7 +12186,7 @@ function renderFailureCallout(log, error) {
     lines = said.filter(l => l.startsWith('cancelled.')).map(l => 'C' + l.slice(1));
     if (!lines.length) lines = ['Cancelled.'];
   } else if (reasons.every(r => r.startsWith('See log above'))) {
-    lines = said.length ? said : log.split('\n').map(l => l.trim()).filter(Boolean).slice(-1);
+    lines = said.length ? said : log.split('\n').filter(l => l.trim() && !l.includes('] [comfyui] ')).slice(-1);
   }
   const text = lines.join(' ');
   const fault = /(^|was not rendered: )[A-Z]\w*(Error|Exception): /.test(text)
@@ -12198,12 +12218,12 @@ function saveResultsHtml(results) {
     <div class="row"><span class="badge ${failed.length ? 'badge-danger' : 'badge-ok'}">${failed.length ? 'failed' : 'done'}</span>
       <span class="muted">${esc((failed.length ? failed : results).map(r => r.what).join(', '))}</span></div>
     ${failed.length ? renderFailureCallout(failed.map(r => r.log).join('\n'), 'See log above') : ''}
-    ${logHtml('own', 'Log', log)}
+    ${logHtml(log)}
   </div>`;
 }
 
-function logHtml(which, name, text, open = false) {
-  return text ? `<details class="mf-log mf-log-${which}"${open ? ' open' : ''}><summary>${name}</summary><pre>${esc(text)}</pre></details>` : '';
+function logHtml(text, open = false) {
+  return text ? `<details class="mf-log"${open ? ' open' : ''}><summary>Log</summary><pre>${esc(text)}</pre></details>` : '';
 }
 
 // Scrolls a manage-table row into view and briefly highlights it -- the
@@ -12322,7 +12342,14 @@ async function pollManageJobs(jobIds, btn, originalLabel) {
     ? 'ComfyUI is not answering. Waiting for it, then this carries on.' : '';
   const rendering = jobs.some(j => j.kind === 'generate' || j.kind === 'rework');
   if (rendering) { renderBarFrom(jobs); setRenderBusy(active.length > 0); }
-  const combinedLog = jobs.map(j => j.log).filter(Boolean).join('\n');
+  // Two jobs at once both hear the one ComfyUI: its lines come from the first.
+  const comfyLine = l => l.includes('] [comfyui] ') && l.replace(/^\[[\d:]+\] /, '');
+  const heard = new Set();
+  const combinedLog = jobs.map(j => {
+    const lines = (j.log || '').split('\n').filter(l => !heard.has(comfyLine(l)));
+    lines.map(comfyLine).filter(Boolean).forEach(l => heard.add(l));
+    return lines.join('\n');
+  }).filter(Boolean).join('\n');
   const combinedError = jobs.map(j => j.error).filter(Boolean).join('\n');
   const spinner = active.length ? '<span class="mf-spinner"></span>' : '';
   const elapsedJob = jobs.find(j => j.elapsed_s !== undefined && j.elapsed_s !== null);
@@ -12342,25 +12369,14 @@ async function pollManageJobs(jobIds, btn, originalLabel) {
     : overallStatus === 'failed' ? 'badge-danger' : 'badge-warn';
   const failureCallout = overallStatus === 'failed' ? renderFailureCallout(combinedLog, combinedError) : '';
   const resultsEl = document.getElementById('manage-results');
-  const isOpen = cls => !!(resultsEl && resultsEl.querySelector(`details.${cls}[open]`));
-  const comfyLog = [...new Set(jobs.map(j => j.comfy_log).filter(Boolean))].join('\n');
-  const logBlock = logHtml('own', 'Log', combinedLog + (combinedError ? `\n\nERROR:\n${combinedError}` : ''), isOpen('mf-log-own'))
-    + logHtml('comfy', 'ComfyUI log', comfyLog, isOpen('mf-log-comfy'));
+  const isOpen = !!(resultsEl && resultsEl.querySelector('details.mf-log[open]'));
+  const logBlock = logHtml(combinedLog + (combinedError ? `\n\nERROR:\n${combinedError}` : ''), isOpen);
   const html = `<div class="card">
     <div class="row">${spinner}<span class="badge ${statusBadgeClass}">${esc(overallStatus)}</span>${waiting || comfy ? `<span class="muted">${esc(waiting || comfy)}</span>` : ''}${elapsedText ? `<span class="muted">${esc(elapsedText)}</span>` : ''}</div>
     ${progressBar}
     ${failureCallout}
     ${logBlock}
   </div>`;
-  // Every 2s poll rebuilds this <pre> as a BRAND NEW element (innerHTML
-  // replace), which resets its scroll position to the top every time --
-  // reading the growing tail of a multi-minute render meant fighting the
-  // log jumping back to line 1 every couple seconds. Follows the tail
-  // like `tail -f`: stays pinned to the bottom on each update, but only
-  // if the human was already at (or near) the bottom before this update
-  // -- someone who scrolled UP to read earlier history isn't yanked back
-  // down out from under them; scrolling back to the bottom themselves
-  // resumes auto-follow.
   applyResultsHtmlFollowingLogTail(resultsEl, html);
   if (active.length) {
     setTimeout(() => pollManageJobs(jobIds, btn, originalLabel), 2000);
@@ -12390,38 +12406,68 @@ async function pollManageJobs(jobIds, btn, originalLabel) {
   }
 }
 
+// The log follows its newest line. A click into it, or scrolling up, holds it
+// still for reading and copying; a click outside, or scrolling back down,
+// goes on with the newest line.
+const logHold = {pre: null, clicked: false, text: null};
+const logAtEnd = pre => pre.scrollHeight - pre.scrollTop - pre.clientHeight < 40;
+function holdLog(pre, clicked) {
+  if (logHold.pre !== pre) Object.assign(logHold, {pre, clicked: false, text: null});
+  logHold.clicked = logHold.clicked || clicked;
+  pre.parentElement.classList.add('held');
+}
+function releaseLog() {
+  const {pre, text} = logHold;
+  Object.assign(logHold, {pre: null, clicked: false, text: null});
+  if (!pre) return;
+  pre.parentElement.classList.remove('held');
+  if (text !== null) pre.textContent = text;
+  pre.scrollTop = pre.scrollHeight;
+}
+document.addEventListener('pointerdown', e => {
+  const pre = e.target.closest && e.target.closest('details.mf-log > pre');
+  if (pre) holdLog(pre, true); else releaseLog();
+}, true);
+// Neither of these bubbles, so they are caught on the way down.
+document.addEventListener('scroll', e => {
+  const pre = e.target;
+  if (!pre.matches || !pre.matches('details.mf-log > pre') || !pre.clientHeight) return;
+  if (!logAtEnd(pre)) holdLog(pre, false);
+  else if (logHold.pre === pre && !logHold.clicked) releaseLog();
+}, true);
+document.addEventListener('toggle', e => {
+  const pre = e.target.matches && e.target.matches('details.mf-log[open]') && e.target.querySelector('pre');
+  if (pre && logHold.pre !== pre) pre.scrollTop = pre.scrollHeight;
+}, true);
+
+// Every poll brings the whole card again. The log's box stays the same one:
+// a new box starts at its top, and loses what is selected in it.
 function applyResultsHtmlFollowingLogTail(container, html) {
   if (!container) return;
-  // The global `pre { max-height: 24rem; overflow-y: auto; }` rule (see
-  // its own definition) makes this log's <pre> independently scrollable
-  // INSIDE its own small box, so tracking the PAGE's window scroll
-  // instead doesn't work: since the log fits its own bounded box, the
-  // page itself often never needs to scroll at all, so "wasAtBottom"
-  // would read as true forever while the human's real scrolling happens
-  // inside the <pre> -- every 2s poll rebuilds the <pre> as a brand new
-  // element, silently resetting ITS scrollTop to 0 regardless, which
-  // reads as "the log keeps snapping back to the top while I'm reading
-  // down through it." Track the <pre>'s own scrollTop instead, same
-  // tail-following logic, just against the element that actually
-  // scrolls.
-  // Each log on its own: ours and ComfyUI's.
-  const key = pre => pre.closest('.mf-log-comfy') ? 'comfy' : 'own';
-  const was = {};
-  container.querySelectorAll('pre').forEach(p => {
-    was[key(p)] = { bottom: p.scrollHeight - p.scrollTop - p.clientHeight < 40, top: p.scrollTop };
-  });
-  container.innerHTML = html;
-  for (const newPre of container.querySelectorAll('pre')) {
-    const { bottom: wasAtBottom, top: prevScrollTop } = was[key(newPre)] || { bottom: true, top: 0 };
-    // innerHTML replace always creates a brand new <pre> element, which
-    // defaults to scrollTop 0 regardless of where the OLD one was -- not
-    // just "at the bottom" case needs handling, every case does: restore
-    // the human's exact read position unless they were following the
-    // tail, in which case follow it to the new bottom.
-    requestAnimationFrame(() => {
-      newPre.scrollTop = wasAtBottom ? newPre.scrollHeight : prevScrollTop;
-    });
+  const fresh = document.createElement('div');
+  fresh.innerHTML = html;
+  const log = container.querySelector('details.mf-log');
+  const next = fresh.querySelector('details.mf-log');
+  if (!log || !next) {
+    if (log && logHold.pre && log.contains(logHold.pre)) releaseLog();
+    container.innerHTML = html;
+    const pre = container.querySelector('details.mf-log > pre');
+    if (pre) pre.scrollTop = pre.scrollHeight;
+    return;
   }
+  const card = log.parentElement;
+  [...card.childNodes].forEach(n => { if (n !== log) n.remove(); });
+  let above = true;
+  for (const n of [...next.parentElement.childNodes]) {
+    if (n === next) above = false;
+    else if (above) card.insertBefore(n, log);
+    else card.append(n);
+  }
+  const pre = log.querySelector('pre');
+  const text = next.querySelector('pre').textContent;
+  if (logHold.pre === pre) { logHold.text = text; return; }
+  if (pre.textContent !== text) pre.textContent = text;
+  pre.scrollTop = pre.scrollHeight;
 }
 
 function showResult(html) {
