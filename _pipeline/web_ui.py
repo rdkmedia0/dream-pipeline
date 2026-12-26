@@ -1366,6 +1366,59 @@ def h_concepts(qs, body):
     return {"ok": True, "count": len(response)}
 
 
+def _clips_on():
+    """Whether Gemini may watch a video here: turned on in Settings, and
+    Gemini itself on with a key."""
+    import gemini_image
+    return ds.load_config().get("clips_backend") == "gemini" and gemini_image.is_enabled()
+
+
+def h_clips_get(qs, body):
+    """From a video: the kept lists of clips, and what is being watched."""
+    import clip_ideas
+    _project_from_qs(qs)
+    folder = ds.DATA_DIR / "clips"
+    used = {}
+    for source in ds.load_json(ds.DATA_DIR / "idea_sources.json", {}).values():
+        used.setdefault(source.get("video_id"), []).append(source.get("start"))
+    return {"on": _clips_on(), "watching": clip_ideas.watching(folder), "at_once": ds.CLIP_IDEAS_AT_ONCE,
+            "lists": [{**x, "clips": [{**c, "url": clip_ideas.clip_url(x["video_id"], c["start"]),
+                                       "used": c["start"] in used.get(x["video_id"], [])} for c in x["clips"]]}
+                      for x in clip_ideas.lists(folder)]}
+
+
+def h_clips_watch(qs, body):
+    """Billed: one Gemini call, started only by the page's own button."""
+    import clip_ideas
+    _project_from_body(body)
+    if not _clips_on():
+        raise ValueError("Watching videos is off. Turn it on in Settings, AI services.")
+    vid = clip_ideas.video_id(body.get("link"))
+    if not vid:
+        raise ValueError("That is not a link to a YouTube video.")
+    clip_ideas.start(ds.DATA_DIR / "clips", vid)
+    return {"ok": True, "video_id": vid}
+
+
+def h_clips_ideas(qs, body):
+    project = _project_from_body(body)
+    return {"ok": True, "numbers": ds.add_clip_ideas(project, body.get("video_id"), body.get("clips") or [])}
+
+
+def h_youtube_top(qs, body):
+    """Top videos on YouTube for some words: see youtube_analytics.top_videos.
+    Answered straight to the page and kept nowhere."""
+    _project_from_body(body)
+    import upload_dream
+    import youtube_analytics
+    template, _error = ds.load_upload_template()
+    template = template or {}
+    client = upload_dream.get_authenticated_service(ds.DATA_DIR / "youtube", template.get("channel_handle"))
+    return {"videos": youtube_analytics.top_videos(
+        client, body.get("words"), body.get("period") or "year", body.get("length") or "any",
+        (template.get("category_id") or None) if body.get("same_category") else None)}
+
+
 def h_generate_or_rework(qs, body, is_rework):
     project = _project_from_body(body)
     kind = "rework" if is_rework else "generate"
@@ -3168,6 +3221,10 @@ ROUTES = {
     ("POST", "/api/project/rename"): h_project_rename,
     ("POST", "/api/project/delete"): h_project_delete,
     ("POST", "/api/concepts"): h_concepts,
+    ("GET", "/api/clips"): h_clips_get,
+    ("POST", "/api/clips/watch"): h_clips_watch,
+    ("POST", "/api/clips/ideas"): h_clips_ideas,
+    ("POST", "/api/youtube/top"): h_youtube_top,
     ("GET", "/api/concepts/trend-availability"): h_concepts_trend_availability,
     ("POST", "/api/generate"): lambda qs, body: h_generate_or_rework(qs, body, False),
     ("POST", "/api/rework"): lambda qs, body: h_generate_or_rework(qs, body, True),
@@ -3574,7 +3631,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.33.0</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.34.0</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
@@ -3646,6 +3703,7 @@ function openSettings() {
   return loaded;
 }
 function closeSettings() {
+  loadClips();    // watching videos may have been turned on or off
   document.getElementById('settings-modal').style.display = 'none';
   if (stOpener && stOpener.isConnected && stOpener.focus) stOpener.focus({ preventScroll: true });
   stOpener = null;
@@ -4693,6 +4751,7 @@ const ST_TIPS = {
   trend: "Ideas and scripts borrow style from the channel's best titles and tags. The idea itself stays as it is.",
   excerpts: "Also reads those videos' scripts, when they're still on disk.",
   vision: "Looks at each video's pictures before it is rendered.",
+  clips: 'Lists the clips of a YouTube video, to make ideas from. Each video is one billed call. Ollama can not open links.',
   pictures: "Draws the pictures a video starts from. One picture can be drawn by the other: pick it next to Generate now.",
 };
 const ST_THEMES = [['ocean', 'Ocean', '#2f6db5'], ['forest', 'Forest', '#2f9e59'], ['sunset', 'Sunset', '#e2703a'],
@@ -4714,7 +4773,7 @@ function stSwitch(id, label, checked, onchange, tip, extra = '') {
 // the value the checks and autosave already read, and stSyncSegments keeps
 // the buttons in step with it, including a Gemini choice hidden until a
 // key works.
-const ST_SERVICES = { ollama: 'Ollama · free', gemini: 'Gemini · billed', all_local: 'ComfyUI · free', all_gemini: 'Gemini · billed', same: 'Same as writing' };
+const ST_SERVICES = { ollama: 'Ollama · free', gemini: 'Gemini · billed', all_local: 'ComfyUI · free', all_gemini: 'Gemini · billed', same: 'Same as writing', off: 'Off' };
 function stSeg(selectId, labelId, values = ['ollama', 'gemini']) {
   return `<div class="st-seg" role="group" aria-labelledby="${labelId}" data-st-seg="${selectId}">
     ${values.map(v => `<button type="button" data-st-val="${v}" aria-pressed="false">${ST_SERVICES[v]}</button>`).join('')}</div>`;
@@ -4809,6 +4868,11 @@ function settingsFormHtml(config) {
         ${stSwitch('cfg-spec-trend-mode', 'Learn from top videos', config.spec_trend_mode_enabled, "autoSaveField(this,'spec_trend_mode_enabled','checkbox'); updateSpecTrendUI();", 'trend')}
         <div id="cfg-spec-trend-excerpts-row" class="st-sub"${config.spec_trend_mode_enabled ? '' : ' style="display:none"'}>
           ${stSwitch('cfg-spec-trend-excerpts', 'Include their scripts', config.spec_trend_include_script_excerpts, "autoSaveField(this,'spec_trend_include_script_excerpts','checkbox')", 'excerpts')}</div>`, true)}
+      ${stRow('clips', 'Watch videos with', `
+        <div class="cp-label-row"><span class="cp-label" id="st-l-clips">Watched by</span>${stQ('clips', 'Watch videos with')}</div>${stTip('clips')}
+        ${backendSelect('cfg-clips-backend', config.clips_backend, "autoSaveField(this,'clips_backend')", [['off', 'Off'], ['gemini', 'Gemini']])}
+        ${stSeg('cfg-clips-backend', 'st-l-clips', ['off', 'gemini'])}
+        <p class="cp-help">Uses the Gemini model that checks pictures.</p>`, true)}
       ${stRow('pictures', 'Draw with', `
         <div class="cp-label-row"><span class="cp-label" id="st-l-pictures">Drawn by</span>${stQ('pictures', 'Draw with')}</div>${stTip('pictures')}
         ${backendSelect('cfg-kf-backend', config.kf_backend, "updateGeminiOptionsVisibility(); autoSaveField(this,'kf_backend')", [['all_local', 'ComfyUI'], ['all_gemini', 'Gemini']])}
@@ -4983,6 +5047,8 @@ function stSync() {
   const value = id => (document.getElementById(id) || {}).value;
   service('writing', value('cfg-creative-backend') === 'gemini' ? 'gemini' : 'ollama',
     backendLine('cfg-creative-backend', 'cfg-creative-model', 'cfg-gemini-text-model'));
+  if (value('cfg-clips-backend') === 'gemini') service('clips', 'gemini', 'Gemini · billed');
+  else { const row = document.getElementById('st-row-clips'); if (row) row.dataset.state = 'off'; stSetText('st-sum-clips', 'Off'); }
   const drawsGemini = value('cfg-kf-backend') === 'all_gemini';
   service('pictures', drawsGemini ? 'gemini' : 'comfyui', drawsGemini ? `Gemini · ${stSelectedText('cfg-gemini-model')}` : 'ComfyUI');
   const wfDefault = workflowFilesData && workflowFilesData.workflows.find(w => w.id === workflowFilesData.default);
@@ -7800,6 +7866,7 @@ async function renderTalesView() {
   if (!state.tales || state.tales.project !== state.project) {
     state.tales = { project: state.project, rows: null, filter: projectKind() === 'manage' ? 'all' : 'todo', query: '', open: null, details: false };
   }
+  if (state.openIdeas) { state.tales.ideasOpen = true; state.openIdeas = false; }
   app.innerHTML = `
     <div class="tales" id="tales" data-open="${state.tales.open && phoneLayout.matches ? '1' : '0'}">
       <section class="tales-list" aria-label="${esc(videoLabel(true))}">
@@ -7909,7 +7976,10 @@ function pickableNumbers() {
 }
 // Add ideas stays open or closed as the person left it, across redraws.
 document.addEventListener('toggle', (e) => {
-  if (e.target.classList && e.target.classList.contains('tl-ideas') && state.tales) state.tales.ideasOpen = e.target.open;
+  if (e.target.classList && e.target.classList.contains('tl-ideas') && state.tales) {
+    state.tales.ideasOpen = e.target.open;
+    if (e.target.open) loadClips();
+  }
 }, true);
 
 // The ticked ideas that have one: an empty slot has nothing to write from.
@@ -8039,6 +8109,7 @@ function renderTalesList() {
     <details class="tl-ideas"${managing ? ' hidden' : ''}${t.ideasOpen ? ' open' : ''}>
       <summary>Add ideas <span class="muted">${conceptListLeftText()}</span></summary>
       ${ideasCardHtml()}
+      <div id="clip-card" class="card">${clipCardHtml()}</div>
       <button type="button" onclick="openConceptListModal()">Edit the concept list</button>
     </details>`;
   // A picture already loaded moves over to the new list: drawn afresh, every
@@ -8410,6 +8481,7 @@ function taleIdeaHtml(row) {
         <button type="submit">Save idea</button>
         ${empty ? '' : '<button type="button" class="tp-idea-remove" data-tale-idea-remove>Remove idea</button>'}
       </div>
+      ${row.idea_source ? `<p class="muted m-0 clip-from">From a clip: ${esc(row.idea_source.action)} <a href="${esc(row.idea_source.url)}" target="_blank" rel="noopener">Watch it at ${esc(row.idea_source.start)}</a></p>` : ''}
       <p class="tp-idea-msg muted" role="status"></p>
     </form>`;
 }
@@ -9546,6 +9618,202 @@ function ideasCardHtml() {
       <div id="concepts-result">${note ? `<p class="m-0">${esc(note)}</p>` : ''}</div>
     </div>`;
 }
+
+// From a video: Gemini lists the clips of a YouTube video, the person ticks
+// some, and each becomes a new idea of this project's own (clip_ideas.py).
+// state.clips: the server's answer; state.clipUi: what this page is doing.
+function clipUi() {
+  if (!state.clipUi || state.clipUi.project !== state.project) state.clipUi = { project: state.project, link: '', find: '', video: null, picked: new Set(), busy: '', note: '' };
+  return state.clipUi;
+}
+const clipList = () => {
+  const lists = (state.clips && state.clips.lists) || [];
+  return lists.find(x => x.video_id === clipUi().video) || lists[0] || null;
+};
+
+function clipCardHtml() {
+  const c = state.clips && state.clips.project === state.project ? state.clips : null, ui = clipUi();
+  const head = '<h5 class="clip-h">From a YouTube video</h5>';
+  if (!c) return `${head}<p class="muted m-0">Loading...</p>`;
+  const list = clipList(), w = c.watching;
+  const watch = c.on ? `
+    <p class="muted mt-0">Gemini watches the video and lists its clips. Tick some, and each becomes a new idea in this project's style.</p>
+    <form class="clip-form" data-clip-watch>
+      <label for="clip-link">Link</label>
+      <div class="clip-row"><input id="clip-link" type="text" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://youtu.be/..." value="${esc(ui.link)}">
+        <button type="submit" class="btn-primary"${w && !w.error ? ' disabled' : ''}>Watch</button></div>
+      <p class="muted m-0 clip-hint">One billed Gemini call for each video. <button type="button" class="tl-fill" data-clip-top>Find top videos</button></p>
+    </form>`
+    : `<p class="muted mt-0">Gemini can watch a YouTube video and list its clips, to make ideas from. It is off.</p>
+    <button type="button" data-clip-settings>Open Settings</button>`;
+  const busy = w && !w.error ? `<p class="m-0 muted" role="status"><span class="mf-spinner"></span> Watching the video, ${Math.floor(w.seconds / 60)}:${String(w.seconds % 60).padStart(2, '0')}. Half an hour of video takes about 3 minutes. You can leave this page.</p>`
+    : w ? `<p class="m-0 clip-error" role="alert">Not watched: ${esc(w.error)}</p>` : '';
+  return `${head}${watch}${busy}${list ? clipListHtml(c, list, ui) : ''}`;
+}
+
+function clipListHtml(c, list, ui) {
+  const when = x => new Date(x.watched_at).toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
+  const name = x => `${x.clips.length} clip${x.clips.length === 1 ? '' : 's'}, watched ${when(x)}: ${x.clips[0].who}`;
+  const n = ui.picked.size, full = n >= c.at_once;
+  return `<div class="clip-lists">
+    ${c.lists.length > 1 ? `<label for="clip-pick-video">Video</label><select id="clip-pick-video">${c.lists.map(x => `<option value="${esc(x.video_id)}"${x === list ? ' selected' : ''}>${esc(name(x))}</option>`).join('')}</select>` : `<p class="m-0"><strong>${esc(name(list))}</strong></p>`}
+    <p class="muted m-0 clip-hint">Some descriptions are wrong. Open the clip before you use it.</p>
+    <input id="clip-find" type="search" placeholder="Search the clips" aria-label="Search the clips" value="${esc(ui.find)}">
+    <div class="clip-items" id="clip-items">${clipItemsHtml(list, ui, full)}</div>
+    <div class="clip-foot">
+      <button type="button" class="btn-primary" data-clip-ideas${n && !ui.busy ? '' : ' disabled'}>${ui.busy ? 'Writing...' : `Write ${n || ''} idea${n === 1 ? '' : 's'}`}</button>
+      <span class="muted" role="status">${esc(ui.note || (full ? `${c.at_once} at once is the most.` : ''))}</span></div>
+  </div>`;
+}
+
+function clipItemsHtml(list, ui, full) {
+  const q = ui.find.trim().toLowerCase();
+  const rows = list.clips.map((x, i) => [x, i]).filter(([x]) => !q || `${x.who} ${x.action} ${x.place}`.toLowerCase().includes(q));
+  const more = x => [x.camera, x.place, x.sound && !/^nothing notable/i.test(x.sound) ? `Sound: ${x.sound}` : ''].filter(Boolean).join(' · ');
+  return rows.map(([x, i]) => `<div class="clip-item">
+      <input type="checkbox" id="clip-${i}" data-clip="${i}"${ui.picked.has(i) ? ' checked' : full ? ' disabled' : ''}>
+      <label for="clip-${i}"><strong>${esc(x.who)}</strong>${x.used ? ' <span class="chip-n">used</span>' : ''}<span>${esc(x.action)}</span><span class="muted">${esc(more(x))}</span></label>
+      <a href="${esc(x.url)}" target="_blank" rel="noopener" aria-label="Open the clip at ${esc(x.start)} on YouTube">${esc(x.start)}</a>
+    </div>`).join('') || '<p class="muted m-0">No clip matches.</p>';
+}
+
+function drawClips() {
+  const card = document.getElementById('clip-card');
+  if (!card) return;
+  // The list keeps its place and what is being typed keeps the cursor.
+  const items = document.getElementById('clip-items'), top = items ? items.scrollTop : 0, focus = card.contains(document.activeElement) ? document.activeElement.id : '';
+  const link = document.getElementById('clip-link');
+  if (link) clipUi().link = link.value;
+  card.innerHTML = clipCardHtml();
+  if (document.getElementById('clip-items')) document.getElementById('clip-items').scrollTop = top;
+  if (focus && document.getElementById(focus)) document.getElementById(focus).focus({ preventScroll: true });
+}
+
+let clipTimer = null;
+async function loadClips() {
+  clearTimeout(clipTimer);
+  if (!state.project || !document.getElementById('clip-card')) return;
+  const project = state.project;
+  let answer;
+  try { answer = await api('GET', `/api/clips?project=${encodeURIComponent(project)}`); }
+  catch (e) { answer = null; }
+  if (state.project !== project) return;
+  if (answer) {
+    const before = state.clips && state.clips.project === project && state.clips.watching;
+    state.clips = { ...answer, project };
+    if (before && !before.error && !answer.watching) { Object.assign(clipUi(), { video: before.video_id, picked: new Set(), find: '', note: '' }); clipUi().link = ''; const l = document.getElementById('clip-link'); if (l) l.value = ''; }
+    drawClips();
+  }
+  const waiting = state.clips && state.clips.watching && !state.clips.watching.error;
+  if (waiting && document.getElementById('clip-card')) clipTimer = setTimeout(loadClips, 5000);
+}
+
+app.addEventListener('submit', async (ev) => {
+  if (!ev.target.closest('[data-clip-watch]')) return;
+  ev.preventDefault();
+  const link = document.getElementById('clip-link').value;
+  try {
+    await api('POST', '/api/clips/watch', { project: state.project, link });
+  } catch (e) {
+    if (state.clips) state.clips.watching = { error: e.message };
+    drawClips();
+    return;
+  }
+  loadClips();
+});
+app.addEventListener('input', (ev) => {
+  if (ev.target.id !== 'clip-find') return;
+  const ui = clipUi(), list = clipList();
+  ui.find = ev.target.value;
+  document.getElementById('clip-items').innerHTML = clipItemsHtml(list, ui, ui.picked.size >= state.clips.at_once);
+});
+app.addEventListener('change', (ev) => {
+  const ui = clipUi();
+  if (ev.target.id === 'clip-pick-video') { Object.assign(ui, { video: ev.target.value, picked: new Set(), find: '', note: '' }); drawClips(); return; }
+  if (!ev.target.dataset || ev.target.dataset.clip === undefined) return;
+  const i = Number(ev.target.dataset.clip);
+  if (ev.target.checked) ui.picked.add(i); else ui.picked.delete(i);
+  ui.note = '';
+  drawClips();
+});
+app.addEventListener('click', async (ev) => {
+  if (ev.target.closest('[data-clip-settings]')) { openSettings(); return; }
+  if (ev.target.closest('[data-clip-top]')) { goToPlace('analytics'); return; }
+  if (!ev.target.closest('[data-clip-ideas]')) return;
+  const ui = clipUi(), list = clipList(), project = state.project;
+  if (!ui.picked.size || ui.busy) return;
+  ui.busy = 'ideas'; ui.note = 'This takes a minute or two.';
+  drawClips();
+  try {
+    const res = await api('POST', '/api/clips/ideas', { project, video_id: list.video_id, clips: [...ui.picked] });
+    ui.picked = new Set();
+    ui.note = `Added as ${fmtRanges(res.numbers).split(',').map(x => '#' + x.trim()).join(', ')}. Read them under Ideas, then write their scripts.`;
+    if (state.project === project) { await refreshStatusCounts(); if (state.tales) state.tales.ideasOpen = true; await reloadTalesRows(); }
+  } catch (e) {
+    ui.note = `Not written: ${e.message}`;
+  } finally {
+    ui.busy = '';
+    if (state.project === project) loadClips();
+  }
+});
+
+// Top videos on YouTube, on the Numbers page. Asked only by its button and
+// kept only on this page: a reload forgets it (YouTube's 30-day rule, and
+// the user's choice). Other channels' figures never mix with this one's.
+function topVideosHtml() {
+  const t = state.topVideos && state.topVideos.project === state.project ? state.topVideos : { words: '', period: 'year', length: 'any', same: true };
+  const opts = (list, on) => list.map(([v, label]) => `<option value="${v}"${v === on ? ' selected' : ''}>${label}</option>`).join('');
+  const mins = s => s == null ? '' : s >= 3600 ? `${Math.floor(s / 3600)}:${String(Math.floor(s / 60) % 60).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}` : `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+  const row = v => `<li class="tv-item">
+      <div class="tv-text"><a href="${esc(v.url)}" target="_blank" rel="noopener">${esc(v.title)}</a>
+        <span class="muted">${[esc(v.channel), v.published_at ? new Date(v.published_at).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' }) : '', mins(v.seconds)].filter(Boolean).join(' · ')}</span>
+        <span class="muted">${[v.views == null ? '' : `${nbNum(v.views)} views`, v.likes == null ? '' : `${nbNum(v.likes)} likes`, v.comments == null ? '' : `${nbNum(v.comments)} comments`].filter(Boolean).join(' · ')}</span></div>
+      <div class="tv-do"><button type="button" data-tv-copy="${esc(v.url)}">Copy link</button><button type="button" data-tv-ideas="${esc(v.url)}">Get ideas</button></div>
+    </li>`;
+  return `<div class="nb-card-head"><h3>Top videos on YouTube</h3></div>
+    <p class="nb-note">The most watched videos of any channel. Nothing here is saved.</p>
+    <form class="tv-form" data-tv-search>
+      <label class="tv-words">Words<input id="tv-words" type="search" maxlength="200" value="${esc(t.words)}"></label>
+      <label>Published<select id="tv-period">${opts([['month', 'Past month'], ['year', 'Past year'], ['any', 'Any time']], t.period)}</select></label>
+      <label>Length<select id="tv-length">${opts([['any', 'Any'], ['short', 'Under 4 min'], ['medium', '4 to 20 min'], ['long', 'Over 20 min']], t.length)}</select></label>
+      <label class="tv-same"><input type="checkbox" id="tv-same"${t.same ? ' checked' : ''}> Same category as this channel</label>
+      <button type="submit" class="btn-primary"${t.busy ? ' disabled' : ''}>${t.busy ? 'Searching...' : 'Search'}</button>
+    </form>
+    ${t.error ? `<p class="clip-error m-0" role="alert">Not found: ${esc(t.error)}</p>` : ''}
+    ${t.videos ? (t.videos.length ? `<ol class="tv-list">${t.videos.map(row).join('')}</ol><p class="nb-note m-0">From YouTube.</p>` : '<p class="nb-note m-0">Nothing found. Try other words.</p>') : ''}`;
+}
+function drawTopVideos() {
+  const card = document.getElementById('top-videos');
+  if (card) card.innerHTML = topVideosHtml();
+}
+app.addEventListener('submit', async (ev) => {
+  if (!ev.target.closest('[data-tv-search]')) return;
+  ev.preventDefault();
+  const val = id => document.getElementById(id).value;
+  const t = state.topVideos = { project: state.project, words: val('tv-words').trim(), period: val('tv-period'), length: val('tv-length'),
+                                same: document.getElementById('tv-same').checked, busy: true };
+  drawTopVideos();
+  try {
+    t.videos = (await api('POST', '/api/youtube/top', { project: t.project, words: t.words, period: t.period, length: t.length, same_category: t.same })).videos;
+  } catch (e) { t.error = e.message; }
+  t.busy = false;
+  if (state.topVideos === t) drawTopVideos();
+});
+app.addEventListener('click', async (ev) => {
+  const copy = ev.target.closest('[data-tv-copy]'), use = ev.target.closest('[data-tv-ideas]');
+  if (copy) {
+    try { await navigator.clipboard.writeText(copy.dataset.tvCopy); copy.textContent = 'Copied'; }
+    catch (e) { copy.textContent = 'Copy failed'; }
+    setTimeout(() => { copy.textContent = 'Copy link'; }, 1500);
+  } else if (use) {
+    clipUi().link = use.dataset.tvIdeas;
+    const field = document.getElementById('clip-link');
+    if (field) field.value = clipUi().link;
+    if (state.tales && state.tales.project === state.project) state.tales.ideasOpen = true; else state.openIdeas = true;
+    await goToPlace('tales');
+  }
+});
+
 function manageNumbersKey() { return `manageNumbers:${state.project}`; }
 
 function manageForm() {
@@ -13255,6 +13523,7 @@ function renderAnalyticsTab() {
       + nbChartCard('bynumber', 'Stay rate over time', `Dots are single ${esc(videoLabel(true))}; the line is the median of each 7 in a row.`)
       + '</div>' + numbersGroupsHtml(sm) : ''}
     ${hasData ? analyticsAiReviewHtml(a.ai_review, hasData, a.ai_review_current, a.judge_best_by) : ''}
+    <section class="card nb-card" id="top-videos">${topVideosHtml()}</section>
     <p class="nb-note">Views, likes and comments are live. Stay rate, the first-days figures and the charts come from YouTube's reports, 1 to 3 days behind.
       <span class="mf-help" title="Live counts match Studio to the minute. Reports are YouTube's day-by-day figures; the last 3 days can still change. The two are never added together.">?</span></p>`;
   drawNumbersCharts();

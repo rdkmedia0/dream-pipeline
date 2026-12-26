@@ -203,6 +203,55 @@ def _fetch_video_snippets(v3_client, video_ids):
     return snippets
 
 
+TOP_PERIODS = {"month": 30, "year": 365, "any": None}
+TOP_LENGTHS = ("short", "medium", "long", "any")     # YouTube's own: under 4 minutes, 4 to 20, over 20
+
+
+def _iso_seconds(duration):
+    """"PT1H2M3S" -> 3723, None when YouTube gives none (a live stream)."""
+    m = re.fullmatch(r"P(?:(\d+)D)?T?(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?", duration or "")
+    if not m or not any(m.groups()):
+        return None
+    d, h, mi, s = (int(x or 0) for x in m.groups())
+    return ((d * 24 + h) * 60 + mi) * 60 + s
+
+
+def top_videos(v3_client, words="", period="year", length="any", category_id=None, n=25):
+    """The most watched videos on YouTube for some words, most views first.
+
+    Asked only when someone presses Search, and never saved: YouTube wants
+    data like this gone or refreshed after 30 days, and the user chose not
+    to keep it at all. No score of our own is worked out from it either
+    (YouTube's policy on derived metrics). One of the 100 searches a day."""
+    words = " ".join(str(words or "").split())[:200]
+    if not words and not category_id:
+        raise ValueError("Type what to look for.")
+    ask = {"part": "id", "type": "video", "order": "viewCount", "maxResults": n}
+    if words:
+        ask["q"] = words
+    if category_id:
+        ask["videoCategoryId"] = str(category_id)
+    if length in TOP_LENGTHS and length != "any":
+        ask["videoDuration"] = length
+    days = TOP_PERIODS.get(period)
+    if days:
+        ask["publishedAfter"] = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    found = v3_client.search().list(**ask).execute()
+    ids = [i["id"]["videoId"] for i in found.get("items", []) if (i.get("id") or {}).get("videoId")]
+    if not ids:
+        return []
+    details = v3_client.videos().list(part="snippet,statistics,contentDetails", id=",".join(ids)).execute()
+    out = []
+    for item in details.get("items", []):
+        snippet, stats = item.get("snippet") or {}, item.get("statistics") or {}
+        number = lambda key: int(stats[key]) if stats.get(key) is not None else None    # hidden is not zero
+        out.append({"video_id": item["id"], "url": f"https://youtu.be/{item['id']}", "title": snippet.get("title") or "",
+                    "channel": snippet.get("channelTitle") or "", "published_at": snippet.get("publishedAt"),
+                    "seconds": _iso_seconds((item.get("contentDetails") or {}).get("duration")),
+                    "views": number("viewCount"), "likes": number("likeCount"), "comments": number("commentCount")})
+    return sorted(out, key=lambda v: -(v["views"] or 0))
+
+
 def list_all_channel_video_ids(v3_client):
     """Every public/unlisted/private video on the authenticated channel --
     NOT limited to whatever this project's own index.json happens to have a

@@ -116,6 +116,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import clip_ideas
 import jokes
 import script_formats
 import vram_guard
@@ -260,6 +261,12 @@ DEFAULT_CONFIG = {
     # gemini_text.generate_vision_text. "same": whoever writes, with the
     # model it writes with (v1.33.0, see picture_checker).
     "vision_backend": "same",
+    # Who watches a YouTube video and lists its clips, for ideas ("From a
+    # video", clip_ideas.py): "off" or "gemini". Off until someone turns it
+    # on, since every video is a billed call. Ollama can't be chosen: it
+    # takes pictures, not links, and YouTube's terms don't allow fetching
+    # the file.
+    "clips_backend": "off",
     # fml2v/i2v keyframe image GENERATION (not review/QC -- see
     # vision_backend for that) -- distinct from the other *_backend
     # settings above since this picks between LOCAL ComfyUI generation and
@@ -2019,7 +2026,7 @@ def build_spec_request_payload(number, note=None, workflow=None):
     _genre, style_options = project_genre_and_styles()
     regen_clause = (" existing_spec is this video's current script: keep what still works, fix "
                     "what doesn't." if is_revision else "")
-    return {
+    return _add_clip(number, {
         "workflow": workflow,
         "script_format": video_script_format(existing_spec),
         "mode": "regen" if existing_spec else "new",
@@ -2032,7 +2039,7 @@ def build_spec_request_payload(number, note=None, workflow=None):
         "schema_hint": schema_hint,
         "instructions": script_instructions(note, concept_entry, dedup=not is_revision)
                         + regen_clause + trend_clause,
-    }
+    }, is_revision)
 
 
 ROW_SPEC_FIELDS = tuple(k for k in SPEC_SCHEMA_HINT if k != "workflow")
@@ -2180,7 +2187,7 @@ def build_row_spec_payload(number, locked_fields, note, workflow, show_existing_
     spec_path = DATA_DIR / f"spec_{number:03d}.json"
     existing_spec = json.loads(spec_path.read_text(encoding="utf-8")) if spec_path.exists() else None
     _genre, style_options = project_genre_and_styles()
-    return {
+    return _add_clip(number, {
         "workflow": workflow,
         "script_format": video_script_format(existing_spec),
         "visual_style": tale_visual_style(existing_spec, style_options),
@@ -2194,7 +2201,7 @@ def build_row_spec_payload(number, locked_fields, note, workflow, show_existing_
         "instructions": script_instructions(note, concept_entry, locked_fields=locked_fields,
                                             dedup=not is_revision)
                         + trend_clause + revision_clause,
-    }
+    }, is_revision)
 
 
 def _text_only_refusal(number, blank):
@@ -2779,7 +2786,87 @@ def set_concept_idea(number, title, idea, line=""):
     if entry["has_spec"] or entry["has_video"] or entry["published"] or entry["taken_by"]:
         raise SystemExit(f"[dream_step] #{number} already has a script or a video, so its idea is fixed. Edit the script instead.")
     _keep_copy(find_concept_list_path(), "concepts")
+    _rename_idea_source(entry["title"], title)
     replace_concept_entry(number, f'{title} — {idea.rstrip(".")}. "{line.replace(chr(34), chr(39))}"')
+
+
+def _idea_sources_path():
+    return DATA_DIR / "idea_sources.json"
+
+
+def idea_source(number):
+    """The clip #number's idea was written from (add_clip_ideas), or None:
+    {"video_id", "url", "start", "who", "action", ...}. Kept by the idea's
+    title, not its number: ideas move to other numbers."""
+    path = _idea_sources_path()
+    entry = master_list_concept_entry(number) if path.exists() else None
+    title = _same_title_key(parse_concept_entry(entry)[0]) if entry else ""
+    return load_json(path, {}).get(title) if title else None
+
+
+def _rename_idea_source(old, new):
+    sources = load_json(_idea_sources_path(), {})
+    source = sources.pop(_same_title_key(old), None) if old else None
+    if source:
+        sources[_same_title_key(new)] = source
+        _idea_sources_path().write_text(json.dumps(sources, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+CLIP_IDEAS_AT_ONCE = 10
+
+
+def add_clip_ideas(project_name, video_id, picked):
+    """One new idea for each picked clip (its place in the kept list) of a
+    watched video, in empty slots first and then at the end of the plan.
+    Returns their numbers. Written by whoever writes here, from the words
+    Gemini gave: no picture or video of the clip is used."""
+    watched = next((x for x in clip_ideas.lists(DATA_DIR / "clips") if x["video_id"] == video_id), None)
+    if watched is None:
+        raise SystemExit("[dream_step] this video's list of clips is no longer here. Watch it again.")
+    picked = sorted(set(int(i) for i in picked))
+    if not picked or picked[0] < 0 or picked[-1] >= len(watched["clips"]):
+        raise SystemExit("[dream_step] pick at least one clip from the list.")
+    if len(picked) > CLIP_IDEAS_AT_ONCE:
+        raise SystemExit(f"[dream_step] at most {CLIP_IDEAS_AT_ONCE} clips at once.")
+    clips = [watched["clips"][i] for i in picked]
+    payload = build_concepts_request_payload(project_name, len(clips), web_search_available=False)
+    numbers = payload["numbers"]
+    payload["clips"] = [{"clip": n, **{k: c[k] for k in clip_ideas.FIELDS if k != "start"}} for n, c in enumerate(clips, 1)]
+    payload["schema_hint"] = [{"clip": "int -- the clip it comes from", **payload["schema_hint"][0]}]
+    payload["instructions"] = (
+        f"clips are moments from somebody else's video, described in words. Write exactly {len(clips)} ideas for "
+        f"THIS PROJECT as a JSON array matching schema_hint, one for each clip, numbered {', '.join(map(str, numbers))}. "
+        "Keep what makes the clip work: what is done and how it goes. Everything else is new and this project's own: "
+        "the characters, the place, the words and the title. Don't repeat what people say in the clip, and don't use a "
+        "real person or a character that belongs to someone. The descriptions can be wrong in places; leave out what "
+        "makes no sense. What an idea is about and its tone follow THIS PROJECT'S RULES. Each must be distinct from the "
+        "others and from existing_list_tail and recent_titles.")
+    response, _history = _creative_completion(_render_creative_prompt(payload, rules_for="ideas"))
+    if isinstance(response, dict):      # one idea sometimes comes back without its list
+        response = next((v for v in response.values() if isinstance(v, list)), [response])
+    commit_concepts_response(project_name, len(clips), response)
+    sources = load_json(_idea_sources_path(), {})
+    said = [e.get("clip") for e in response]
+    in_order = sorted(map(str, said)) != sorted(str(n) for n in range(1, len(clips) + 1))
+    for n, entry in enumerate(response):
+        clip = clips[n if in_order else int(entry["clip"]) - 1]
+        sources[_same_title_key(bare_title(entry["title"]))] = {
+            "video_id": video_id, "url": clip_ideas.clip_url(video_id, clip["start"]), **clip}
+    _idea_sources_path().write_text(json.dumps(sources, indent=2, ensure_ascii=False), encoding="utf-8")
+    return numbers
+
+
+def _add_clip(number, payload, is_revision):
+    """Gives a new script's request the clip its idea came from: how the
+    movement, the camera and the place looked, which one sentence can't say."""
+    source = None if is_revision else idea_source(number)
+    if source:
+        payload["clip"] = {k: source.get(k) for k in clip_ideas.FIELDS if k != "start"}
+        payload["instructions"] += (
+            " clip describes the moment in somebody else's video this idea comes from. Use it for how the movement, the "
+            "camera and the place look, as far as they fit the idea; the characters and every spoken word are this "
+            "project's own.")
+    return payload
 
 
 def list_concept_entries():
@@ -3110,6 +3197,7 @@ def get_manage_row(number):
         "empty_slot": from_concept_list and not title,
         # The idea's own parts, for editing it on its page.
         "concept": concept_parts(master_list_concept_entry(number) or "") if from_concept_list else None,
+        "idea_source": {k: source.get(k) for k in ("url", "start", "who", "action")} if (source := idea_source(number)) else None,
         "title": title,
         "premise": premise,
         "positive_prompt": spec.get("positive_prompt", ""),

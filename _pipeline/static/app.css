@@ -1705,6 +1705,42 @@ body.new-shell:not(.chat-open) .sidebar { display: none; }
    the group tables, the trend and the AI review. Each block is a card with
    the same head (title left, its one control right) so the page reads as
    one system on a phone and a wide window alike. */
+/* ---- From a video, Top videos (v1.34.0) ---- */
+.clip-h { margin: 0 0 4px; font-size: 15px; font-weight: 650; }
+.clip-form { display: flex; flex-direction: column; gap: 6px; }
+.clip-row { display: flex; gap: 8px; }
+.clip-row input { flex: 1 1 auto; min-width: 0; width: auto; }
+.clip-row button { flex: none; min-height: 40px; }
+.clip-hint { font-size: 13px; }
+.clip-error { color: var(--danger); overflow-wrap: anywhere; }
+.clip-lists { display: flex; flex-direction: column; gap: 8px; margin-top: 14px; }
+.clip-items { max-height: 26rem; overflow-y: auto; overscroll-behavior: contain; border: 1px solid var(--border); border-radius: 10px; padding: 0 10px; }
+.clip-item { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 10px; align-items: start; padding: 10px 0; }
+.clip-item + .clip-item { border-top: 1px solid var(--border-soft); }
+.clip-item input { width: 20px; height: 20px; margin: 1px 0 0; }
+.clip-item label { display: block; margin: 0; font-size: 14px; font-weight: 400; line-height: 1.4; }
+.clip-item label > span:not(.chip-n) { display: block; }
+.clip-item label > .muted { font-size: 12.5px; }
+.clip-item a { min-width: 44px; min-height: 32px; text-align: right; font-variant-numeric: tabular-nums; }
+.clip-items > p { padding: 12px 0; }
+.clip-foot { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; }
+.clip-foot button { min-height: 40px; }
+.clip-from { font-size: 13px; }
+.tv-form { display: flex; flex-wrap: wrap; align-items: end; gap: 10px 12px; margin-bottom: 12px; }
+.tv-form label { width: auto; margin: 0; font-size: 13px; }
+.tv-form select, .tv-form input[type="search"] { display: block; margin-top: 4px; min-height: 40px; }
+.tv-form select { width: auto; }
+.tv-form .tv-words { flex: 1 1 14rem; }
+.tv-form .tv-words input { width: 100%; }
+.tv-form .tv-same { display: flex; align-items: center; gap: 8px; min-height: 40px; }
+.tv-form .tv-same input { width: 18px; height: 18px; margin: 0; }
+.tv-form button { min-height: 40px; }
+.tv-list { list-style: none; margin: 0 0 10px; padding: 0; }
+.tv-item { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; padding: 10px 0; border-top: 1px solid var(--border-soft); }
+.tv-text { flex: 1 1 16rem; min-width: 0; display: flex; flex-direction: column; gap: 2px; font-size: 14px; overflow-wrap: anywhere; }
+.tv-text .muted { font-size: 12.5px; font-variant-numeric: tabular-nums; }
+.tv-do { display: flex; gap: 8px; }
+.tv-do button { min-height: 36px; font-size: 13px; }
 .nb-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 14px; }
 .nb-fresh { font-size: 14px; font-variant-numeric: tabular-nums; }
 .nb-fresh.is-stale { color: var(--warning); font-weight: 600; }

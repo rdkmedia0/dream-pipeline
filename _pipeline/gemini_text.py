@@ -178,11 +178,11 @@ def generate_json_with_search(prompt, retries=3, model=None, api_key=None):
         "\n".join(history))
 
 
-def _post(url, body, api_key):
+def _post(url, body, api_key, timeout=180):
     req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), method="POST",
                                  headers={"Content-Type": "application/json", "x-goog-api-key": api_key})
     try:
-        with urllib.request.urlopen(req, timeout=180) as r:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
             return json.loads(r.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
         raise RuntimeError(f"Gemini API error {e.code}: {e.read().decode('utf-8', errors='replace')[:300]}") from e
