@@ -1361,6 +1361,13 @@ def project_jokes():
     return jokes.wanted(_video_defaults().get("jokes"), project_genre_and_styles()[0])
 
 
+def project_joke_shapes_off():
+    """The joke shapes this project doesn't want (Creative tab). Kept as what
+    is off, so that a shape added to the tool later is on."""
+    off = _video_defaults().get("joke_shapes_off")
+    return [name for name in jokes.shape_names() if isinstance(off, list) and name in off]
+
+
 def project_script_format():
     """How this project's scripts are laid out (see script_formats.py)."""
     saved = _video_defaults().get("script_format") if DATA_DIR else None
@@ -1549,6 +1556,9 @@ def creative_fields():
         "style2": styles[1] if len(styles) > 1 else "",
         "guide_strengths": project_guide_strengths(),
         "jokes": project_jokes(),
+        "joke_shapes": [{"id": name, "label": name[:1].upper() + name[1:], "help": f"{what[:1].upper()}{what[1:]}.",
+                         "on": name not in project_joke_shapes_off()} for name, what, _ in jokes.SHAPES],
+        "joke_method": [line.removeprefix("- ") for line in jokes.METHOD.split("\n")],
         "script_format": project_script_format(),
         "jokes_follow_genre": _video_defaults().get("jokes") is None,
         "workflow_settings": project_workflow_settings(),
@@ -2216,12 +2226,12 @@ def add_joke(number, payload, verbose=False):
     context = {k: payload[k] for k in ("human_direction", "master_list_entry", "locked_fields") if payload.get(k)}
     prompt = "\n\n".join(part for part in (
         rules and f"=== THIS PROJECT'S RULES (they decide what the video is and what it may say) ===\n{rules}",
-        f"=== TASK ===\n{jokes.ideas_task()}",
+        f"=== TASK ===\n{jokes.ideas_task(project_joke_shapes_off())}",
         f"Context (JSON):\n{json.dumps(context, indent=2)}",
         "Reply with ONLY a JSON object of this shape, no prose, no markdown fences:\n"
         f"{json.dumps(jokes.IDEAS_SCHEMA)}") if part)
     try:
-        ideas = jokes.read_ideas(_creative_completion(prompt)[0])
+        ideas = jokes.without_repeats(jokes.read_ideas(_creative_completion(prompt)[0]), payload.get("human_direction"))
         if not ideas:
             raise RuntimeError("the answer held no joke with both a picture and a last line")
         joke = ideas[0] if len(ideas) == 1 else jokes.read_pick(_creative_completion(jokes.pick_prompt(ideas))[0], ideas)
@@ -2230,9 +2240,10 @@ def add_joke(number, payload, verbose=False):
     except RuntimeError as e:
         print(f"[dream_step] #{number}: no joke found first ({e}). Writing the script without one.", flush=True)
         return payload
-    if verbose:
-        for idea in ideas:
-            print(f"[dream_step] #{number}: joke idea ({idea['shape']}): {idea['we_see']} \"{idea['last_line']}\"")
+    marks = {id(idea): idea.pop("marks", "") for idea in ideas}     # for the log, not for the script
+    for idea in ideas:
+        print(f"[dream_step] #{number}: joke idea ({idea['shape']}): {idea['we_see']} \"{idea['last_line']}\""
+              + (f" [{marks[id(idea)]}]" if marks[id(idea)] else ""))
     print(f"[dream_step] #{number}: joke chosen from {len(ideas)}: {joke['we_see']} \"{joke['last_line']}\"", flush=True)
     payload["joke"] = joke
     payload["instructions"] += " " + jokes.script_note()
@@ -8084,6 +8095,13 @@ def save_creative_page(project_name, fields, sections, guide_strengths, workflow
     choice = fields["jokes"] if isinstance(fields.get("jokes"), bool) else _video_defaults().get("jokes")
     if choice is not None and choice != jokes.wanted(None, genre):
         defaults["jokes"] = choice
+    # Not sent: they stay as they were.
+    shapes_off = fields["joke_shapes_off"] if isinstance(fields.get("joke_shapes_off"), list) else project_joke_shapes_off()
+    shapes_off = [name for name in jokes.shape_names() if name in shapes_off]
+    if len(shapes_off) == len(jokes.SHAPES):
+        raise ValueError("Leave at least one joke shape on, or turn off Find the joke first.")
+    if shapes_off:
+        defaults["joke_shapes_off"] = shapes_off
     # Not sent: it stays as it was.
     script_format = script_formats.clean(fields.get("script_format") or project_script_format())
     if script_format != script_formats.DEFAULT:

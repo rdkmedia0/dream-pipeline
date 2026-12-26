@@ -57,20 +57,27 @@ def wanted(choice, genre):
     return any(word in genre for word in FUNNY_GENRES)
 
 
-def ideas_task():
-    shapes = "\n".join(f"{i}. {name}: {what}. Example: {example}"
-                       for i, (name, what, example) in enumerate(SHAPES, 1))
+def shape_names():
+    return [name for name, _, _ in SHAPES]
+
+
+def ideas_task(off=()):
+    """off: the names of the shapes this project doesn't want (Creative tab)."""
+    used = [s for s in SHAPES if s[0] not in off] or list(SHAPES)
+    shapes = "\n".join(f"{i}. {name}: {what}. Example: {example}" for i, (name, what, example) in enumerate(used, 1))
+    spread = "one in each of these shapes" if len(used) == IDEA_COUNT else \
+        "in these shapes" if len(used) > 1 else "all in this shape, each with another turn"
     return (
         "Don't write the script yet. Think of the joke this one video is built on. The idea, title or "
-        "direction in the context says what the video is about; keep to it. If the direction asks for a joke or "
-        "a line, every joke here uses it.\n"
-        f"Write {IDEA_COUNT} different jokes for it, one in each of these shapes. The examples only show the "
+        "direction in the context says what the video is about; keep to it. If human_direction asks for a joke or "
+        "a line, every joke here uses it. A last line that comes from anywhere else is only a start: at most one "
+        "joke ends on it, and every other joke has its own last line.\n"
+        f"Write {IDEA_COUNT} different jokes for it, {spread}. The examples only show the "
         f"shape: use none of their people, things or words.\n{shapes}\n\n"
-        "Start each joke from something this subject really does, or something that really happens to it. "
         "For each joke, fill in:\n"
         "- shape: its name from the list\n"
         "- we_see: what happens, in order, in at most 40 plain words. Only things a camera can film, and each "
-        "with its cause. Nothing talks, appears or changes by magic.\n"
+        "with its cause. Nothing appears or changes without a reason.\n"
         "- last_line: the words spoken at the end, at most 9. Said as people talk at home: no jargon, no pun, "
         "no comment on how funny or strange it is.\n"
         "- truth: what the viewer realises at that moment, in a few words"
@@ -78,6 +85,20 @@ def ideas_task():
 
 
 IDEAS_SCHEMA = {"jokes": [{"shape": "string", "we_see": "string", "last_line": "string", "truth": "string"}]}
+
+
+def without_repeats(ideas, direction=""):
+    """One joke per last line: six with the same one leave nothing to choose
+    from (#150, December 2026). A line the person asked for may come back."""
+    def plain(text):
+        return " ".join("".join(c if c.isalnum() else " " for c in text.lower()).split())
+    asked, seen, kept = plain(direction or ""), set(), []
+    for idea in ideas:
+        line = plain(idea["last_line"])
+        if line not in seen or (line and line in asked):
+            kept.append(idea)
+        seen.add(line)
+    return kept
 
 
 def read_ideas(answer):
@@ -109,7 +130,7 @@ def pick_prompt(ideas):
         f"{listed}\n\n"
         "Give each joke four marks from 0 (no) to 3 (very much). Be strict; most marks are 1.\n"
         "- clear: you get it at once from the picture and the last line alone\n"
-        "- caused: everything we see has a cause we also see, and nothing is magic or science fiction\n"
+        "- caused: everything we see has a cause we also see\n"
         "- surprise: you did not expect that line there, and it still fits what we saw\n"
         "- natural: a person at home would say that line in exactly those words\n\n"
         "Reply with ONLY this JSON object, with every joke in it: "
@@ -118,8 +139,11 @@ def pick_prompt(ideas):
 
 
 def read_pick(answer, ideas):
-    """The joke with the most marks, the surprising one on a tie. None when
-    the answer marks none of them."""
+    """The best marked joke. None when the answer marks none of them.
+    Surprise counts double, because plain marks took a tidy joke without a
+    turn over two better ones (#150, December 2026). One nobody gets at all
+    only wins when there is no other. The marks are kept with each joke, for
+    the log."""
     best = None
     marks = answer.get("marks") if isinstance(answer, dict) else None
     for row in marks if isinstance(marks, list) else []:
@@ -127,8 +151,11 @@ def read_pick(answer, ideas):
             n, given = int(row["joke"]), {k: min(3, max(0, int(row.get(k) or 0))) for k in MARKS}
         except (TypeError, ValueError, KeyError, AttributeError):
             continue
-        rank = (sum(given.values()), given["surprise"], -n)
-        if 1 <= n <= len(ideas) and (best is None or rank > best[0]):
+        if not 1 <= n <= len(ideas):
+            continue
+        ideas[n - 1]["marks"] = ", ".join(f"{k} {given[k]}" for k in MARKS)
+        rank = (given["clear"] > 0, sum(given.values()) + given["surprise"], given["surprise"], -n)
+        if best is None or rank > best[0]:
             best = (rank, ideas[n - 1])
     return best and best[1]
 

@@ -82,6 +82,44 @@ class SwitchTest(JokesFixture):
         self.assertIn('oninput="creativePage.jokesSet = true"', source)
 
 
+class ShapesTest(JokesFixture):
+    """The project chooses the kinds of joke (v1.32.0)."""
+
+    def test_all_on_until_one_is_switched_off(self):
+        self.assertTrue(all(s["on"] for s in ds.creative_fields()["joke_shapes"]))
+        shown = self.save(joke_shapes_off=["denial", "unknown"])["joke_shapes"]
+        self.assertEqual([s["id"] for s in shown if not s["on"]], ["denial"])
+        self.assertEqual(ds.project_joke_shapes_off(), ["denial"])
+        self.save()                                         # a save that doesn't name them
+        self.assertEqual(ds.project_joke_shapes_off(), ["denial"])
+        self.save(joke_shapes_off=[])
+        self.assertEqual(ds.project_joke_shapes_off(), [])
+
+    def test_one_stays_on(self):
+        with self.assertRaisesRegex(ValueError, "at least one"):
+            self.save(joke_shapes_off=jokes.shape_names())
+        self.assertEqual(ds.project_joke_shapes_off(), [])
+
+    def test_a_shape_that_is_off_is_not_asked_for(self):
+        self.save(joke_shapes_off=["denial"])
+        _, prompts, _ = self.add([(IDEAS, []), (MARKS, [])])
+        self.assertNotIn("denial", prompts[0])
+        self.assertIn("mix-up", prompts[0])
+        self.assertIn("one in each of these shapes", jokes.ideas_task())
+        self.assertIn("all in this shape", jokes.ideas_task(jokes.shape_names()[1:]))
+
+
+class RepeatsTest(unittest.TestCase):
+    """#150, 25 December 2026: six jokes on the same last line."""
+    ideas = [{"last_line": "Home, please."}, {"last_line": "home please"}, {"last_line": "Not again."}]
+
+    def test_one_joke_per_last_line(self):
+        self.assertEqual([i["last_line"] for i in jokes.without_repeats(self.ideas)], ["Home, please.", "Not again."])
+
+    def test_a_line_the_person_asked_for_may_repeat(self):
+        self.assertEqual(jokes.without_repeats(self.ideas, 'It ends with "Home, please."'), self.ideas)
+
+
 class AddJokeTest(JokesFixture):
     def test_two_requests_then_the_script_is_built_on_the_winner(self):
         payload, prompts, log = self.add([(IDEAS, []), (MARKS, [])])
@@ -90,6 +128,8 @@ class AddJokeTest(JokesFixture):
         self.assertIn("Genre: Comedy", prompts[0])
         self.assertEqual(payload["joke"]["last_line"], "Friendly people here.")
         self.assertIn("Friendly people here.", log)
+        self.assertIn("[clear 1, caused 1, surprise 0, natural 1]", log)
+        self.assertNotIn("marks", payload["joke"])
         prompt = ds._render_creative_prompt(payload)
         self.assertIn("HOW A JOKE WORKS", prompt)
         self.assertEqual(prompt.count("Everything before the last line prepares it"), 1)
@@ -140,8 +180,16 @@ class ReadTest(unittest.TestCase):
     def test_a_tie_goes_to_the_surprising_one(self):
         ideas = jokes.read_ideas(IDEAS)
         row = {"clear": 1, "caused": 1, "surprise": 1, "natural": 1}
-        tie = {"marks": [{"joke": 1, **row}, {"joke": 2, **row, "clear": 0, "surprise": 2}]}
+        tie = {"marks": [{"joke": 1, **row}, {"joke": 2, **row, "caused": 0, "natural": 0, "surprise": 2}]}
         self.assertIs(jokes.read_pick(tie, ideas), ideas[1])
+
+    def test_surprise_counts_double_and_a_joke_nobody_gets_loses(self):
+        ideas = jokes.read_ideas(IDEAS)
+        tidy = {"joke": 1, "clear": 3, "caused": 3, "surprise": 0, "natural": 1}
+        turn = {"joke": 2, "clear": 1, "caused": 1, "surprise": 3, "natural": 2}
+        self.assertIs(jokes.read_pick({"marks": [tidy, turn]}, ideas), ideas[1])
+        self.assertIs(jokes.read_pick({"marks": [tidy, {**turn, "clear": 0}]}, ideas), ideas[0])
+        self.assertEqual(ideas[0]["marks"], "clear 3, caused 3, surprise 0, natural 1")
 
     def test_odd_marks(self):
         ideas = jokes.read_ideas(IDEAS)

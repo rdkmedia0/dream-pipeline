@@ -1956,6 +1956,15 @@ body.new-shell:not(.chat-open) .sidebar { display: none; }
 .cp textarea, .cp-sheet textarea { resize: vertical; }
 /* All of a text box's text shows (cpGrow does it where this is not known). */
 .cp textarea.cp-grow { min-height: 4.6rem; field-sizing: content; }
+.cp-shapes { display: flex; flex-direction: column; margin-top: 4px; }
+.cp-shapes[hidden] { display: none; }
+.cp-shapes-label { font-size: 14px; }
+.cp-shape { display: flex; align-items: flex-start; gap: 10px; min-height: 44px; margin: 0; padding: 8px 0; font-size: 15px; font-weight: 400; cursor: pointer; }
+.cp-shape input { flex: none; width: 18px; height: 18px; margin: 2px 0 0; accent-color: var(--accent); }
+.cp-shape b { display: block; font-weight: 600; }
+.cp-shapes-none { color: color-mix(in srgb, var(--danger) 75%, var(--fg)); }
+.cp-method summary { display: flex; align-items: center; min-height: 44px; font-size: 14px; color: var(--accent); cursor: pointer; }
+.cp-method ul { margin: 0; padding-left: 20px; font-size: 14px; line-height: 1.45; }
 .cp-looks { display: flex; flex-direction: column; gap: 8px; }
 .cp-look { display: flex; align-items: flex-start; gap: 8px; }
 .cp-look textarea { flex: 1; min-width: 0; }

@@ -3567,7 +3567,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.31.0</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.32.0</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
@@ -13873,6 +13873,12 @@ function creativePageHtml(d) {
         <input id="cp-genre" value="${esc(d.genre || '')}" list="cp-genre-options" autocomplete="off"></div>
       <div class="cp-field">
         <div class="cp-label-row"><label class="cp-label" for="cp-jokes">Find the joke first</label>${cpQ('jokes', 'Find the joke first')}<input type="checkbox" role="switch" class="pb-switch cp-switch" id="cp-jokes"${d.jokes ? ' checked' : ''} oninput="creativePage.jokesSet = true"></div>${cpTip('jokes', CP_TIPS.jokes)}
+        <div id="cp-shapes" class="cp-shapes" role="group" aria-labelledby="cp-shapes-label"${d.jokes ? '' : ' hidden'}>
+          <span class="cp-label cp-shapes-label" id="cp-shapes-label">Kinds of joke</span>
+          ${(d.joke_shapes || []).map(s => `<label class="cp-shape"><input type="checkbox" value="${esc(s.id)}"${s.on ? ' checked' : ''}><span><b>${esc(s.label)}</b><span class="cp-help">${esc(s.help)}</span></span></label>`).join('')}
+          <p class="cp-help cp-shapes-none" id="cp-shapes-none" hidden>Leave at least one on.</p>
+          <details class="cp-method"><summary>What the AI is told about jokes</summary><ul>${(d.joke_method || []).map(m => `<li>${esc(m)}</li>`).join('')}</ul></details>
+        </div>
       </div>
       <datalist id="cp-genre-options">${(d.genre_options || []).map(g => `<option value="${esc(g)}">`).join('')}</datalist>
       <div class="cp-field" role="group" aria-labelledby="cp-looks-label">
@@ -14086,6 +14092,7 @@ function cpCollect() {
     fields: {
       genre: q('#cp-genre').value.trim(),
       jokes: q('#cp-jokes').checked,
+      joke_shapes_off: [...root.querySelectorAll('#cp-shapes input:not(:checked)')].map(el => el.value),
       styles: [...root.querySelectorAll('#cp-looks textarea')].map(t => t.value.replace(/\s+/g, ' ').trim()).filter(Boolean),
       concept_directive: q('#cp-directive').value,
       duration_s,
@@ -14133,7 +14140,7 @@ function cpSetSetting(key, value) {
 function cpChanges(now, was) {
   const f = now.fields, g = was.fields;
   const pairs = [
-    [f.genre, g.genre], [f.jokes, g.jokes], [f.styles.join('\n'), g.styles.join('\n')],
+    [f.genre, g.genre], [f.jokes, g.jokes], [f.joke_shapes_off.join('|'), g.joke_shapes_off.join('|')], [f.styles.join('\n'), g.styles.join('\n')],
     [f.concept_directive.trim(), g.concept_directive.trim()],
     [f.duration_s, g.duration_s], [f.resolution, g.resolution], [f.default_workflow_id, g.default_workflow_id],
     [f.script_format, g.script_format],
@@ -14170,6 +14177,8 @@ function updateCreativeState() {
     document.getElementById('cp-jokes').checked = (d.funny_genres || []).some(w => genre.includes(w));
   }
   const now = cpCollect();
+  document.getElementById('cp-shapes').hidden = !now.fields.jokes;
+  document.getElementById('cp-shapes-none').hidden = !!root.querySelector('#cp-shapes input:checked');
   CP_WEIGHTS.forEach(([k]) => { document.getElementById(`cp-w-${k}-out`).textContent = now.guide_strengths[k].toFixed(2); });
   const wf = cpWorkflow(now.fields.default_workflow_id), wfNote = document.getElementById('cp-workflow-note');
   cpDrawAdvanced();
