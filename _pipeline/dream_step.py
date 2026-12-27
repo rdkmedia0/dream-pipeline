@@ -2246,7 +2246,7 @@ def add_joke(number, payload, verbose=False):
 
 
 def write_row_spec(number, workflow, fields, note, verbose=False, show_existing_for_note=False,
-                   text_only=False, workflow_id=None, script_format=None, script_source=None):
+                   text_only=False, workflow_id=None, script_format=None, script_source=None, new_idea=False):
     """One manage-table row's spec write -- fields is every editable base
     field as currently shown in the table (blank string for "not filled
     in"). Non-blank fields are locked verbatim; blank ones are always
@@ -2274,9 +2274,20 @@ def write_row_spec(number, workflow, fields, note, verbose=False, show_existing_
     off by default (the Manage table's own note field stays a blind
     rewrite); set True by the video-review feedback flow, where the
     model needs to see and revise the current content, not invent
-    something unrelated."""
+    something unrelated.
+
+    new_idea: the video there is moved away or deleted right after (see
+    write_row_with_title), so its lock doesn't count."""
     spec_path = DATA_DIR / f"spec_{number:03d}.json"
     existing_on_disk = json.loads(spec_path.read_text(encoding="utf-8")) if spec_path.exists() else {}
+    lock = None if new_idea else script_lock(number)
+    if lock == "approved":
+        refuse_if_locked(number)
+    elif lock and existing_on_disk:
+        _keep_uploaded_script(number, fields, note, existing_on_disk)
+        workflow = existing_on_disk.get("workflow") or workflow
+        workflow_id = existing_on_disk.get("workflow_id")
+        script_format = script_source = None
     naive_locked_fields = {k: v for k, v in fields.items() if k in ROW_SPEC_FIELDS and (v or "").strip()}
     blank = [k for k in ROW_SPEC_FIELDS if k not in naive_locked_fields]
     if text_only:
@@ -2345,6 +2356,38 @@ def write_row_spec(number, workflow, fields, note, verbose=False, show_existing_
                           f"passed validation after several tries -- see the attempts "
                           f"above for exactly what it got wrong. Try a clearer creative "
                           f"direction, or fill in the field(s) yourself instead.")
+
+
+def script_lock(number):
+    """Why this video's script and pictures can't change now: "uploaded",
+    "approved", or None. The user's rule (27 December 2026): an approved or
+    uploaded video always keeps what it was made with, so its text never
+    belongs to another version. Changing it starts with moving it back."""
+    if number in _published_numbers():
+        return "uploaded"
+    if any(e.get("number") == number and e.get("location") == "reviewed" and e.get("video_file")
+           for e in list_media_folders(None)):
+        return "approved"
+    return None
+
+
+def refuse_if_locked(number):
+    """Stops a change to the script or pictures of an approved or uploaded video."""
+    lock = script_lock(number)
+    if lock == "uploaded":
+        raise SystemExit(f"[dream_step] #{number} is on YouTube, so its script and pictures stay as they are. "
+                         "Its title, description and tags can still change. Nothing was saved.")
+    if lock:
+        raise SystemExit(f"[dream_step] #{number} is approved, so its script and pictures stay as they are. "
+                         "Move the video back from approved to change them. Nothing was saved.")
+
+
+def _keep_uploaded_script(number, fields, note, existing):
+    """An uploaded video's text goes back to YouTube, so it can still be
+    corrected; a new script can't be saved with it."""
+    if note or any((fields.get(k) or "").strip() != (existing.get(k) or "").strip()
+                   for k in ("positive_prompt", "negative_prompt") if (existing.get(k) or "").strip()):
+        refuse_if_locked(number)
 
 
 def rewrite_refusal(number):
@@ -2561,6 +2604,13 @@ def write_row_keyframes(number, workflow, fields, verbose=False, text_only=False
     if workflow not in ("i2v", "fml2v"):
         return
     before = load_json(DATA_DIR / f"spec_{number:03d}.json", {})
+    if script_lock(number):
+        saved = before.get("fml2v_keyframe_prompts") if workflow == "fml2v" else {
+            "i2v_generate_image_prompt": before.get("i2v_generate_image_prompt")}
+        saved = saved if isinstance(saved, dict) else {}
+        if any((v or "").strip() != (saved.get(k) or "").strip() for k, v in fields.items()):
+            refuse_if_locked(number)
+        return
     picked, workflow_id = workflow_id, _workflow_id_for(before, workflow, workflow_id)
     if picked and before.get("workflow") == workflow and before.get("workflow_id") != workflow_id:
         merge_and_write_spec(number, {"workflow_id": workflow_id})
@@ -2642,6 +2692,17 @@ def _settle_changed_prompts(number, workflow, saved, typed, keep_pictures):
         delete_slot_image(number, slot)
         print(f"[dream_step] #{number}: {names[slot]} has a new description, so the next render draws it "
               f"again. The picture it had is kept as a previous image.", flush=True)
+
+
+def picture_stamps(number):
+    """{slot: a text that changes when that slot's picture does}."""
+    stamps = {}
+    for slot in ("image", "first", "middle", "last"):
+        path = resolve_slot_image_lenient(number, None, slot)
+        if path is not None:
+            info = path.stat()
+            stamps[slot] = f"{info.st_mtime_ns:x}-{info.st_size:x}"
+    return stamps
 
 
 def resolve_slot_image_lenient(number, workflow, slot):
@@ -3252,6 +3313,9 @@ def get_manage_row(number):
         "workflow_id": chosen["id"] if chosen else spec.get("workflow_id"),
         "image_status": {"single": single_ok, "triple": triple_ok},
         "slot_has_image": slot_has_image,
+        # Changes with the picture: the page's address for it, so a browser
+        # never shows the one that was there before.
+        "picture_stamps": picture_stamps(number),
         "pictures": pictures,
         "real_images_present": real_images_present,
         "staged_slots": staged_slots,
@@ -5480,7 +5544,73 @@ def move_media_folder(folder_name, from_location, to_location):
         raise SystemExit(f"[dream_step] a folder named {folder_name!r} already exists "
                           f"in {to_location} -- resolve the conflict by hand first")
     shutil.move(str(src), str(dest))
-    return dest
+    back = None
+    if to_location == "reviewed":
+        try:
+            back = own_script_back(dest)
+        except Exception:
+            # Approved with another version's script is the very thing the
+            # lock is for, so then it isn't approved either.
+            shutil.move(str(dest), str(src))
+            raise
+    return {"folder": str(dest), "script_back": back}
+
+
+# What says that a row was changed after its video was made. Paths, seeds and
+# settings can differ without the script or a picture being another one.
+_MADE_FROM = ("positive_prompt", "negative_prompt", "workflow", "workflow_id", "fml2v_keyframe_prompts",
+              "i2v_generate_image_prompt", "fml2v_guide_strengths")
+
+
+def own_script_back(folder):
+    """Approving a video: if its row has a newer script or pictures by now,
+    put back what this video was made with (#194 and #200 were approved with
+    the script of a version that was never kept). With another script, the
+    premise, description and tags written for it go back too: they are what
+    YouTube would get. The newer script is copied to _data/replaced/ and
+    newer pictures go to the earlier ones. Returns what came back, ["script",
+    "pictures"], or None when nothing had changed or no record says."""
+    m = re.match(rf"^{re.escape(get_episode_label())} #(\d+) ", folder.name)
+    number = int(m.group(1)) if m else None
+    if number is None:
+        return None
+    spec_path = DATA_DIR / f"spec_{number:03d}.json"
+    spec = load_json(spec_path, {})
+    if not spec or render_folder_name(get_episode_label(), number, spec.get("title", "")) != folder.name:
+        return None
+    made_with = folder / MADE_WITH_DIR
+    exact = (made_with / "spec.json").is_file()
+    sidecar = folder / f"{folder.name}.txt"
+    if exact:
+        source = load_json(made_with / "spec.json", {})
+    elif sidecar.is_file():
+        source = {k: v for k, v in parse_render_sidecar(sidecar.read_text(encoding="utf-8")).items() if v}
+    else:
+        return None
+    same = lambda a, b: (a or "").strip() == (b or "").strip() if isinstance(a or b or "", str) else a == b
+    changed = [k for k in _MADE_FROM if k in source and not same(source[k], spec.get(k))]
+    pictures = sorted((made_with / "pictures").iterdir()) if (made_with / "pictures").is_dir() else []
+    there = {p.stem: _picture_fingerprint(p) for p in folder.iterdir()
+             if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS and not p.name.startswith("_")}
+    waiting = [slot for slot in ("first", "middle", "last") if staged_upload_path(number, slot)]
+    new_pictures = bool(waiting) or any(there.get(p.stem) != _picture_fingerprint(p) for p in pictures)
+    if not changed and not new_pictures:
+        return None
+    for slot in waiting:
+        clear_staged_upload(number, slot)
+    _pictures_back(number, folder, pictures)
+    fields = {k: v for k, v in source.items() if _is_render_input(k) or k in ("script_format", "script_source")}
+    if "positive_prompt" in changed:
+        fields.update({k: source[k] for k in ("premise", "description", "tags") if source.get(k)})
+    restored = _spec_with(spec, fields, folder, pictures, exact)
+    if restored != spec:
+        _keep_copy(spec_path, f"spec_{number:03d}")
+        spec_path.write_text(json.dumps(restored, indent=2), encoding="utf-8")
+        if restored.get("premise") != spec.get("premise"):
+            sync_master_list_entry(number, restored.get("title"), restored.get("premise"))
+    back = (["script"] if changed else []) + (["pictures"] if new_pictures else [])
+    print(f"[dream_step] #{number}: put back the {' and '.join(back)} its approved video was made with", flush=True)
+    return back
 
 
 _SIDECAR_HEADERS = ("POSITIVE PROMPT", "NEGATIVE PROMPT",
@@ -5875,7 +6005,7 @@ def write_row_with_title(number, workflow, fields, note, title_choice=None, **op
 
     videos = _videos_of(number)
     try:
-        write_row_spec(number, workflow, fields, note, **options)
+        write_row_spec(number, workflow, fields, note, new_idea=title_choice != "rename", **options)
         if title_choice == "rename":
             for v in videos:
                 retitle_media_folder(v["folder"], v["location"])
@@ -6674,6 +6804,41 @@ def delete_reserve(folder_name, location, take_id):
     shutil.rmtree(_resolve_reserve_take(folder_name, location, take_id)[1])
 
 
+def _pictures_back(number, folder, pictures):
+    """Make these the pictures in a render folder. One there that isn't
+    among them goes to the row's earlier pictures."""
+    if not pictures:
+        return
+    coming_back = {_picture_fingerprint(p) for p in pictures}
+    for p in list(folder.iterdir()):
+        if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS and not p.name.startswith("_"):
+            # Usually the current video's own, which are in the reserve
+            # with it; but one may be a picture for the next take.
+            if p.stem in IMAGE_SLOT_STEMS.values() and _picture_fingerprint(p) not in coming_back:
+                keep_earlier_picture(number, p.stem, p)
+            else:
+                p.unlink()
+    for p in pictures:
+        shutil.copy2(p, folder / p.name)
+
+
+def _spec_with(spec, fields, folder, pictures, exact):
+    """A row's spec with what a video was made from put back. exact: fields
+    are the whole record, so what isn't in them wasn't used."""
+    kept = {k: v for k, v in spec.items() if not _is_render_input(k)} if exact else dict(spec)
+    restored = {**kept, **fields}
+    if pictures and restored.get("workflow") == "fml2v":
+        # Where the pictures are now: the recorded paths name the folder
+        # as it was then, and a Rename or Renumber may have changed it.
+        for p in pictures:
+            field = {"1": "fml2v_first_image", "2": "fml2v_middle_image", "3": "fml2v_last_image"}.get(p.stem)
+            if field:
+                restored[field] = rel_path_str(folder / p.name, DREAMS_ROOT)
+    elif len(pictures) == 1 and restored.get("workflow") == "i2v":
+        restored["image_path"] = rel_path_str(folder / pictures[0].name, DREAMS_ROOT)
+    return restored
+
+
 def restore_reserve(folder_name, location, take_id):
     """Swap a kept video with the current one: the current video takes its
     place in the reserve, so a restore can itself be undone and never
@@ -6721,34 +6886,13 @@ def restore_reserve(folder_name, location, take_id):
             shutil.copy2(take / name, tmp)
             tmp.replace(dest)
     pictures = sorted((made_with / "pictures").iterdir()) if (made_with / "pictures").is_dir() else []
-    if pictures:
-        coming_back = {_picture_fingerprint(p) for p in pictures}
-        for p in list(folder.iterdir()):
-            if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS and not p.name.startswith("_"):
-                # Usually the current video's own, which are in the reserve
-                # with it; but one may be a picture for the next take.
-                if p.stem in IMAGE_SLOT_STEMS.values() and _picture_fingerprint(p) not in coming_back:
-                    keep_earlier_picture(number, p.stem, p)
-                else:
-                    p.unlink()
-        for p in pictures:
-            shutil.copy2(p, folder / p.name)
+    _pictures_back(number, folder, pictures)
     shutil.rmtree(folder / MADE_WITH_DIR, ignore_errors=True)
     if exact:
         shutil.copytree(made_with, folder / MADE_WITH_DIR)
 
     if source:
-        kept = {k: v for k, v in spec.items() if not _is_render_input(k)} if exact else dict(spec)
-        restored = {**kept, **{k: v for k, v in source.items() if _is_render_input(k)}}
-        if pictures and restored.get("workflow") == "fml2v":
-            # Where the pictures are now: the recorded paths name the folder
-            # as it was then, and a Rename or Renumber may have changed it.
-            for p in pictures:
-                field = {"1": "fml2v_first_image", "2": "fml2v_middle_image", "3": "fml2v_last_image"}.get(p.stem)
-                if field:
-                    restored[field] = rel_path_str(folder / p.name, DREAMS_ROOT)
-        elif len(pictures) == 1 and restored.get("workflow") == "i2v":
-            restored["image_path"] = rel_path_str(folder / pictures[0].name, DREAMS_ROOT)
+        restored = _spec_with(spec, {k: v for k, v in source.items() if _is_render_input(k)}, folder, pictures, exact)
         if restored != spec:
             _keep_copy(spec_path, f"spec_{number:03d}")
             spec_path.write_text(json.dumps(restored, indent=2), encoding="utf-8")

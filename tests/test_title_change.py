@@ -110,7 +110,10 @@ class TitleChangeTest(Fixture):
         self.assertFalse(result["ok"])
         self.assertIn("on YouTube", result["log"])
         self.assertEqual(self.everything(), before)
-        self.assertTrue(self.save_title(n=2, choice="rename")["ok"])
+        # A title can be corrected there; another script can't be saved with it.
+        self.assertFalse(self.save_title(n=2, choice="rename")["ok"])
+        own = {"negative_prompt": "blurry", **{k: self.load("spec_002.json")[k] for k in ("positive_prompt",)}}
+        self.assertTrue(self.save_title(n=2, choice="rename", fields=own)["ok"])
         self.assertTrue(self.lines()[2]["published"])
 
     def test_after_its_date_it_keeps_its_number(self):

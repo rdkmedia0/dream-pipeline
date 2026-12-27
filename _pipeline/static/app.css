@@ -2478,3 +2478,10 @@ a.st-file-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 
   .tc-table th:nth-child(2), .tc-table td:nth-child(2):not([colspan]) { display: none; }
   .tv-item .tv-text { flex-basis: calc(100% - 160px); }
 }
+
+/* An approved video's text and pictures (v1.39.0) */
+.tp-lock { border: 0; margin: 0; padding: 0; min-width: 0; }
+.tp-locked { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.5rem 1rem; margin: 0 0 1rem; padding: 0.6rem 0.8rem; border: 1px solid var(--border); border-radius: 8px; }
+.tp-lock:disabled textarea, .tp-lock:disabled input { color: inherit; opacity: 0.85; }
+#tale-page .tp-lock:disabled .mf-file-btn { opacity: 0.55; pointer-events: none; }
+#tale-page.tp-uploaded td[data-field="positive_prompt"] .mf-cell-clear { display: none; }

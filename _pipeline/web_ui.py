@@ -518,6 +518,7 @@ def h_accept_feedback(qs, body):
     if not isinstance(content, dict):
         raise ValueError("content (the approved revision) is required")
     ds.resolve_project_globals(project)
+    ds.refuse_if_locked(number)
     ds.accept_feedback_revision(number, content)
     global FEEDBACK_WORKER_RUNNING
     with FEEDBACK_QUEUE_LOCK:
@@ -1706,8 +1707,8 @@ def _refuse_folder_in_use(project, folder):
 
 def h_move_video(qs, body):
     _refuse_folder_in_use(_project_from_body(body), body["folder"])
-    ds.move_media_folder(body["folder"], body["from"], body["to"])
-    return {"ok": True}
+    moved = ds.move_media_folder(body["folder"], body["from"], body["to"])
+    return {"ok": True, "script_back": moved["script_back"]}
 
 
 def h_restore_reserve(qs, body):
@@ -2040,6 +2041,8 @@ def h_manage_clear_content(qs, body):
     (an already-rendered video)."""
     _project_from_body(body)
     numbers = [int(n) for n in (body.get("numbers") or [])]
+    for n in numbers:   # all of them first: nothing is cleared when one can't be
+        ds.refuse_if_locked(n)
     for n in numbers:
         ds.clear_spec_content(n)
     return {"ok": True, "cleared": len(numbers)}
@@ -2064,6 +2067,7 @@ def h_keyframes_row_save(qs, body):
 
 def h_image_upload(qs, body):
     _project_from_body(body)
+    ds.refuse_if_locked(int(body["number"]))
     number = int(body["number"])
     slot = body["slot"]
     filename = body.get("filename") or ""
@@ -2083,6 +2087,7 @@ def h_manage_earlier_pictures(qs, body):
 
 def h_manage_use_earlier_picture(qs, body):
     _project_from_body(body)
+    ds.refuse_if_locked(int(body["number"]))
     ds.use_earlier_picture(int(body["number"]), body["slot"], body["id"])
     return {"ok": True}
 
@@ -2102,6 +2107,7 @@ def h_manage_generate_keyframe_image(qs, body):
     tweak the prompt and try it immediately without a separate Save
     first."""
     _project_from_body(body)
+    ds.refuse_if_locked(int(body["number"]))
     number = int(body["number"])
     workflow, _ = _workflow_of(body)
     slot = body["slot"]
@@ -2187,6 +2193,7 @@ def h_manage_clear_staged_image(qs, body):
 def h_manage_delete_image(qs, body):
     """Takes a picture out of its slot; it is kept as a previous image."""
     _project_from_body(body)
+    ds.refuse_if_locked(int(body["number"]))
     number = int(body["number"])
     slot = body["slot"]
     changed = ds.delete_slot_image(number, slot)
@@ -2198,6 +2205,7 @@ def h_manage_rename_image(qs, body):
     (never overwrites) an existing fml2v slot's image into a different
     slot, e.g. reusing an already-generated 'middle' pose as 'first'."""
     _project_from_body(body)
+    ds.refuse_if_locked(int(body["number"]))
     number = int(body["number"])
     workflow = body["workflow"]
     changed = ds.rename_slot_image(number, workflow, body["from_slot"], body["to_slot"])
@@ -2209,6 +2217,7 @@ def h_manage_guide_strengths_save(qs, body):
     strength) -- how strongly that keyframe anchors motion at that point
     in the render."""
     _project_from_body(body)
+    ds.refuse_if_locked(int(body["number"]))
     number = int(body["number"])
     strengths = body["strengths"]
     ds.save_guide_strengths(number, strengths)
@@ -2219,6 +2228,7 @@ def h_manage_workflow_settings_save(qs, body):
     """A video's own Advanced settings. Body: {number, workflow_id, values:
     {key: value, or null for the project's again}}."""
     _project_from_body(body)
+    ds.refuse_if_locked(int(body["number"]))
     return {"values": ds.save_video_workflow_settings(int(body["number"]), body["workflow_id"], body.get("values"))}
 
 
@@ -3534,6 +3544,37 @@ ROUTES = {
 }
 
 
+_STILLS = {}
+_STILLS_LOCK = threading.Lock()
+
+
+def video_still(path, second, width):
+    """The frame at `second` (or the last one before the end) as JPEG bytes,
+    `width` wide. Kept in memory until the video file changes."""
+    info = path.stat()
+    key = (str(path), info.st_mtime_ns, info.st_size, second, width)
+    with _STILLS_LOCK:
+        if key in _STILLS:
+            return _STILLS[key]
+    import av   # as in generate_dream: only needed once there is a video
+    frame = None
+    with av.open(str(path)) as container:
+        for frame in container.decode(video=0):
+            if frame.time is None or frame.time >= second:
+                break
+        if frame is None:
+            raise ValueError("no picture in this video")
+        image = frame.to_image()
+    image.thumbnail((width, width * 4))
+    out = io.BytesIO()
+    image.convert("RGB").save(out, "JPEG", quality=82)
+    with _STILLS_LOCK:
+        while len(_STILLS) >= 400:
+            _STILLS.pop(next(iter(_STILLS)))
+        _STILLS[key] = out.getvalue()
+    return out.getvalue()
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass  # quiet -- the job log panel is the real output surface
@@ -3629,12 +3670,29 @@ class Handler(BaseHTTPRequestHandler):
             return
         self._send_picture(path)
 
+    def _serve_still(self, project, location, folder, filename, second, width):
+        """One frame of a video as a small picture, for the list and for the
+        player before it plays. Both used to be a paused <video>: Chrome on
+        Android runs only a few at a time and mixed up or blanked the rest."""
+        try:
+            ds.resolve_project_globals(urllib.parse.unquote(project))
+            path = ds.resolve_media_file(urllib.parse.unquote(folder), location, urllib.parse.unquote(filename))
+            data = video_still(path, second, width)
+        except (Exception, SystemExit):
+            self.send_response(404)
+            self.end_headers()
+            return
+        # The address holds the render time, so this one never changes.
+        self._send_picture_bytes(data, "image/jpeg", "private, max-age=31536000, immutable")
+
     def _send_picture(self, path):
-        data = path.read_bytes()
         ext = path.suffix.lower().lstrip(".")
-        ctype = "image/jpeg" if ext == "jpg" else f"image/{ext}"
+        self._send_picture_bytes(path.read_bytes(), "image/jpeg" if ext == "jpg" else f"image/{ext}", "no-store")
+
+    def _send_picture_bytes(self, data, ctype, cache):
         self.send_response(200)
         self.send_header("Content-Type", ctype)
+        self.send_header("Cache-Control", cache)
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
@@ -3761,6 +3819,11 @@ class Handler(BaseHTTPRequestHandler):
             self._serve_media(*m.groups(), reserve=True)
             return
 
+        m = re.match(r"^/still/([^/]+)/(active|reviewed)/([^/]+)/([^/]+)/(list|player)$", parsed.path)
+        if method == "GET" and m:
+            self._serve_still(*m.groups()[:4], *((2.0, 96) if m.group(5) == "list" else (0.0, 512)))
+            return
+
         m = re.match(r"^/slot-image/([^/]+)/(\d+)/([^/]+)/([^/]+)$", parsed.path)
         if method == "GET" and m:
             self._serve_slot_image(*m.groups())
@@ -3776,6 +3839,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(page)))
+            # Asked for again each time: a phone kept the page of the version before.
+            self.send_header("Cache-Control", "no-cache")
             self.end_headers()
             self.wfile.write(page)
             return
@@ -3869,7 +3934,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.38.0</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.39.0</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
@@ -7134,19 +7199,35 @@ function playVideo(folder, location, filename, reserveId = null, autoplay = true
     (reserveId ? encodeURIComponent(reserveId) : `${encodeURIComponent(filename)}?t=${encodeURIComponent((v && v.rendered_at) || '')}`);
   // No browser controls: the tool's own bar (buildFsOverlayHtml) has frame
   // steps and slow motion, and its full screen keeps Prev/Next.
-  state.playerHtml = `<video ${autoplay ? 'autoplay ' : ''}playsinline preload="auto" src="${src}"></video>`;
+  const still = v && !reserveId ? ` poster="${videoStill(v, 'player')}"` : '';
+  state.playerHtml = `<video ${autoplay ? 'autoplay ' : ''}playsinline${still} preload="auto" src="${src}"></video>`;
   renderPlayerCard();
 }
 
 async function moveVideo(folder, location) {
   const to = location === 'active' ? 'reviewed' : 'active';
+  // Approving locks the text: what was typed and not saved would be stuck.
+  if (to === 'reviewed' && !await leaveTaleOk()) return;
   try {
-    await api('POST', '/api/videos/move', { project: state.project, folder, from: location, to });
+    const moved = await api('POST', '/api/videos/move', { project: state.project, folder, from: location, to });
     state.selected = null;
     state.playerHtml = null;
     renderSidebar();
+    const n = state.view === 'tales' && state.tales && Number.isInteger(state.tales.open) ? state.tales.open : null;
+    if (n) { await reloadVideos(); await reloadTaleRow(n); }
+    if (moved.script_back) await noticeModal(scriptBackText(moved.script_back));
   } catch (e) { alert(e.message); }
 }
+// One frame of a video as a picture (_serve_still).
+const videoStill = (v, size) => `/still/${encodeURIComponent(state.project)}/${v.location}/${encodeURIComponent(v.folder)}/${encodeURIComponent(v.video_file)}/${size}?t=${encodeURIComponent(v.rendered_at || '')}`;
+// A frame's picture. The stamp changes with the picture; without one the
+// time makes sure it is asked for again.
+function slotPicture(row, number, workflow, slot) {
+  const stamp = ((row || {}).picture_stamps || {})[slot];
+  return `/slot-image/${encodeURIComponent(state.project)}/${number}/${workflow}/${slot}?t=${encodeURIComponent(stamp || Date.now())}`;
+}
+// Said once, when approving found a newer script or pictures (own_script_back).
+const scriptBackText = back => `Approved. This ${videoLabel()} had ${back.includes('script') ? 'a newer script' : 'newer pictures'}, so the tool put back the ${back.join(' and ')} it was made with.`;
 
 // Approve from full screen: a review pass is watch, approve, next. So it
 // moves the video and plays the next one in the list, staying in full
@@ -7159,7 +7240,8 @@ async function approveInFull() {
   const idx = list.findIndex(v => v.folder === sel.folder && v.location === sel.location);
   const next = list[idx + 1] || list[idx - 1] || null;
   try {
-    await api('POST', '/api/videos/move', { project: state.project, folder: sel.folder, from: 'active', to: 'reviewed' });
+    const done = await api('POST', '/api/videos/move', { project: state.project, folder: sel.folder, from: 'active', to: 'reviewed' });
+    if (done.script_back) alert(scriptBackText(done.script_back));
   } catch (e) { alert(e.message); return; }
   const moved = (state.videos || []).find(v => v.folder === sel.folder && v.location === 'active');
   if (moved) moved.location = 'reviewed';
@@ -8281,7 +8363,7 @@ function renderTalesList() {
   const thumb = r => {
     const v = taleVideo(r.number);
     return v && v.video_file
-      ? `<video class="tl-thumb" muted playsinline preload="metadata" src="/media/${encodeURIComponent(state.project)}/${v.location}/${encodeURIComponent(v.folder)}/${encodeURIComponent(v.video_file)}?t=${encodeURIComponent(v.rendered_at || '')}#t=2" aria-hidden="true"></video>`
+      ? `<img class="tl-thumb" alt="" aria-hidden="true" src="${videoStill(v, 'list')}">`
       : '<span class="tl-thumb tl-thumb-empty" aria-hidden="true"></span>';
   };
   const needHtml = needs.length && t.filter !== 'published' ? `
@@ -8315,7 +8397,7 @@ function renderTalesList() {
       <span class="tl-need-text"><strong>Set up from the channel</strong><span class="muted">Brings in its videos and numbers and suggests the settings, to make new videos here.</span></span>
       <button type="button" class="btn-primary" data-tl-setup>Set up</button>
     </div>` : '';
-  const loaded = new Map([...body.querySelectorAll('video.tl-thumb')].map(v => [v.getAttribute('src'), v]));
+  const loaded = new Map([...body.querySelectorAll('img.tl-thumb')].map(v => [v.getAttribute('src'), v]));
   body.innerHTML = `${needHtml}${importHtml}
     <div class="tl-section-row"><h3 class="tl-section">${managing ? 'On YouTube' : t.filter === 'todo' ? 'The plan' : esc((TALE_FILTERS.find(f => f[0] === t.filter) || [, ''])[1])}</h3>${pickBtn || planNote}</div>${fillNote}
     ${t.ideaNote ? `<p class="tl-fill-note muted" role="status">${esc(t.ideaNote)}</p>` : ''}
@@ -8348,7 +8430,7 @@ function renderTalesList() {
     ${managing ? '' : `<p class="tl-ideas"><button type="button" data-tl-ideas>Add ideas</button> <span class="muted">${conceptListLeftText()}</span></p>`}`;
   // A picture already loaded moves over to the new list: drawn afresh, every
   // one went blank for a moment whenever one video changed.
-  body.querySelectorAll('video.tl-thumb').forEach(v => {
+  body.querySelectorAll('img.tl-thumb').forEach(v => {
     const old = loaded.get(v.getAttribute('src'));
     if (old) { loaded.delete(v.getAttribute('src')); v.replaceWith(old); }
   });
@@ -8394,6 +8476,11 @@ app.addEventListener('click', async (ev) => {
   const row = ev.target.closest('[data-tale]');
   if (row) { openTale(Number(row.dataset.tale)); return; }
   if (ev.target.closest('[data-tale-back]')) { closeTale(); return; }
+  if (ev.target.closest('[data-tale-unlock]')) {
+    const v = taleVideo(t.open);
+    if (v) moveVideo(v.folder, v.location);
+    return;
+  }
   if (ev.target.closest('[data-tale-details]')) {
     state.tales.details = !state.tales.details;
     const page = document.getElementById('tale-page');
@@ -8858,6 +8945,13 @@ async function openRenderReview(numbers, write = false) {
   if (write) handleManagePrimaryClick();
 }
 
+// Approved: the script and pictures stay the ones the video was made with
+// (script_lock on the server, which refuses a change from anywhere else too).
+function taleLockHtml(row) {
+  if (taleStage(row) !== 'ready') return '';
+  return `<div class="tp-locked" role="note"><p class="m-0">Approved, so the text and pictures are locked.</p><button type="button" data-tale-unlock>Move back to Active</button></div>`;
+}
+
 function renderTalePage(row) {
   document.getElementById('tale-page').classList.remove('tp-review');
   const page = document.getElementById('tale-page');
@@ -8880,7 +8974,8 @@ function renderTalePage(row) {
         <div class="tp-edit-head"><h3>${uploaded ? 'On YouTube' : 'Workflow and text'}</h3>
           <button type="button" class="tp-details-toggle" data-tale-details aria-expanded="${!!state.tales.details}">${uploaded ? 'the workflow and script' : 'the generated text'}</button></div>
         <p class="tp-fold-note muted"${state.tales.details ? ' hidden' : ''}>${uploaded ? '' : 'Title, idea, script, description, tags and negative prompt are written by the model. Open them only to tweak.'}</p>
-        <div id="manage-table-wrap"></div>
+        ${taleLockHtml(row)}
+        <fieldset class="tp-lock"${taleStage(row) === 'ready' ? ' disabled' : ''}><div id="manage-table-wrap"></div></fieldset>
       </div>
     </div>`;
   // The editor is Manage's own row, so saving, pictures and rendering work
@@ -8954,7 +9049,9 @@ function refreshTaleVideo(row) {
 // Prev/Next in full screen step through the same list as the panel did.
 function showTaleVideo() {
   const t = state.tales;
-  if (!t || !t.open || !document.getElementById('sidebar-player-card')) return;
+  if (!t || !t.open) return;
+  t.shownVideo = videoKey(taleVideo(t.open));
+  if (!document.getElementById('sidebar-player-card')) return;
   const v = taleVideo(t.open);
   if (!v) return;
   state.mediaTab = v.location;
@@ -8981,8 +9078,6 @@ async function refreshTales() {
 async function renderLanded(numbers, project) {
   const t = state.tales;
   if (!t || !t.rows || !numbers.length || project !== state.project || state.view !== 'tales' || !document.getElementById('tales')) return;
-  const made = () => { const v = taleVideo(t.open); return v ? `${v.location}/${v.video_file}/${v.rendered_at}` : ''; };
-  const before = made();
   const res = takeWorkflows(await api('GET', `/api/manage-rows?project=${encodeURIComponent(project)}&numbers=${numbers.join(',')}`));
   if (state.tales !== t || project !== state.project) return;
   await reloadVideos();
@@ -8995,7 +9090,46 @@ async function renderLanded(numbers, project) {
   const row = numbers.includes(t.open) && t.rows.find(r => r.number === t.open);
   if (!row) return;
   refreshTaleHead(row);
-  if (made() !== before) refreshTaleVideo(row);
+  if (videoKey(taleVideo(t.open)) !== t.shownVideo) refreshTaleVideo(row);
+}
+
+const videoKey = v => v ? `${v.location}/${v.video_file}/${v.rendered_at}` : '';
+
+// What changed while this page wasn't looking. A phone puts the page to
+// sleep with the screen off, so a render could start and finish without it,
+// and a picture drawn on another device was never noticed at all.
+let catchingUp = false;
+async function catchUp() {
+  const t = state.tales, project = state.project;
+  if (catchingUp || document.hidden || !t || !t.rows || state.view !== 'tales' || !inNewShell()) return;
+  catchingUp = true;
+  try {
+    const keys = vids => new Map((vids || []).filter(v => v.video_file).map(v => [`${v.location}/${v.folder}`, [v.number, videoKey(v)]]));
+    const then = keys(state.videos);
+    const now = keys((await api('GET', `/api/videos?project=${encodeURIComponent(project)}`)).videos);
+    const moved = new Set();
+    for (const [a, b] of [[then, now], [now, then]]) {
+      for (const [k, [n, key]] of a) if (n != null && (!b.has(k) || b.get(k)[1] !== key)) moved.add(n);
+    }
+    if (moved.size) await renderLanded([...moved], project);
+    const shown = (state.manageRows || []).slice(0, 10);
+    if (!shown.length || !document.getElementById('manage-table-wrap')) return;
+    const res = await api('GET', `/api/manage-rows?project=${encodeURIComponent(project)}&numbers=${shown.map(r => r.number).join(',')}`);
+    if (state.tales !== t || project !== state.project) return;
+    const other = (a, b) => ['picture_stamps', 'title', 'positive_prompt'].some(k => JSON.stringify(a[k]) !== JSON.stringify(b[k]));
+    const changed = shown.filter(row => { const f = (res.rows || []).find(r => r.number === row.number); return f && other(row, f); });
+    if (!changed.length) return;
+    // Text typed and not saved stays: then only the pictures change.
+    const editing = manageEditedNumbers().length || document.activeElement?.closest?.('#manage-table-wrap');
+    if (!editing) { await loadManageTable({ quiet: true }); return; }
+    for (const row of changed) {
+      row.picture_stamps = res.rows.find(r => r.number === row.number).picture_stamps;
+      document.querySelectorAll(`#manage-table-wrap img[src*="/slot-image/${encodeURIComponent(project)}/${row.number}/"]`).forEach(img => {
+        const [, workflow, slot] = img.getAttribute('src').match(/\/([^/]+)\/([^/?]+)\?/);
+        img.src = slotPicture(row, row.number, workflow, slot);
+      });
+    }
+  } catch (e) { /* the next look finds it */ } finally { catchingUp = false; }
 }
 
 // Prev/Next in full screen may have moved on to another Tale: on leaving
@@ -10916,6 +11050,8 @@ function getTagsValue(tr, field) {
 }
 
 function expandManageCell(el) {
+  // Approved: all of it is locked. Uploaded: only the script (script_lock on the server).
+  if (el.closest('fieldset:disabled') || el.closest('.tp-uploaded td[data-field="positive_prompt"]')) return;
   const td = el.closest('td');
   td.innerHTML = `<textarea onblur="collapseManageCell(this)">${esc(td.dataset.value || '')}</textarea>`;
   const ta = td.querySelector('textarea');
@@ -11698,7 +11834,7 @@ function manageSlotHtml(number, workflow, slot, hasImage, promptValue, promptFie
     : '';
   const pic = `<div class="mf-pic${hasImage ? '' : ' mf-pic-empty'}" onclick="slotPictureClick(${number}, '${slot}', this)">
       ${hasImage
-        ? `<img src="/slot-image/${encodeURIComponent(state.project)}/${number}/${workflow}/${slot}?t=${Date.now()}" alt="${SLOT_NAME[slot]}">`
+        ? `<img src="${slotPicture(row, number, workflow, slot)}" alt="${SLOT_NAME[slot]}">`
         : `<span class="mf-pic-status">${status}</span>`}
       ${history}${remove}${swap(-1)}${swap(1)}${marks}
     </div>`;
@@ -15855,6 +15991,10 @@ async function comfyuiReady(whatHappens, btn) {
 setInterval(() => { if (!document.hidden) resumeWriteJobs(); }, 5000);
 setInterval(() => { if (!document.hidden && Date.now() - healthAt >= HEALTH_EVERY_MS - 1000) checkHealth(); }, 10000);
 document.addEventListener('visibilitychange', () => { if (!document.hidden && Date.now() - healthAt > 15000) checkHealth(); });
+
+document.addEventListener('visibilitychange', catchUp);
+window.addEventListener('pageshow', ev => { if (ev.persisted) catchUp(); });
+setInterval(catchUp, 20000);
 
 renderProjectList();
 checkDependenciesOnBoot();
