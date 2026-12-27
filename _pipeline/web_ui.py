@@ -3945,7 +3945,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.41.0</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.41.1</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
@@ -10948,6 +10948,7 @@ function scriptHtml(p) {
         .sort((x, y) => x[0] - y[0]).map(x => x[1]).join('') + '</div></li>').join('')}</ol></div>`;
 }
 // --- Adding and removing a section without knowing how the format is written.
+// Timeline and screenplay only: a paragraph is one text, so it is just typed.
 // A section is { seen, voice, who, how, words } and, in a timeline, from and
 // to in seconds; voice is a speaker the script already has (see
 // scriptSpeakers), or who and how describe a new one. All of these take and
@@ -10964,11 +10965,7 @@ function scriptSpeakers(text, kind) {
   if (kind === 'timeline') {
     const p = parseScript(text);
     (p ? p.beats : []).forEach(b => b.audio.forEach(a => a.voice && add(a.voice.text, a.voice.name + (a.voice.tone ? ` \u00b7 ${a.voice.tone}` : ''))));
-  } else if (kind === 'screenplay') {
-    scriptChunks(text, kind).forEach(c => c.cue && add(c.cue, c.cue));
-  } else {
-    for (const m of text.matchAll(/(?<!\S)((?:Voice \w+|The [\w'-]+(?: [\w'-]+){0,2}?)(?: \([^()]*\))?) says, "/g)) add(m[1] + ' says,', m[1]);
-  }
+  } else scriptChunks(text).forEach(c => c.cue && add(c.cue, c.cue));
   return [...found].map(([head, label]) => ({ head, label }));
 }
 function scriptSpeakerHead(kind, sec, text) {
@@ -10981,32 +10978,19 @@ function scriptSpeakerHead(kind, sec, text) {
     const letter = [...'ABCDEFGHIJKLMNOPQRSTUVWXYZ'].find(c => !used.has(c)) || 'Z';
     return `Voice ${letter} [${[who, how].filter(Boolean).join(', ')}]`;
   }
-  const said = how ? ` (${how})` : '';
-  if (kind === 'screenplay') return (who.toUpperCase().replace(/[^A-Z0-9 .'-]/g, '').replace(/^[^A-Z]+/, '').trim() || 'VOICE A') + said;
-  return `${/^voice \w+$/i.test(who) ? who : `The ${who}`}${said} says,`;
+  return (who.toUpperCase().replace(/[^A-Z0-9 .'-]/g, '').replace(/^[^A-Z]+/, '').trim() || 'VOICE A') + (how ? ` (${how})` : '');
 }
-// Where a section can go in a script without times: every sentence, or every
-// action and spoken line, as { text, end, cue }.
-function scriptChunks(text, kind) {
+// Where a section can go in a screenplay: every action and spoken line, as
+// { text, end, cue }.
+function scriptChunks(text) {
   const out = [];
-  if (kind === 'screenplay') {
-    for (const m of text.matchAll(/\S[^\n]*(?:\r?\n[^\S\n]*\S[^\n]*)*/g)) {
-      const last = out[out.length - 1], lines = m[0].split('\n').map(l => l.trim());
-      const cue = /^[A-Z][A-Z0-9 .'-]*?\s*(?:\([^()]*\))?$/.test(lines[0]) && !/^(?:INT|EXT|I\/E)\b[.\/ ]/.test(lines[0]) ? lines[0] : '';
-      // A blank line between the name and the words: still one section.
-      if (last && last.cue && last.open && /^["\u201c(]/.test(lines[0])) { Object.assign(last, { text: last.text + ' ' + m[0], end: m.index + m[0].length, open: false }); continue; }
-      out.push({ text: m[0], end: m.index + m[0].length, cue, open: !!cue && lines.length === 1 });
-    }
-    return out;
+  for (const m of text.matchAll(/\S[^\n]*(?:\r?\n[^\S\n]*\S[^\n]*)*/g)) {
+    const last = out[out.length - 1], lines = m[0].split('\n').map(l => l.trim());
+    const cue = /^[A-Z][A-Z0-9 .'-]*?\s*(?:\([^()]*\))?$/.test(lines[0]) && !/^(?:INT|EXT|I\/E)\b[.\/ ]/.test(lines[0]) ? lines[0] : '';
+    // A blank line between the name and the words: still one section.
+    if (last && last.cue && last.open && /^["\u201c(]/.test(lines[0])) { Object.assign(last, { text: last.text + ' ' + m[0], end: m.index + m[0].length, open: false }); continue; }
+    out.push({ text: m[0], end: m.index + m[0].length, cue, open: !!cue && lines.length === 1 });
   }
-  let quoted = false, from = 0;
-  for (let i = 0; i < text.length; i++) {
-    const c = text[i];
-    if (c === '"') quoted = !quoted; else if (c === '\u201c') quoted = true; else if (c === '\u201d') quoted = false;
-    const stop = !quoted && (/[.!?\u2026]/.test(c) || (/["\u201d]/.test(c) && /[.!?\u2026]/.test(text[i - 1] || '')));
-    if (stop && /^(?:\s*$|\s+["\u201c]?[^a-z\s])/.test(text.slice(i + 1))) { out.push({ text: text.slice(from, i + 1).trim(), end: i + 1 }); from = i + 1; }
-  }
-  if (text.slice(from).trim()) out.push({ text: text.slice(from).trim(), end: text.trimEnd().length });
   return out;
 }
 const scriptHasScene = (text, kind) => kind === 'timeline' ? !!(parseScript(text) || { scene: [] }).scene.length : !!text.trim();
@@ -11026,11 +11010,9 @@ function addScriptSection(text, kind, sec, seconds, after) {
   if (!seen && !words) throw new Error(kind === 'timeline' ? 'Say what happens.' : 'Say what happens, or what is said.');
   const head = words ? scriptSpeakerHead(kind, sec, text) : '';
   if (kind !== 'timeline') {
-    const play = kind === 'screenplay';
-    const parts = [seen, words && (play ? `${head}\n"${words}"` : `${head} "${words}"`)].filter(Boolean);
-    const gap = play ? '\n\n' : ' ';
-    if (!text.trim()) return [play && 'INT./EXT. SCENE', scene, ...parts].filter(Boolean).join(gap);
-    const chunks = scriptChunks(text, kind), at = (chunks[after] || chunks[chunks.length - 1]).end;
+    const parts = [seen, words && `${head}\n"${words}"`].filter(Boolean), gap = '\n\n';
+    if (!text.trim()) return ['INT./EXT. SCENE', scene, ...parts].filter(Boolean).join(gap);
+    const chunks = scriptChunks(text), at = (chunks[after] || chunks[chunks.length - 1]).end;
     const rest = text.slice(at).trim();
     return text.slice(0, at) + gap + parts.join(gap) + (rest ? gap + rest : '');
   }
@@ -11101,7 +11083,7 @@ function removeScriptPart(text, kind, i, what) {
 function addScriptSectionForm(btn) {
   const td = btn.closest('td'), cell = td.closest('tr').querySelector('.tp-format');
   const text = td.dataset.value || '', kind = scriptFormatUsed(cell ? cell.dataset.format : '', text), timed = kind === 'timeline';
-  const speakers = scriptSpeakers(text, kind), chunks = timed ? [] : scriptChunks(text, kind), at = scriptNextTimes(timed ? text : '', state.videoSeconds);
+  const speakers = scriptSpeakers(text, kind), chunks = timed ? [] : scriptChunks(text), at = scriptNextTimes(timed ? text : '', state.videoSeconds);
   const short = s => { const v = s.replace(/\s+/g, ' '); return v.length > 60 ? v.slice(0, 60) + '\u2026' : v; };
   const clock = s => scClock(s).replace(/^0/, '');
   const overlay = document.createElement('div');

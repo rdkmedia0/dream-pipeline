@@ -1648,6 +1648,8 @@ body.new-shell:not(.chat-open) .sidebar { display: none; }
 
 /* Adding and removing sections of the script (v1.41.0). */
 #tale-page .sc-add { display: block; min-height: 40px; margin: 12px 0 2px; }
+/* A paragraph is one text: it is typed, not put together. */
+#tale-page tr:has(.tp-format input[value="paragraph"]:checked) .sc-add,
 #tale-page fieldset:disabled .sc-add, #tale-page.tp-uploaded .sc-add { display: none; }
 #tale-page .sc-remove { min-height: 36px; margin: 6px 0 2px; padding: 0 10px; font-size: 13px; font-weight: 600; color: var(--danger, #b3261e); }
 .sc-form { width: min(34rem, 100%); max-height: calc(100dvh - 2rem); overflow-y: auto; display: flex; flex-direction: column; gap: 12px; }

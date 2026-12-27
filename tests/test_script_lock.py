@@ -32,7 +32,7 @@ class ScriptLockTest(unittest.TestCase):
         (_ROOT / "config").mkdir(parents=True)
         self.project = _ROOT / "projects" / PROJECT
         (self.project / "_data").mkdir(parents=True)
-        (_ROOT / "config" / "config.json").write_text(json.dumps({"projects_root": str(_ROOT / "projects")}), encoding="utf-8")
+        (_ROOT / "config" / "config.json").write_text(json.dumps({"projects_root": str(_ROOT / "projects"), "ollama_url": "http://localhost:9"}), encoding="utf-8")
         ds.resolve_project_globals(PROJECT)
         self.spec_path = ds.DATA_DIR / "spec_007.json"
         self.folder = self.project / FOLDER

@@ -73,7 +73,8 @@ class WorkTest(unittest.TestCase):
         body = {"project": "P", "number": 3, "slot": "first", "type": "fml", "prompt_text": "a cat", **more}
         with mock.patch.object(web_ui, "_project_from_body", return_value="P"), \
                 mock.patch.object(web_ui, "_workflow_of", return_value=("fml2v", None)), \
-                mock.patch.object(ds, "DATA_DIR", _ROOT), mock.patch.object(ds, "picture_service", return_value="local"), \
+                mock.patch.object(ds, "DATA_DIR", _ROOT), mock.patch.object(ds, "refuse_if_locked"), \
+                mock.patch.object(ds, "picture_service", return_value="local"), \
                 mock.patch.object(ds, "generate_keyframe_image_to_slot", side_effect=self.drawn):
             return web_ui.h_manage_generate_keyframe_image({}, body)
 

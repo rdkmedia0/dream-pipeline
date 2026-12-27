@@ -85,7 +85,7 @@ class ScriptSectionsTest(unittest.TestCase):
         self.assertIn("\n00:12-00:24:\n- Video: It sleeps.", out)
 
     def test_a_screenplay_section(self):
-        chunks = self.js("scriptChunks", PLAY, "screenplay")["ok"]
+        chunks = self.js("scriptChunks", PLAY)["ok"]
         self.assertEqual(len(chunks), 6)      # heading, action, OWL, action, OWL, action
         speakers = self.js("scriptSpeakers", PLAY, "screenplay")["ok"]
         self.assertEqual([s["head"] for s in speakers], ["OWL (low, slow voice)"])
@@ -93,19 +93,14 @@ class ScriptSectionsTest(unittest.TestCase):
         self.assertIn('"Nine o\'clock. All quiet."\n\nA mouse runs by.\n\nMOUSE (squeaky)\n"Hi"\n\nThe owl blinks once', out)
         self.assertIsNone(script_formats.problem("screenplay", out))
 
-    def test_a_paragraph_section_goes_after_its_sentence(self):
-        chunks = [c["text"] for c in self.js("scriptChunks", FLOW, "paragraph")["ok"]]
-        self.assertIn('It blinks once, unhurried.', chunks)
-        self.assertTrue(chunks[1].endswith('"Nine o\'clock. All quiet."'))      # a quote isn't cut in two
-        out = self.add(FLOW, "paragraph", after=2, seen="A mouse runs by", words="Hi", who="mouse", how="squeaky")["ok"]
-        self.assertIn('It blinks once, unhurried. A mouse runs by. The mouse (squeaky) says, "Hi" Then it tilts', out)
-        self.assertIsNone(script_formats.problem("paragraph", out))
-        # What it wrote can still be changed into the other formats.
-        self.assertIn('MOUSE (squeaky)\n"Hi"', script_formats.convert(out, "screenplay", 24))
+    def test_a_paragraph_is_typed_without_sections(self):
+        css = (ROOT / "_pipeline" / "static" / "app.css").read_text(encoding="utf-8")
+        rule = css[css.index('#tale-page tr:has(.tp-format input[value="paragraph"]:checked) .sc-add'):]
+        self.assertIn("display: none", rule[:rule.index("}")])
 
     def test_an_empty_script_starts_in_its_format(self):
         sec = dict(scene="A barn at night", seen="An owl blinks. It nods", words="Hi", who="owl", how="low")
-        for kind in script_formats.IDS:
+        for kind in ("timeline", "screenplay"):
             out = self.add("", kind, **{"from": 0, "to": 24}, **sec)["ok"]
             self.assertEqual(script_formats.of_text(out), kind)
             for words in ("A barn at night.", "It nods.", "Hi"):
