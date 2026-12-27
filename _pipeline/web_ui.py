@@ -3963,7 +3963,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.42.1</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.43.0</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
@@ -11758,6 +11758,7 @@ const WFS_TIPS = {
   img_compression: 'Roughens your pictures a little before they are used. Higher often gives more movement and follows the picture less.',
   crf: 'How much the finished file is compressed. Lower looks better and makes a bigger file.',
   strength: 'How closely the video keeps to your picture. Higher is closer, lower leaves more room to move.',
+  guide: 'The video is drawn small first, then redrawn larger. On, the redraw follows this picture too, so small things keep their shape. It uses the same weight and moment.',
   lora: "A small add-on file that changes how the model draws. The slider sets how much it counts. The workflow doesn't say what each one does; look up its name to find out.",
 };
 const wfsQ = (id, label) => `<button type="button" class="cp-q wfs-q" data-wfs-q aria-expanded="false" aria-controls="${id}-tip" aria-label="What ${esc(label)} does"><span aria-hidden="true">?</span></button>`;
@@ -11821,8 +11822,8 @@ function wfSettingsHtml(wf, own, project, id, moreOpen) {
     const step = c.step && !(c.whole && c.step > 1) ? c.step : c.whole ? 1 : 0.05;
     return `<input type="number" inputmode="decimal" ${attrs} value="${esc(wfsShort(c.now))}" step="${step}"${c.min !== undefined ? ` min="${c.min}"` : ''}${c.max !== undefined ? ` max="${c.max}"` : ''}>`;
   };
-  const about = list => `${WFS_TIPS[list[0].name] || ''} In ComfyUI: ${list[0].key.split('|')[1]}, set to ${list.map(c => wfsShort(c.value)).join(' and ')} in the workflow.`;
-  const field = c => `<div class="wfs-field${c.group === 'model' ? ' is-full' : ''}"><div class="wfs-name"><label for="${c.id}">${esc(c.label)}</label>${back(c)}${wfsQ(c.id, c.label)}</div>${input(c)}${wfsTip(c.id, about([c]))}</div>`;
+  const about = list => list[0].name === 'guide' ? WFS_TIPS.guide : `${WFS_TIPS[list[0].name] || ''} In ComfyUI: ${list[0].key.split('|')[1]}, set to ${list.map(c => wfsShort(c.value)).join(' and ')} in the workflow.`;
+  const field = c => `<div class="wfs-field${c.group === 'model' || c.name === 'guide' ? ' is-full' : ''}"><div class="wfs-name"><label for="${c.id}">${esc(c.label)}</label>${back(c)}${wfsQ(c.id, c.label)}</div>${input(c)}${wfsTip(c.id, about([c]))}</div>`;
   // A LoRA: a switch, its file's name, and how strong it is.
   const lora = c => `<div class="wfs-lora${c.now === 0 ? ' is-off' : ''}">
       <div class="wfs-name"><input type="checkbox" role="switch" class="wfs-switch" id="${c.id}-on" data-wfs-switch="${esc(c.key)}"${c.now === 0 ? '' : ' checked'}><label for="${c.id}-on">${esc(c.label)}</label>${back(c)}</div>
@@ -11840,7 +11841,7 @@ function wfSettingsHtml(wf, own, project, id, moreOpen) {
   return WFS_GROUPS.map(([key, name, help]) => {
     const list = main.filter(c => c.group === key).sort((a, b) => WFS_MEMORY.indexOf(a.name) - WFS_MEMORY.indexOf(b.name));
     if (!list.length) return '';
-    const body = key === 'lora' ? list.map(lora).join('') : key === 'look' ? look(list) : `<div class="wfs-fields">${list.map(field).join('')}</div>`;
+    const body = key === 'lora' ? list.map(lora).join('') : key === 'look' ? look(list.filter(c => c.name !== 'guide')) + list.filter(c => c.name === 'guide').map(field).join('') : `<div class="wfs-fields">${list.map(field).join('')}</div>`;
     return `<section class="wfs-group" aria-label="${name}"><h4>${name}${key === 'lora' ? wfsQ(`${id}-lora`, 'a LoRA') : ''}</h4>${key === 'lora' ? wfsTip(`${id}-lora`, WFS_TIPS.lora) : ''}${help ? `<p class="wfs-help">${help}</p>` : ''}${body}</section>`;
   }).join('') + (rare.length ? `<details class="wfs-more"${moreOpen || rareChanged ? ' open' : ''}><summary>More${rareChanged ? ` · ${rareChanged} changed` : ''}${CP_CHEVRON}</summary>
     <div class="wfs-fields">${rare.map(field).join('')}</div></details>` : '');

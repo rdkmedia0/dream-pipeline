@@ -275,6 +275,60 @@ class SettingsTest(unittest.TestCase):
         self.assertEqual(cw.memory_advice(self.wiring, {}, "5"), "")      # not the step that decodes
 
 
+class SecondPassTest(unittest.TestCase):
+    """The user (27 December 2026): one middle picture is loaded, so which
+    pass gets it is only how the JSON is connected, "a setting you can send
+    when running a render"."""
+    TYPES = {**TYPES,
+             "Squeeze": kind({"image": ["IMAGE"], "img_compression": ["INT", {"min": 0, "max": 100}]}, ["IMAGE"]),
+             "Place": kind({"latent": ["LATENT"], "num_guides": [["1", "2", "3"], {}]}, ["LATENT"])}
+
+    def setUp(self):
+        def guides(latent, *pictures):
+            out = {"latent": latent, "num_guides": str(len(pictures))}
+            for n, (image, at, strength) in enumerate(pictures, 1):
+                out.update({f"num_guides.image_{n}": image, f"num_guides.frame_idx_{n}": at, f"num_guides.strength_{n}": strength})
+            return node("Place", **out)
+        self.prompt = {
+            "1": node("LoadImage", image="a.png"), "2": node("LoadImage", image="b.png"), "3": node("LoadImage", image="c.png"),
+            "11": node("Squeeze", image=["1", 0], img_compression=18), "12": node("Squeeze", image=["2", 0], img_compression=18),
+            "13": node("Squeeze", image=["3", 0], img_compression=18), "5": node("Int", value=288),
+            "20": guides(["19", 0], (["11", 0], 0, 0.8), (["12", 0], ["5", 0], 0.9), (["13", 0], -1, 0.6)),
+            "30": guides(["20", 0], (["1", 0], 0, 0.8), (["3", 0], -1, 0.6)),
+            "19": node("Empty", width=512, height=896, length=577)}
+        self.wiring = {"image_nodes": {"first": "1", "middle": "2", "last": "3"}}
+
+    def offered(self):
+        self.wiring["controls"] = cw.controls(self.prompt, self.TYPES, self.wiring)
+        return [c for c in self.wiring["controls"] if c["name"] == "guide"]
+
+    def test_a_picture_the_second_pass_lacks_can_be_given_to_it(self):
+        [found] = self.offered()
+        self.assertEqual((found["label"], found["value"]), ("Middle picture in second pass", "Off"))
+        first = json.loads(json.dumps(self.prompt["20"]))
+        self.prompt["20"]["inputs"]["num_guides.strength_2"] = 0.7      # its weight, set for this render before the settings
+        self.assertEqual(cw.apply_controls(self.prompt, self.wiring, {found["key"]: "On"}), {found["label"]: "On"})
+        got = self.prompt["30"]["inputs"]
+        self.assertEqual(got["num_guides"], "3")
+        self.assertEqual([[got[f"num_guides.{p}_{n}"] for p in ("image", "frame_idx", "strength")] for n in (1, 2, 3)],
+                         [[["1", 0], 0, 0.8], [["2", 0], ["5", 0], 0.7], [["3", 0], -1, 0.6]])     # M not roughened, as F and L here
+        self.assertEqual({**first["inputs"], "num_guides.strength_2": 0.7}, self.prompt["20"]["inputs"])
+
+    def test_off_is_the_workflow_as_it_is(self):
+        [found] = self.offered()
+        before = json.dumps(self.prompt)
+        self.assertEqual(cw.apply_controls(self.prompt, self.wiring, {found["key"]: "Off"}), {})
+        self.assertEqual(json.dumps(self.prompt), before)
+
+    def test_it_is_only_offered_where_a_picture_is_left_out(self):
+        [found] = self.offered()
+        cw.apply_controls(self.prompt, self.wiring, {found["key"]: "On"})
+        self.assertEqual(self.offered(), [])
+        self.setUp()
+        self.prompt["30"]["inputs"]["latent"] = ["19", 0]      # two videos beside each other are no two passes
+        self.assertEqual(self.offered(), [])
+
+
 class RenderTest(unittest.TestCase):
     def build(self, prompt, **more):
         prompt, found = cw.fit(prompt, TYPES)

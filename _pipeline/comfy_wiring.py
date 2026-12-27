@@ -488,7 +488,7 @@ SETTINGS = {
     "img_compression": ("look", "Picture compression"), "crf": ("look", "File compression (CRF)"),
 }
 GROUPS = ("memory", "lora", "model", "look")
-CONTROLS_VERSION = 3        # raise it when controls() changes: kept ones are then read again
+CONTROLS_VERSION = 4        # raise it when controls() changes: kept ones are then read again
 
 
 def _run_order(view):
@@ -531,6 +531,64 @@ def _used_places(wiring):
         + (wiring.get("lengths") or []) + list((wiring.get("strengths") or {}).values())
     return {(k["node"], k["field"]) for k in knobs} | {
         (i, k.get("field")) for i, k in (wiring.get("seed_fields") or {}).items()}
+
+
+GUIDE = re.compile(r"num_guides\.image_(\d+)$")
+
+
+def _guides(view, wiring):
+    """{step: {role: number}}: the steps that place several numbered pictures
+    in the video, and which picture has which number there."""
+    out = {}
+    for role, load in (wiring.get("image_nodes") or {}).items():
+        for step, field in _places(view, load) if load in view.prompt else ():
+            inputs, found = view.prompt[step]["inputs"], GUIDE.match(field)
+            if found and "num_guides" in inputs and _beside(field, "frame_idx") in inputs:
+                out.setdefault(step, {})[role] = int(found.group(1))
+    return {step: roles for step, roles in out.items() if str(view.prompt[step]["inputs"]["num_guides"]) == str(len(roles))}
+
+
+def _left_out(view, wiring):
+    """Pictures a later pass doesn't get: [(step, role, the earlier step that
+    has it, its number there, the number it would get, the picture)]. The
+    later pass redraws the video, so without the picture it makes up whatever
+    was too small to see in the first: a thin syringe came back as a thick
+    tube, at any weight (Tale #192, 27 December 2026)."""
+    order, guides, out = _run_order(view), _guides(view, wiring), []
+    steps = [s for s in order if s in guides]
+    for i, step in enumerate(steps):
+        kind = view.prompt[step]["class_type"]
+        before = [s for s in steps[:i] if view.prompt[s]["class_type"] == kind and _distance(view, [step, 0], s) is not None]
+        for role, number in guides[before[-1]].items() if before else ():
+            if role in guides[step]:
+                continue
+            def picture(s, n):
+                return view.prompt[s]["inputs"][next(f for f in view.prompt[s]["inputs"] if (m := GUIDE.match(f)) and int(m.group(1)) == n)]
+
+            def rough(link):
+                return view.link(link) and "img_compression" in view.prompt[str(link[0])]["inputs"]
+            image = picture(before[-1], number)
+            # The first pass often gets its pictures roughened. Only then
+            # here too, when this pass has the others that way.
+            if rough(image) and not any(rough(picture(step, n)) for n in guides[step].values()):
+                image = next(v for v in view.prompt[str(image[0])]["inputs"].values() if view.link(v))
+            place = 1 + sum(guides[before[-1]].get(r, 99) < number for r in guides[step])
+            out.append((step, role, before[-1], number, place, image))
+    return out
+
+
+def _add_guide(prompt, control):
+    """One picture more for a step that places several: at the moment and
+    with the weight it has in the earlier pass."""
+    guide, step = control["guide"], prompt[control["node"]]["inputs"]
+    source, count = prompt[guide["from"]]["inputs"], int(step["num_guides"])
+    parts = ("image", "frame_idx", "strength")
+    for n in range(count, guide["place"] - 1, -1):
+        for part in parts:
+            step[f"num_guides.{part}_{n + 1}"] = step[f"num_guides.{part}_{n}"]
+    for part in parts:
+        step[f"num_guides.{part}_{guide['place']}"] = guide["image"] if part == "image" else source[f"num_guides.{part}_{guide['number']}"]
+    step["num_guides"] = str(count + 1) if isinstance(step["num_guides"], str) else count + 1
 
 
 def controls(prompt, types, wiring):
@@ -590,6 +648,10 @@ def controls(prompt, types, wiring):
             knobs = _knobs(view, step, beside)
             if len(knobs) == 1 and knobs[0] != "picture":
                 add("look", f"{role} picture weight".strip().capitalize(), step, beside, knobs[0])
+    for step, role, earlier, number, place, image in _left_out(view, wiring):
+        out.append({"key": f"{step}|guide|{role}", "group": "look", "label": f"{role.capitalize()} picture in second pass",
+                    "step_of": step, "name": "guide", "value": "Off", "choices": ["Off", "On"], "whole": False, "node": step,
+                    "field": "num_guides", "guide": {"from": earlier, "number": number, "place": place, "image": image}})
     order = {step: i for i, step in enumerate(_run_order(view))}
     out.sort(key=lambda c: (GROUPS.index(c["group"]), order[c["step_of"]] if c["group"] == "memory" else 0))
     # Every picture goes through the same compression: one setting for all.
@@ -643,7 +705,9 @@ def apply_controls(prompt, wiring, values):
         inputs, field = prompt[control["node"]]["inputs"], control["field"]
         if value == control["value"]:
             continue
-        if control["name"] == "lora" and isinstance(inputs[field], dict):
+        if control.get("guide"):
+            _add_guide(prompt, control)
+        elif control["name"] == "lora" and isinstance(inputs[field], dict):
             inputs[field] = {**inputs[field], "on": value != 0, "strength": value}
         elif control.get("choices"):
             inputs[field] = value
