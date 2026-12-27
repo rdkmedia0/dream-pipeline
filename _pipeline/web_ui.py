@@ -3685,8 +3685,7 @@ class Handler(BaseHTTPRequestHandler):
         human editing this row should be able to see."""
         try:
             ds.resolve_project_globals(urllib.parse.unquote(project))
-            path = ds.resolve_slot_image_lenient(int(number), urllib.parse.unquote(workflow),
-                                                  urllib.parse.unquote(slot))
+            path = ds.shown_picture(int(number), urllib.parse.unquote(slot))
             if path is None:
                 raise FileNotFoundError
         except Exception:
@@ -3970,7 +3969,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.44.0</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.44.1</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
@@ -7307,6 +7306,9 @@ async function approveInFull() {
     state.selected = null;
     state.playerHtml = null;
     renderSidebar();
+    // The page behind it is this video's, now locked. Typed text stays.
+    const n = state.view === 'tales' && state.tales && state.tales.open;
+    if (n && moved && n === moved.number && !manageEditedNumbers().length) { await reloadVideos(); await reloadTaleRow(n); }
   }
 }
 
@@ -12114,7 +12116,7 @@ function manageSlotHtml(number, workflow, slot, hasImage, promptValue, promptFie
         'Takes this picture out. The next render draws a new one; this one is kept as a previous image.',
         `deleteSlotImage(${number}, '${slot}')`)
     : '';
-  const status = (promptValue || '').trim()
+  const status = row && taleStage(row) === 'ready' ? 'No picture kept' : (promptValue || '').trim()
     ? `The next render draws it with ${picture.service === 'gemini' ? 'Gemini (billed)' : 'ComfyUI'}`
     : 'No picture yet';
   // The marks and the Reference tag show what is switched on without

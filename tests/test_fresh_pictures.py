@@ -73,9 +73,9 @@ class StampTest(unittest.TestCase):
         self.addCleanup(shutil.rmtree, folder, True)
         picture = folder / "1.png"
         picture.write_bytes(b"one")
-        real = ds.resolve_slot_image_lenient
-        self.addCleanup(setattr, ds, "resolve_slot_image_lenient", real)
-        ds.resolve_slot_image_lenient = lambda number, workflow, slot: picture if slot == "first" else None
+        real = ds.shown_picture
+        self.addCleanup(setattr, ds, "shown_picture", real)
+        ds.shown_picture = lambda number, slot: picture if slot == "first" else None
         first = ds.picture_stamps(1)
         self.assertEqual(list(first), ["first"])
         self.assertEqual(ds.picture_stamps(1), first)

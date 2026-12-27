@@ -130,6 +130,29 @@ class ChosenPictureTest(SlotImageCase):
         self.assertEqual(self.shown("first"), b"rendered last")
         self.assertEqual(sorted(p.name for p in self.folder.glob("*.png")), ["1.png", "2.png", "3.png"])
 
+    def test_an_approved_video_still_shows_its_pictures(self):
+        """The user (27 December 2026, #192): "when i accepted the all the
+        images cleared". They had moved to Reviewed with the video."""
+        self.rendered_folder()
+        ds.move_media_folder(FOLDER, "active", "reviewed")
+        row = self.row()
+        self.assertEqual(row["slot_has_image"], dict.fromkeys(SLOTS, True))
+        self.assertEqual(set(row["picture_stamps"]), {"image", *SLOTS})
+        self.assertEqual([ds.shown_picture(NUMBER, s).read_bytes() for s in SLOTS], [f"rendered {s}".encode() for s in SLOTS])
+        # Only to look at: they can't be changed, and nothing that renders takes them.
+        with self.assertRaises(SystemExit):
+            web_ui.h_manage_delete_image({}, {"project": PROJECT, "number": NUMBER, "slot": "first"})
+        self.assertIsNone(ds.resolve_slot_image_lenient(NUMBER, "fml2v", "first"))
+        ds.move_media_folder(FOLDER, "reviewed", "active")
+        self.assertEqual(self.shown("first"), b"rendered first")
+
+    def test_the_only_picture_of_an_approved_video_shows_whatever_it_is_called(self):
+        self.rendered_folder(keyframes=False)
+        (self.folder / "photo.jpg").write_bytes(b"photo")
+        ds.move_media_folder(FOLDER, "active", "reviewed")
+        self.assertTrue(self.row()["image_status"]["single"])
+        self.assertIsNone(ds.shown_picture(NUMBER, "middle"))
+
     def test_f_can_be_copied_to_l_and_the_render_uses_it(self):
         self.rendered_folder()
         self.assertTrue(ds.copy_slot_image(NUMBER, "first", "last"))

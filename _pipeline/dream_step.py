@@ -2698,7 +2698,7 @@ def picture_stamps(number):
     """{slot: a text that changes when that slot's picture does}."""
     stamps = {}
     for slot in ("image", "first", "middle", "last"):
-        path = resolve_slot_image_lenient(number, None, slot)
+        path = shown_picture(number, slot)
         if path is not None:
             info = path.stat()
             stamps[slot] = f"{info.st_mtime_ns:x}-{info.st_size:x}"
@@ -2752,6 +2752,24 @@ def resolve_slot_image_lenient(number, workflow, slot):
         matches = sorted(p for p in folder.glob(f"{stem}.*") if p.suffix.lower() in IMAGE_EXTENSIONS)
         if matches:
             return matches[0]
+    return None
+
+
+def shown_picture(number, slot):
+    """The picture the page shows for a slot. Approving moves the video's
+    folder to Reviewed with its pictures, where nothing that draws or
+    renders looks, so the page said "The next render draws it" for pictures
+    that were still there (the user, 27 December 2026, #192). Only for
+    looking at: an approved video's pictures don't change."""
+    path = resolve_slot_image_lenient(number, None, slot)
+    if path is not None or existing_dream_folders(number):
+        return path
+    for folder in sorted((DREAMS_ROOT / "Reviewed").glob(f"{get_episode_label()} #{number} *")):
+        images = [p for p in sorted(folder.iterdir()) if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS
+                  and not p.name.startswith("_")] if folder.is_dir() else []
+        found = [p for p in images if p.stem == IMAGE_SLOT_STEMS.get(slot)]
+        if found or slot == "image" and len(images) == 1:
+            return (found or images)[0]
     return None
 
 
@@ -3231,7 +3249,7 @@ def get_manage_row(number):
         # list still knows what it was called.
         title, premise = entry.get("title", ""), premise or entry.get("premise", "")
 
-    single_ok = single_picture(number) is not None
+    single_ok = shown_picture(number, "image") is not None
     triple_ok = fml2v_images_satisfied(number, chosen["slots"] if chosen and workflow == "fml2v" else FRAME_SLOTS)
     # find_reference_images is all-or-nothing between "real rendered
     # Dream folder" and "uploads staging" -- it only ever falls back to
@@ -3266,13 +3284,13 @@ def get_manage_row(number):
     # (and offer to reassign) whichever fml2v keyframe images actually
     # exist even when the set isn't complete (see
     # resolve_slot_image_lenient's own docstring for the bug this fixes).
-    slot_has_image = {slot: resolve_slot_image_lenient(number, workflow, slot) is not None
+    slot_has_image = {slot: shown_picture(number, slot) is not None
                        for slot in ("first", "middle", "last")}
     # What each slot's picture is, who draws the next one, and how many
     # earlier ones there are -- "image" is i2v's single slot.
     pictures = {}
     for slot in ("image", "first", "middle", "last"):
-        path = resolve_slot_image_lenient(number, "i2v" if slot == "image" else "fml2v", slot)
+        path = shown_picture(number, slot)
         pictures[slot] = {"info": picture_info(path) if path else None,
                           "service": picture_service(spec),
                           "earlier": len(_earlier_files(number, slot))}
