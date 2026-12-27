@@ -263,6 +263,59 @@ class ReserveTest(unittest.TestCase):
         ds.delete_media_folder(FOLDER, "reviewed")
         self.assertFalse((self.project / "Reviewed" / FOLDER).exists())
 
+    def current(self):
+        return next(v for v in ds.list_media_folders(PROJECT) if v["folder"] == FOLDER)
+
+    def test_deleting_this_version_brings_back_the_one_before(self):
+        self.render()
+        self.save(script="script 2", weights=[0.5, 0.5, 0.5])
+        self.render()
+        self.save(script="script 3", weights=[0.1, 0.1, 0.1])
+        self.render()
+        ds.delete_current_video(FOLDER, "active", self.current()["rendered_at"])
+        self.assertEqual((self.video(), self.kept()), ("video 2", ["video 1"]))
+        self.assertEqual(self.spec()["positive_prompt"], "script 2")
+        self.assertEqual(next(e for e in ds._index_lines() if e["number"] == 144)["seeds"], [2, 20])
+        ds.delete_current_video(FOLDER, "active", self.current()["rendered_at"])
+        self.assertEqual((self.video(), self.kept()), ("video 1", []))
+
+    def test_deleting_this_version_needs_an_earlier_one(self):
+        self.render()
+        with self.assertRaisesRegex(SystemExit, "no earlier video"):
+            ds.delete_current_video(FOLDER, "active", self.current()["rendered_at"])
+        self.assertEqual(self.video(), "video 1")
+
+    def test_a_video_rendered_meanwhile_is_not_deleted(self):
+        self.render()
+        self.render()
+        watched = self.current()["rendered_at"]
+        self.render()
+        with self.assertRaisesRegex(SystemExit, "Nothing was deleted"):
+            ds.delete_current_video(FOLDER, "active", watched)
+        self.assertEqual((self.video(), self.kept()), ("video 3", ["video 2", "video 1"]))
+
+    def test_nothing_is_deleted_when_the_restore_refuses(self):
+        self.render()
+        self.render()
+        index = [dict(e, published=True) for e in ds._index_lines()]
+        ds._write_index(index)
+        with self.assertRaisesRegex(SystemExit, "already on YouTube"):
+            ds.delete_current_video(FOLDER, "active", self.current()["rendered_at"])
+        self.assertEqual((self.video(), self.kept()), ("video 2", ["video 1"]))
+
+    def test_deleting_this_version_waits_for_a_render(self):
+        self.render()
+        self.render()
+        body = {"project": PROJECT, "folder": FOLDER, "location": "active", "rendered_at": self.current()["rendered_at"]}
+        web_ui.JOBS["busy"] = {"status": "queued", "project": PROJECT, "numbers": [144]}
+        try:
+            with self.assertRaisesRegex(ValueError, "being rendered"):
+                web_ui.h_delete_current_video({}, body)
+        finally:
+            del web_ui.JOBS["busy"]
+        self.assertEqual(web_ui.h_delete_current_video({}, body)["number"], 144)
+        self.assertEqual((self.video(), self.kept()), ("video 1", []))
+
     def test_the_limit_setting(self):
         for value, expected in ((5, 5), (0, 0), (-1, 0), (99, 20), ("x", 3), (None, 3)):
             with self.subTest(value=value):

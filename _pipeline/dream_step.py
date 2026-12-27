@@ -6915,6 +6915,29 @@ def restore_reserve(folder_name, location, take_id):
             "seeds": old_line.get("seeds"), "script_restored": bool(source), "pictures_restored": bool(pictures)}
 
 
+def delete_current_video(folder_name, location, rendered_at):
+    """Delete the video on screen and bring back the newest one in the
+    reserve, with everything a restore brings back. No undo; the web UI
+    asks first. Deleting the whole folder was the only way to drop one bad
+    render, and it took every earlier one along (#198, December 2026).
+
+    rendered_at is the video the human was looking at: a render that
+    finished meanwhile has put another one in its place, which must not go
+    instead. The restore comes first, so when it refuses, nothing is gone."""
+    folder = _resolve_media_folder(folder_name, location)
+    takes = _reserve_takes(folder)
+    if not takes:
+        raise SystemExit(f"[dream_step] {folder_name!r} has no earlier video to bring back")
+    video = folder / f"{folder_name}.mp4"
+    if not video.is_file() or _rendered_at(video) != rendered_at:
+        raise SystemExit("[dream_step] the current video is no longer the one you were watching. "
+                          "Reload the page and look again. Nothing was deleted.")
+    result = restore_reserve(folder_name, location, takes[0].name)
+    delete_reserve(folder_name, location, result.pop("swapped"))
+    print(f"[dream_step] #{result['number']}: deleted the video rendered {rendered_at}", flush=True)
+    return result
+
+
 def record_history(number, event_type):
     """Append one entry to rework_history.json -- called ONLY after a real
     successful render, automatically, by this script. Never written to by

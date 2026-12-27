@@ -1115,8 +1115,10 @@ def h_chat(qs, body):
             return f"ERROR: no video with number {number} in this project."
         entry = entries[0]
         token = uuid.uuid4().hex
+        earlier = len(entry.get("reserve") or [])
+        with_them = f", with its {earlier} earlier video{'' if earlier == 1 else 's'}" if earlier else ""
         description = (f"Permanently delete video #{number} (\"{entry['folder']}\", currently "
-                        f"in {entry['location']}). This cannot be undone.")
+                        f"in {entry['location']}){with_them}. This cannot be undone.")
         pending.clear()
         pending.update(token=token, project=project, description=description,
                         action="delete_video", kwargs={"folder": entry["folder"], "location": entry["location"]})
@@ -1711,17 +1713,25 @@ def h_move_video(qs, body):
     return {"ok": True, "script_back": moved["script_back"]}
 
 
-def h_restore_reserve(qs, body):
-    """Refuses while a job works on this number: a render replaces the
-    same files a restore swaps."""
-    project = _project_from_body(body)
+def _refuse_restore_while_rendering(project, body):
+    """A render replaces the same files a restore swaps."""
     m = re.search(r"#(\d+) ", body["folder"])
     with JOBS_LOCK:
         busy = m and any(j.get("status") in ("queued", "running") and j.get("project") == project
                          and int(m.group(1)) in (j.get("numbers") or []) for j in JOBS.values())
     if busy:
-        raise ValueError(f"#{m.group(1)} is being rendered. Restore when that is done.")
+        raise ValueError(f"#{m.group(1)} is being rendered. Try again when that is done.")
+
+
+def h_restore_reserve(qs, body):
+    _refuse_restore_while_rendering(_project_from_body(body), body)
     return ds.restore_reserve(body["folder"], body["location"], body["id"])
+
+
+def h_delete_current_video(qs, body):
+    """Only the video on screen; the newest earlier one takes its place."""
+    _refuse_restore_while_rendering(_project_from_body(body), body)
+    return ds.delete_current_video(body["folder"], body["location"], body["rendered_at"])
 
 
 def h_delete_reserve(qs, body):
@@ -3455,6 +3465,7 @@ ROUTES = {
     ("GET", "/api/videos"): h_videos,
     ("POST", "/api/videos/move"): h_move_video,
     ("POST", "/api/videos/delete"): h_delete_video,
+    ("POST", "/api/videos/delete-current"): h_delete_current_video,
     ("POST", "/api/videos/remove-local"): h_remove_local_video,
     ("POST", "/api/youtube-link"): h_youtube_link,
     ("POST", "/api/youtube-links/backfill"): h_youtube_links_backfill,
@@ -3934,7 +3945,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.39.0</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.40.0</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
@@ -5854,7 +5865,7 @@ function promptModal(message, placeholder, initialValue) {
 }
 
 // A question with more answers than yes or no. answers: [{ label, value,
-// primary }] in the order shown, after Cancel. Resolves to the chosen
+// primary, danger }] in the order shown, after Cancel. Resolves to the chosen
 // value, or null for Cancel and for a tap outside.
 function choiceModal(message, answers) {
   return new Promise((resolve) => {
@@ -5865,7 +5876,7 @@ function choiceModal(message, answers) {
         <p class="mf-confirm-message">${esc(message)}</p>
         <div class="row row-end ${answers.length > 1 ? 'mf-choices' : ''}">
           <button type="button">Cancel</button>
-          ${answers.map(a => `<button type="button" class="${a.primary ? 'btn-primary' : ''}">${esc(a.label)}</button>`).join('')}
+          ${answers.map(a => `<button type="button" class="${a.primary ? 'btn-primary' : a.danger ? 'btn-danger' : ''}">${esc(a.label)}</button>`).join('')}
         </div>
       </div>`;
     document.body.appendChild(overlay);
@@ -7378,17 +7389,23 @@ async function restoreReserve(id) {
       `switch back. Title, description and tags stay as they are.`, 'Restore')) return;
   try {
     await api('POST', '/api/videos/reserve/restore', { project: state.project, folder: v.folder, location: v.location, id });
-    await reloadVideos();
-    const now = selectedVideo();
-    if (now) { state.selected.video_file = now.video_file; playVideo(now.folder, now.location, now.video_file); }
-    // Manage still shows the script and pictures of the video just replaced.
-    if ((state.manageRows || []).some(r => r.number === v.number) && document.getElementById('manage-table-wrap')) {
-      if (manageEditedNumbers().length) {
-        await noticeModal(`Restored. Manage still shows #${v.number}'s previous script, because you have unsaved ` +
-          `edits there. Save or drop them, then load the rows again before you render.`);
-      } else await loadManageTable();
-    }
+    await showRestoredVideo(v.number);
   } catch (e) { alert(e.message); }
+}
+
+// After an earlier video became the current one: play it, and show what
+// came back with it.
+async function showRestoredVideo(number) {
+  await reloadVideos();
+  const now = selectedVideo();
+  if (now) { state.selected.video_file = now.video_file; playVideo(now.folder, now.location, now.video_file); }
+  // Manage still shows the script and pictures of the video just replaced.
+  if ((state.manageRows || []).some(r => r.number === number) && document.getElementById('manage-table-wrap')) {
+    if (manageEditedNumbers().length) {
+      await noticeModal(`Restored. Manage still shows #${number}'s previous script, because you have unsaved ` +
+        `edits there. Save or drop them, then load the rows again before you render.`);
+    } else await loadManageTable();
+  }
 }
 
 async function removeReserve(id) {
@@ -7450,18 +7467,51 @@ async function checkVideoList() {
   } catch (e) { alert(e.message); }
 }
 
+// Deletes the version being watched, or everything. With earlier versions
+// kept it always asks which: one yes to "delete" took all of them.
 async function deleteVideo(folder, location) {
   const v = (state.videos || []).find(x => x.folder === folder && x.location === location);
+  const earlier = (v && v.reserve) || [];
+  if (earlier.length) {
+    const watched = earlier.find(r => r.id === state.reservePlaying);
+    const what = watched
+      ? `This version, rendered ${fmtWhen(watched.rendered_at)}, is an earlier one. The current video stays.`
+      : `This version was rendered ${fmtWhen(v.rendered_at)}. The one before it, rendered ${fmtWhen(earlier[0].rendered_at)}, ` +
+        `comes back with ${earlier[0].has_pictures ? 'its script and pictures' : 'its script'}.`;
+    const answer = await choiceModal(`Delete #${v.number}: this version or all of them?\n\n${what}\n\n` +
+      `Deleting all ${earlier.length + 1} versions keeps only the script and the pictures.\n\nNeither can be undone.`, [
+      { label: `Delete all ${earlier.length + 1} versions`, value: 'all', danger: true },
+      { label: 'Delete this version', value: 'one', primary: true }]);
+    if (!answer) return;
+    try {
+      if (answer === 'one' && watched) {
+        playVideo(folder, location, v.video_file);   // first, so the one that goes is no longer being read
+        await api('POST', '/api/videos/reserve/delete', { project: state.project, folder, location, id: watched.id });
+        await reloadVideos();
+        renderPlayerCard();
+        return;
+      }
+      if (answer === 'one') {
+        await api('POST', '/api/videos/delete-current', { project: state.project, folder, location, rendered_at: v.rendered_at });
+        await showRestoredVideo(v.number);
+        return;
+      }
+      await deleteWholeVideo(folder, location);
+    } catch (e) { alert(e.message); }
+    return;
+  }
   const label = v && v.number != null ? `#${v.number} "${folder}"` : `"${folder}"`;
   const where = location === 'active' ? 'Active' : 'Reviewed';
   const hasVideo = v && v.video_file ? `its video file (${v.video_file})` : 'no video file';
-  if (!await confirmModal(`Permanently delete ${label} from ${where}?\n\nThis removes the whole folder -- ${hasVideo}, its .txt sidecar, and any reference images inside it${v && (v.reserve || []).length ? `, and the ${v.reserve.length} earlier video${v.reserve.length === 1 ? '' : 's'} in its reserve` : ''}. This cannot be undone.`)) return;
-  try {
-    await api('POST', '/api/videos/delete', { project: state.project, folder, location });
-    state.selected = null;
-    state.playerHtml = null;
-    renderSidebar();
-  } catch (e) { alert(e.message); }
+  if (!await confirmModal(`Permanently delete ${label} from ${where}?\n\nThis removes the whole folder -- ${hasVideo}, its .txt sidecar, and any reference images inside it. This cannot be undone.`)) return;
+  try { await deleteWholeVideo(folder, location); } catch (e) { alert(e.message); }
+}
+
+async function deleteWholeVideo(folder, location) {
+  await api('POST', '/api/videos/delete', { project: state.project, folder, location });
+  state.selected = null;
+  state.playerHtml = null;
+  renderSidebar();
 }
 
 // Renders JUST the review text (summary/model, or a generating spinner,
