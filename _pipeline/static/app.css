@@ -1646,6 +1646,20 @@ body.new-shell:not(.chat-open) .sidebar { display: none; }
 #tale-page.tp-review td[data-field] textarea.sc-edit { display: block; width: 100%; min-height: 0; margin: 0; padding: 6px 8px; box-sizing: border-box; resize: none; overflow: hidden; font: inherit; line-height: inherit; border-radius: 6px; }
 @media (max-width: 900px) { #tale-page td[data-field] textarea.sc-edit { font-size: 16px; } }
 
+/* Adding and removing sections of the script (v1.41.0). */
+#tale-page .sc-add { display: block; min-height: 40px; margin: 12px 0 2px; }
+#tale-page fieldset:disabled .sc-add, #tale-page.tp-uploaded .sc-add { display: none; }
+#tale-page .sc-remove { min-height: 36px; margin: 6px 0 2px; padding: 0 10px; font-size: 13px; font-weight: 600; color: var(--danger, #b3261e); }
+.sc-form { width: min(34rem, 100%); max-height: calc(100dvh - 2rem); overflow-y: auto; display: flex; flex-direction: column; gap: 12px; }
+.sc-form h2 { margin: 0; font-size: 18px; }
+.sc-form [hidden] { display: none !important; }
+.sc-form label { display: flex; flex-direction: column; gap: 4px; margin: 0; font-size: 13px; font-weight: 600; min-width: 0; }
+.sc-form input, .sc-form textarea, .sc-form select { width: 100%; margin: 0; box-sizing: border-box; font-size: 16px; font-weight: 400; }
+.sc-form textarea { height: auto; min-height: 0; }
+.sc-form-two { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.sc-form-error { margin: 0; color: var(--danger, #b3261e); font-size: 14px; }
+.sc-form-error:empty { display: none; }
+
 /* Every box on a Tale's page is the column's full width; Title and Workflow
    used to shrink to their content and sit centred. */
 #tale-page .manage-table tbody tr[data-number] > td.mf-cell,

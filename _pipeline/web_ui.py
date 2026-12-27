@@ -3945,7 +3945,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.40.0</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.41.0</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
@@ -10821,7 +10821,7 @@ function manageCellPreviewHtml(value, field) {
   return `${taleFieldHelpHtml(field)}${parsed ? `<button type="button" class="mf-sc-toggle" onclick="toggleScriptView(event)">${formatted ? 'Show as text' : 'Show formatted'}</button>` : ''}<div class="mf-cell-row">
     <div class="mf-cell-preview${formatted ? ' sc-preview' : ''}"${formatted ? '' : ' onclick="expandManageCell(this)"'}>${preview}</div>
     ${hasContent ? `<button type="button" class="mf-cell-clear" onclick="clearManageCell(this, event)" title="Clear this field">&times;</button>` : ''}
-  </div>`;
+  </div>${full && field === 'positive_prompt' && (formatted || !hasContent) ? '<button type="button" class="sc-add" onclick="addScriptSectionForm(this)">Add a section</button>' : ''}`;
 }
 
 // The script's own shape (golden rules, structure_action_timing):
@@ -10947,6 +10947,204 @@ function scriptHtml(p) {
       + [...b.video.map(v => [v.at[0], lines([v], 'sc-video')]), ...b.audio.map(a => [a.line.at[0], say(a)])]
         .sort((x, y) => x[0] - y[0]).map(x => x[1]).join('') + '</div></li>').join('')}</ol></div>`;
 }
+// --- Adding and removing a section without knowing how the format is written.
+// A section is { seen, voice, who, how, words } and, in a timeline, from and
+// to in seconds; voice is a speaker the script already has (see
+// scriptSpeakers), or who and how describe a new one. All of these take and
+// give the script's text, and throw a sentence the form can show.
+const scClock = s => `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
+function scSeconds(text) {               // "6", "0:06" or "00:06"; null when it isn't a time
+  const m = String(text).trim().match(/^(?:(\d{1,3}):)?(\d{1,4})$/);
+  return m && !(m[1] && Number(m[2]) > 59) ? Number(m[1] || 0) * 60 + Number(m[2]) : null;
+}
+const scSentence = s => { const v = (s || '').replace(/\s+/g, ' ').trim(); return !v || /[.!?:,;\u2026]["'\u201d)]*$/.test(v) ? v : v + '.'; };
+// Each speaker once, as the script writes them: { head, label }.
+function scriptSpeakers(text, kind) {
+  const found = new Map(), add = (head, label) => { if (!found.has(head)) found.set(head, label); };
+  if (kind === 'timeline') {
+    const p = parseScript(text);
+    (p ? p.beats : []).forEach(b => b.audio.forEach(a => a.voice && add(a.voice.text, a.voice.name + (a.voice.tone ? ` \u00b7 ${a.voice.tone}` : ''))));
+  } else if (kind === 'screenplay') {
+    scriptChunks(text, kind).forEach(c => c.cue && add(c.cue, c.cue));
+  } else {
+    for (const m of text.matchAll(/(?<!\S)((?:Voice \w+|The [\w'-]+(?: [\w'-]+){0,2}?)(?: \([^()]*\))?) says, "/g)) add(m[1] + ' says,', m[1]);
+  }
+  return [...found].map(([head, label]) => ({ head, label }));
+}
+function scriptSpeakerHead(kind, sec, text) {
+  if (sec.voice) return sec.voice;
+  const how = (sec.how || '').replace(/[()[\]\n]/g, ' ').replace(/\s+/g, ' ').trim();
+  const who = (sec.who || '').replace(/[()[\]:"\n]/g, ' ').replace(/\s+/g, ' ').trim().replace(/^the\s+/i, '');
+  if (!who) throw new Error('Say who speaks.');
+  if (kind === 'timeline') {
+    const used = new Set(scriptSpeakers(text, kind).map(s => s.head.match(/^voice\s+(\w+)/i)[1].toUpperCase()));
+    const letter = [...'ABCDEFGHIJKLMNOPQRSTUVWXYZ'].find(c => !used.has(c)) || 'Z';
+    return `Voice ${letter} [${[who, how].filter(Boolean).join(', ')}]`;
+  }
+  const said = how ? ` (${how})` : '';
+  if (kind === 'screenplay') return (who.toUpperCase().replace(/[^A-Z0-9 .'-]/g, '').replace(/^[^A-Z]+/, '').trim() || 'VOICE A') + said;
+  return `${/^voice \w+$/i.test(who) ? who : `The ${who}`}${said} says,`;
+}
+// Where a section can go in a script without times: every sentence, or every
+// action and spoken line, as { text, end, cue }.
+function scriptChunks(text, kind) {
+  const out = [];
+  if (kind === 'screenplay') {
+    for (const m of text.matchAll(/\S[^\n]*(?:\r?\n[^\S\n]*\S[^\n]*)*/g)) {
+      const last = out[out.length - 1], lines = m[0].split('\n').map(l => l.trim());
+      const cue = /^[A-Z][A-Z0-9 .'-]*?\s*(?:\([^()]*\))?$/.test(lines[0]) && !/^(?:INT|EXT|I\/E)\b[.\/ ]/.test(lines[0]) ? lines[0] : '';
+      // A blank line between the name and the words: still one section.
+      if (last && last.cue && last.open && /^["\u201c(]/.test(lines[0])) { Object.assign(last, { text: last.text + ' ' + m[0], end: m.index + m[0].length, open: false }); continue; }
+      out.push({ text: m[0], end: m.index + m[0].length, cue, open: !!cue && lines.length === 1 });
+    }
+    return out;
+  }
+  let quoted = false, from = 0;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (c === '"') quoted = !quoted; else if (c === '\u201c') quoted = true; else if (c === '\u201d') quoted = false;
+    const stop = !quoted && (/[.!?\u2026]/.test(c) || (/["\u201d]/.test(c) && /[.!?\u2026]/.test(text[i - 1] || '')));
+    if (stop && /^(?:\s*$|\s+["\u201c]?[^a-z\s])/.test(text.slice(i + 1))) { out.push({ text: text.slice(from, i + 1).trim(), end: i + 1 }); from = i + 1; }
+  }
+  if (text.slice(from).trim()) out.push({ text: text.slice(from).trim(), end: text.trimEnd().length });
+  return out;
+}
+const scriptHasScene = (text, kind) => kind === 'timeline' ? !!(parseScript(text) || { scene: [] }).scene.length : !!text.trim();
+// The times a new step starts out with: what is left at the end, or the
+// second half of the last step.
+function scriptNextTimes(text, seconds) {
+  const p = parseScript(text), last = p && p.beats[p.beats.length - 1];
+  if (!last) return { from: 0, to: seconds };
+  const s = scSeconds(last.start), e = scSeconds(last.end);
+  return e < seconds ? { from: e, to: seconds } : { from: Math.min(e, s + Math.ceil((e - s) / 2)), to: e };
+}
+// after: the index in scriptChunks the section follows (not for a timeline,
+// where the times say it). seconds: how long the video is.
+function addScriptSection(text, kind, sec, seconds, after) {
+  const seen = scSentence(sec.seen), scene = scSentence(sec.scene);
+  const words = (sec.words || '').replace(/["\u201c\u201d]/g, "'").replace(/\s+/g, ' ').trim();
+  if (!seen && !words) throw new Error(kind === 'timeline' ? 'Say what happens.' : 'Say what happens, or what is said.');
+  const head = words ? scriptSpeakerHead(kind, sec, text) : '';
+  if (kind !== 'timeline') {
+    const play = kind === 'screenplay';
+    const parts = [seen, words && (play ? `${head}\n"${words}"` : `${head} "${words}"`)].filter(Boolean);
+    const gap = play ? '\n\n' : ' ';
+    if (!text.trim()) return [play && 'INT./EXT. SCENE', scene, ...parts].filter(Boolean).join(gap);
+    const chunks = scriptChunks(text, kind), at = (chunks[after] || chunks[chunks.length - 1]).end;
+    const rest = text.slice(at).trim();
+    return text.slice(0, at) + gap + parts.join(gap) + (rest ? gap + rest : '');
+  }
+  const { from, to } = sec;
+  if (from == null || to == null) throw new Error('Write the times as minutes and seconds, such as 0:06.');
+  if (from >= to) throw new Error('The end has to be after the start.');
+  if (to > seconds) throw new Error(`The video ends at ${scClock(seconds).replace(/^0/, '')}.`);
+  if (!seen) throw new Error('Say what happens.');
+  // Every step needs both lines: without one, its sound lands in another step.
+  const step = [`${scClock(from)}-${scClock(to)}:`, `- Video: ${seen}`, `- Audio: ${words ? `${head}: "${words}"` : 'No speech.'}`];
+  const top = scene ? `[Scene Setup]: ${scene}\n\n` : '';
+  if (!text.trim()) return `${top}[Timeline & Audio Sync]:\n${step.join('\n')}`;
+  const p = parseScript(text), lines = text.split('\n');
+  if (!p) throw new Error('This script has no times yet. Change its format first.');
+  const beats = p.beats.map(b => ({ b, s: scSeconds(b.start), e: scSeconds(b.end) }));
+  const inside = beats.find(x => x.s >= from && x.e <= to);
+  if (inside) throw new Error(`There is already a step at ${inside.b.start.replace(/^0/, '')}\u2013${inside.b.end.replace(/^0/, '')}. Tap it to change it, or pick other times.`);
+  // The steps around it make room.
+  beats.forEach(x => {
+    if (x.e <= from || x.s >= to) return;
+    const [i, a, z] = x.b.time.at, s = x.s < from ? x.s : to, e = x.s < from ? from : x.e;
+    lines[i] = lines[i].slice(0, a) + `${scClock(s)}-${scClock(e)}` + lines[i].slice(z);
+  });
+  const next = beats.find(x => x.s >= from);
+  if (next) lines.splice(next.b.time.at[0], 0, ...step);
+  else { while (lines.length && !lines[lines.length - 1].trim()) lines.pop(); lines.push(...step); }
+  return top + lines.join('\n');
+}
+// Takes out the part on line i. what: 'step' (a time: the whole step goes and
+// its neighbour gets the time), 'line' (words that are spoken) or 'text'.
+function removeScriptPart(text, kind, i, what) {
+  const lines = text.split('\n');
+  if (kind === 'screenplay') {
+    let from = i;
+    if (what === 'line') {
+      const up = k => { do k--; while (k >= 0 && !lines[k].trim()); return k; };
+      from = up(i);
+      if (/^\(/.test(lines[from].trim())) from = up(from);
+    }
+    lines.splice(from, i - from + 1);
+    return lines.join('\n').replace(/\n(?:[^\S\n]*\n){2,}/g, '\n\n').trim();
+  }
+  const p = kind === 'timeline' && parseScript(text);
+  const k = p ? p.beats.findIndex((b, n) => i >= b.time.at[0] && (n + 1 === p.beats.length || i < p.beats[n + 1].time.at[0])) : -1;
+  if (k >= 0) {
+    const b = p.beats[k], end = k + 1 < p.beats.length ? p.beats[k + 1].time.at[0] : lines.length;
+    if (what === 'step') {
+      const near = p.beats[k - 1] || p.beats[k + 1];
+      if (near) {
+        const [n, a, z] = near.time.at;
+        lines[n] = lines[n].slice(0, a) + (k ? `${near.start}-${b.end}` : `${b.start}-${near.end}`) + lines[n].slice(z);
+      }
+      lines.splice(b.time.at[0], end - b.time.at[0]);
+      return lines.join('\n');
+    }
+    // An action written on the time's own line: the time stays.
+    if (i === b.time.at[0]) { lines[i] = lines[i].slice(0, b.time.at[2]) + ':'; return lines.join('\n'); }
+    const audio = b.audio.some(a => a.line.at[0] === i);
+    if (audio && b.audio.length === 1) { lines[i] = '- Audio: No speech.'; return lines.join('\n'); }
+  } else if (/^\s*\[?scene setup\]?\s*:/i.test(lines[i]) && (lines[i + 1] || '').trim() && !/^\s*\[?timeline/i.test(lines[i + 1])) {
+    lines[i] = lines[i].replace(/:.*$/, ':');      // more of the scene follows its label
+    return lines.join('\n');
+  }
+  lines.splice(i, 1);
+  return lines.join('\n');
+}
+// The form behind "Add a section": the fields follow the script's format.
+function addScriptSectionForm(btn) {
+  const td = btn.closest('td'), cell = td.closest('tr').querySelector('.tp-format');
+  const text = td.dataset.value || '', kind = scriptFormatUsed(cell ? cell.dataset.format : '', text), timed = kind === 'timeline';
+  const speakers = scriptSpeakers(text, kind), chunks = timed ? [] : scriptChunks(text, kind), at = scriptNextTimes(timed ? text : '', state.videoSeconds);
+  const short = s => { const v = s.replace(/\s+/g, ' '); return v.length > 60 ? v.slice(0, 60) + '\u2026' : v; };
+  const clock = s => scClock(s).replace(/^0/, '');
+  const overlay = document.createElement('div');
+  overlay.className = 'mf-confirm-overlay';
+  overlay.innerHTML = `<form class="card mf-confirm-card sc-form" role="dialog" aria-modal="true" aria-labelledby="sc-form-title" novalidate>
+      <h2 id="sc-form-title">Add a section</h2>
+      ${scriptHasScene(text, kind) ? '' : `<label>Scene${text.trim() ? ' (optional)' : ''}<textarea name="scene" rows="2" placeholder="Where it is and how it looks"></textarea></label>`}
+      ${timed ? `<div class="sc-form-two"><label>From<input name="from" value="${clock(at.from)}" autocomplete="off"></label><label>To<input name="to" value="${clock(at.to)}" autocomplete="off"></label></div>` : ''}
+      ${chunks.length > 1 ? `<label>After<select name="after">${chunks.map((c, i) => `<option value="${i}"${i === chunks.length - 1 ? ' selected' : ''}>${esc(short(c.text))}</option>`).join('')}</select></label>` : ''}
+      <label>What happens<textarea name="seen" rows="3"></textarea></label>
+      <label>Who speaks<select name="voice"><option value="">Nobody</option>${speakers.map((s, i) => `<option value="${i}">${esc(s.label)}</option>`).join('')}<option value="new">Someone new</option></select></label>
+      <div class="sc-form-two" data-new hidden><label>Who<input name="who" placeholder="the owl" autocomplete="off"></label><label>Voice<input name="how" placeholder="low, slow voice" autocomplete="off"></label></div>
+      <label data-words hidden>What they say<textarea name="words" rows="2"></textarea></label>
+      <p class="sc-form-error" role="alert"></p>
+      <div class="row row-end"><button type="button" data-cancel>Cancel</button><button type="submit" class="btn-primary">Add</button></div>
+    </form>`;
+  document.body.appendChild(overlay);
+  const form = overlay.firstElementChild, f = form.elements, said = form.querySelector('.sc-form-error');
+  const close = () => { overlay.remove(); const again = td.querySelector('.sc-add'); if (again) again.focus(); };
+  f.voice.onchange = () => {
+    form.querySelector('[data-words]').hidden = !f.voice.value;
+    form.querySelector('[data-new]').hidden = f.voice.value !== 'new';
+  };
+  form.querySelector('[data-cancel]').onclick = close;
+  overlay.addEventListener('keydown', ev => { if (ev.key === 'Escape') { ev.stopPropagation(); close(); } });
+  form.onsubmit = ev => {
+    ev.preventDefault();
+    const v = f.voice.value;
+    try {
+      if (v && !f.words.value.trim()) throw new Error('Write what they say.');
+      const next = addScriptSection(text, kind, {
+        scene: f.scene ? f.scene.value : '', seen: f.seen.value, words: v ? f.words.value : '',
+        voice: v && v !== 'new' ? speakers[v].head : '', who: f.who.value, how: f.how.value,
+        from: timed ? scSeconds(f.from.value) : null, to: timed ? scSeconds(f.to.value) : null,
+      }, state.videoSeconds, f.after ? Number(f.after.value) : undefined);
+      setCellValue(td.closest('tr'), 'positive_prompt', next);
+      updateManagePrimaryButton();
+      updateManageRevertButtons();
+      close();
+    } catch (e) { said.textContent = e.message; }
+  };
+  (f.scene || f.seen).focus();
+}
 function toggleScriptView(ev) {
   ev.stopPropagation();
   state.scriptAsText = !state.scriptAsText;      // until another video is opened: formatted is the default
@@ -10958,8 +11156,10 @@ function toggleScriptView(ev) {
 // part's own text only (a time, an action, who speaks, a line). The full
 // script is the Text view's. Enter or leaving the box keeps it, Escape
 // drops it. Line breaks are taken out, so the script's shape stays.
+// Emptying a part, or its Remove button, takes it out of the script.
 function editScriptPart(el) {
   const td = el.closest('td');
+  if (el.closest('fieldset:disabled') || el.closest('.tp-uploaded')) return;     // as expandManageCell
   const [i, s, e] = el.dataset.at.split(',').map(Number);
   const lines = (td.dataset.value || '').split('\n');
   if (!lines[i]) return;
@@ -10970,6 +11170,20 @@ function editScriptPart(el) {
   ta.setAttribute('aria-label', 'Edit this part of the script');
   el.replaceChildren(ta);
   el.classList.add('sc-editing');
+  const kind = scriptFormatOf(td.dataset.value), what = el.matches('.sc-time') ? 'step' : el.matches('.sc-line') ? 'line' : 'text';
+  // Who speaks goes with what they say, and a paragraph is one part.
+  const removable = kind !== 'paragraph' && !el.matches('.sc-voice, .sc-heading');
+  if (removable) {
+    const x = document.createElement('button');
+    x.type = 'button';
+    x.className = 'sc-remove';
+    x.textContent = what === 'step' ? 'Remove this step' : 'Remove';
+    x.addEventListener('pointerdown', ev => ev.preventDefault());       // or the box closes first and the tap is lost
+    x.addEventListener('mousedown', ev => ev.preventDefault());
+    x.addEventListener('click', ev => { ev.stopPropagation(); ta.value = ''; finish(true); });
+    x.addEventListener('keydown', ev => ev.stopPropagation());
+    el.append(x);
+  }
   const fit = () => { ta.style.height = 'auto'; ta.style.height = ta.scrollHeight + 'px'; };
   fit();
   ta.focus();
@@ -10980,14 +11194,16 @@ function editScriptPart(el) {
     done = true;
     if (keep) {
       const text = ta.value.replace(/\s*\n\s*/g, ' ').trim();
-      lines[i] = lines[i].slice(0, s) + text + lines[i].slice(e);
-      td.dataset.value = lines.join('\n');
+      if (text) {
+        lines[i] = lines[i].slice(0, s) + text + lines[i].slice(e);
+        td.dataset.value = lines.join('\n');
+      } else if (removable) td.dataset.value = removeScriptPart(td.dataset.value, kind, i, what);
     }
     td.innerHTML = manageCellPreviewHtml(td.dataset.value, 'positive_prompt');
     updateManagePrimaryButton();
   };
   ta.addEventListener('input', fit);
-  ta.addEventListener('blur', () => finish(true));
+  el.addEventListener('focusout', ev => { if (!el.contains(ev.relatedTarget)) finish(true); });
   ta.addEventListener('keydown', ev => {
     if (ev.key === 'Enter' && !ev.shiftKey) { ev.preventDefault(); finish(true); }
     else if (ev.key === 'Escape') { ev.preventDefault(); finish(false); }

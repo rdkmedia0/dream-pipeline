@@ -40,7 +40,7 @@ class ScriptViewTest(unittest.TestCase):
     def run_js(self, expr):
         code = (
             "const esc = s => String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;');\n"
-            + js_block("const SCRIPT_TIME", "function toggleScriptView")
+            + js_block("const SCRIPT_TIME", "// The form behind \"Add a section\"")
             + f"\nconsole.log(JSON.stringify({expr}));"
         )
         out = subprocess.run(["node", "-e", code], capture_output=True, text=True, timeout=30)
