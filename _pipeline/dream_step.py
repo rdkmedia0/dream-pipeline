@@ -5112,6 +5112,23 @@ def replace_slot_image(number, slot, data, ext):
     return resolve_slot_image_lenient(number, "i2v" if slot == "image" else "fml2v", slot)
 
 
+def copy_slot_image(number, from_slot, to_slot):
+    """The picture of one frame in another one too, such as a video that ends
+    as it starts. Drawing it again would give a slightly different picture
+    (the user, 27 December 2026). The one it replaces is kept like any
+    other. False when the frame has that picture already."""
+    if from_slot not in FRAME_SLOTS or to_slot not in FRAME_SLOTS or from_slot == to_slot:
+        raise ValueError("Copy from one frame to another.")
+    source, there = (resolve_slot_image_lenient(number, "fml2v", s) for s in (from_slot, to_slot))
+    if source is None:
+        raise ValueError(f"#{number}: that frame has no picture to copy.")
+    data = source.read_bytes()
+    if there is not None and there.read_bytes() == data:
+        return False
+    replace_slot_image(number, to_slot, data, source.suffix)
+    return True
+
+
 def staged_upload_path(number, slot):
     """The staged (not-yet-rendered) upload for one slot, if any --
     checks ONLY uploaded_images_dir, unlike find_reference_images which

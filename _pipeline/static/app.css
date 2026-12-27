@@ -929,10 +929,11 @@ button.badge { border: none; min-height: 0; line-height: inherit; cursor: pointe
 .mf-weight { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted-fg); }
 .mf-slot .mf-weight input[type="range"] { flex: 1; width: auto; min-width: 0; min-height: 32px; padding: 0; border: 0; background: none; box-shadow: none; accent-color: var(--accent); }
 .mf-weight output { min-width: 2.2em; text-align: right; font-variant-numeric: tabular-nums; color: var(--fg); }
-.mf-file-btn {
+.mf-file-btn, .mf-ctl-row > .mf-copy-btn {
   position: relative; display: inline-flex; align-items: center; gap: 6px; min-height: 36px; padding: 0 12px;
   border: 1px solid var(--border); border-radius: var(--radius-sm); font-size: 12px; cursor: pointer;
 }
+.mf-ctl-row > .mf-copy-btn { background: none; color: var(--fg); font-weight: inherit; }
 
 /* subtle themed scrollbars (webkit only -- harmless no-op elsewhere) */
 ::-webkit-scrollbar { width: 10px; height: 10px; }

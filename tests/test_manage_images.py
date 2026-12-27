@@ -130,6 +130,21 @@ class ChosenPictureTest(SlotImageCase):
         self.assertEqual(self.shown("first"), b"rendered last")
         self.assertEqual(sorted(p.name for p in self.folder.glob("*.png")), ["1.png", "2.png", "3.png"])
 
+    def test_f_can_be_copied_to_l_and_the_render_uses_it(self):
+        self.rendered_folder()
+        self.assertTrue(ds.copy_slot_image(NUMBER, "first", "last"))
+        first, last = (ds.resolve_slot_image_lenient(NUMBER, "fml2v", s) for s in ("first", "last"))
+        self.assertNotEqual(first, last)
+        self.assertEqual(first.read_bytes(), last.read_bytes())
+        self.assertEqual(len(ds.list_earlier_pictures(NUMBER, "last")), 1)
+        self.assertFalse(ds.copy_slot_image(NUMBER, "first", "last"))       # again changes nothing
+        self.assertEqual(len(ds.list_earlier_pictures(NUMBER, "last")), 1)
+        ds.delete_slot_image(NUMBER, "middle")
+        for wrong in (("middle", "last"), ("first", "first"), ("first", "image")):
+            with self.assertRaises(ValueError):
+                ds.copy_slot_image(NUMBER, *wrong)
+        self.assertEqual(ds.resolve_slot_image_lenient(NUMBER, "fml2v", "last").read_bytes(), last.read_bytes())
+
     def test_a_swap_takes_the_previous_pictures_along(self):
         # v1.13.13: the arrows on a picture swap it with the frame beside
         # it, and Use on a previous picture should bring back what was in

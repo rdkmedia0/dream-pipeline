@@ -2240,6 +2240,12 @@ def h_manage_rename_image(qs, body):
     return {"ok": True, "changed": changed}
 
 
+def h_manage_copy_image(qs, body):
+    _project_from_body(body)
+    ds.refuse_if_locked(int(body["number"]))
+    return {"ok": True, "changed": ds.copy_slot_image(int(body["number"]), body["from_slot"], body["to_slot"])}
+
+
 def h_manage_guide_strengths_save(qs, body):
     """Saves the manage table's per-slot fml2v "weight" input (guide
     strength) -- how strongly that keyframe anchors motion at that point
@@ -3539,6 +3545,7 @@ ROUTES = {
     ("POST", "/api/manage/delete-earlier-picture"): h_manage_delete_earlier_picture,
     ("POST", "/api/manage/delete-image"): h_manage_delete_image,
     ("POST", "/api/manage/rename-image"): h_manage_rename_image,
+    ("POST", "/api/manage/copy-image"): h_manage_copy_image,
     ("POST", "/api/manage/guide-strengths"): h_manage_guide_strengths_save,
     ("POST", "/api/manage/workflow-settings"): h_manage_workflow_settings_save,
     ("GET", "/api/creative-fields"): h_creative_fields_get,
@@ -3963,7 +3970,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.43.0</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.44.0</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
@@ -12160,6 +12167,9 @@ function manageSlotHtml(number, workflow, slot, hasImage, promptValue, promptFie
   const file = `<label class="mf-file-btn" title="Choose a picture for this frame. It replaces the one in use, which is kept as a previous image.">
        <input type="file" accept="image/*" onchange="uploadSlotImage(${number}, '${slot}', this)">${mfIcon('upload', 15)}<span>Choose a file</span>
      </label>`;
+  const copies = fml ? wf.slots.filter(s => s !== slot && slotHasPicture(row, s)).map(s =>
+    `<button type="button" class="mf-copy-btn" title="Puts the picture of ${SLOT_LETTER[s]} here too. The one it replaces is kept as a previous image."
+       onclick="copySlotImage(${number}, '${s}', '${slot}')">Copy ${SLOT_LETTER[s]}</button>`).join('') : '';
   // i2v has one frame, so it keeps its own button; fml2v frames are drawn
   // by the one Generate now under all three (generateTickedKeyframes).
   const generateNew = fml ? '' : `${comfyWorkHtml()}<button type="button" class="mf-generate-keyframe-btn"
@@ -12180,7 +12190,7 @@ function manageSlotHtml(number, workflow, slot, hasImage, promptValue, promptFie
         ${prompt}
         ${weight}
         ${fml ? '' : drawWithHtml(number)}
-        <div class="mf-ctl-row">${file}${generateNew}</div>
+        <div class="mf-ctl-row">${file}${copies}${generateNew}</div>
       </div>
     </div>`;
 }
@@ -12434,6 +12444,13 @@ async function renameSlotImage(number, workflow, fromSlot, toSlot) {
     const data = takeWorkflows(await api('GET', `/api/manage-rows?project=${encodeURIComponent(state.project)}&numbers=${number}`));
     keepFreshRow(data.rows[0]);
     renderManageRowSlots(number);
+  } catch (e) { alert(e.message); }
+}
+
+async function copySlotImage(number, fromSlot, toSlot) {
+  try {
+    await api('POST', '/api/manage/copy-image', { project: state.project, number, from_slot: fromSlot, to_slot: toSlot });
+    await refreshManageRow(number);
   } catch (e) { alert(e.message); }
 }
 
