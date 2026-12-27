@@ -31,7 +31,8 @@ def job(numbers, status="running", kind="rework", project="P", **more):
 class WorkTest(unittest.TestCase):
     def setUp(self):
         self.jobs, self.drawing, self.queue = {}, {}, []
-        for name, value in (("JOBS", self.jobs), ("DRAWING", self.drawing), ("FEEDBACK_QUEUE", self.queue)):
+        for name, value in (("JOBS", self.jobs), ("DRAWING", self.drawing), ("FEEDBACK_QUEUE", self.queue),
+                            ("_comfy_log_entries", list)):
             patch = mock.patch.object(web_ui, name, value)
             patch.start()
             self.addCleanup(patch.stop)
@@ -80,6 +81,7 @@ class WorkTest(unittest.TestCase):
 
     def drawn(self, *args, **kwargs):
         self.seen = self.work()
+        print("[generate_dream] stage: drawing the first picture")
         if self.fails:
             raise RuntimeError("no")
         return {"path": "x"}
@@ -102,6 +104,43 @@ class WorkTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.draw()
         self.assertIsNone(self.work())
+
+    def test_a_drawing_has_a_log_like_a_render(self):
+        """ComfyUI's lines too, and read while it runs (v1.42.0)."""
+        entries = [{"t": "2026-12-27T10:00:00.0", "m": "older\n"}]
+
+        def look():
+            now = list(entries)
+            entries.append({"t": "2026-12-27T10:00:05.0", "m": "Requested to load Flux2\n"})
+            return now
+        with mock.patch.object(web_ui, "_comfy_log_entries", side_effect=look), \
+                mock.patch.object(web_ui.threading, "Thread"):
+            self.draw(job_id="abcdef123456")
+        done = self.jobs["abcdef123456"]
+        self.assertEqual((done["status"], done["kind"], done["numbers"]), ("done", "picture", [3]))
+        log = "\n".join(done["log"])
+        self.assertIn("[generate_dream] stage: drawing the first picture", log)
+        self.assertIn("[comfyui] Requested to load Flux2", log)
+        self.assertNotIn("older", log)
+        self.assertEqual(done["stage"], "drawing the first picture")
+
+    def test_a_failed_drawing_keeps_its_log_and_its_reason(self):
+        self.fails = True
+        with self.assertRaisesRegex(RuntimeError, "no"):
+            self.draw(job_id="abcdef123457")
+        failed = self.jobs["abcdef123457"]
+        self.assertEqual((failed["status"], failed["error"]), ("failed", "no"))
+        self.assertTrue(failed["log"])
+
+    def test_a_drawing_that_is_refused_or_drawn_elsewhere_has_no_job(self):
+        self.draw(job_id="abcdef123458", draw_with="gemini")
+        for bad in ("../x", "short"):
+            with self.assertRaisesRegex(ValueError, "bad job id"):
+                self.draw(job_id=bad)
+        self.assertEqual(self.jobs, {})
+        self.draw(job_id="abcdef123459")
+        with self.assertRaisesRegex(ValueError, "in use"):
+            self.draw(job_id="abcdef123459")
 
     def test_a_feedback_video_stays_in_the_queue_until_its_turn(self):
         self.queue.append({"project": "P", "number": 9})

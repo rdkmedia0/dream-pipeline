@@ -57,8 +57,8 @@ import dream_step as ds
 #            "error": str|None, "project": str, "kind": str, "numbers": [int]}
 JOBS = {}
 JOBS_LOCK = threading.Lock()
-# The pictures being drawn on ComfyUI now, by a key of their own. They are not
-# jobs (the page waits for each one), so without this no other page could tell.
+# The pictures being drawn on ComfyUI now, by their job's id: which video and
+# which picture. Each is a job of kind "picture", for its log.
 DRAWING = {}
 
 # Destructive/expensive actions the chat agent proposes (delete a video,
@@ -312,7 +312,7 @@ def _run_job(job_id, fn, *args, **kwargs):
         JOBS[job_id]["status"] = "running"
         JOBS[job_id]["started_at"] = time.time()
         kind = JOBS[job_id]["kind"]
-    if kind in ("generate", "rework"):
+    if kind in ("generate", "rework", "picture"):
         # _COMFYUI_LAST_PROGRESS is only ever updated BY the listener when
         # it hears a fresh progress_state event -- with nothing clearing
         # it when a NEW render starts, the display would keep showing the
@@ -326,7 +326,7 @@ def _run_job(job_id, fn, *args, **kwargs):
             _COMFYUI_LAST_PROGRESS.update(
                 {"percent": None, "step": None, "total_steps": None, "node": None, "updated_at": 0.0,
                  "moved_at": None})
-    if kind in ("generate", "rework", "feedback-rework"):
+    if kind in ("generate", "rework", "feedback-rework", "picture"):
         before = _comfy_log_entries()
         with JOBS_LOCK:
             JOBS[job_id].update(comfy_since=before[-1]["t"] if before else "")
@@ -2131,14 +2131,32 @@ def h_manage_generate_keyframe_image(qs, body):
         return draw()
     # ComfyUI makes one thing at a time. The picture would wait in its queue
     # behind a whole video, with nothing on the page to say so.
-    key = object()
+    # The page names the job, so it can read the log while it waits for this answer.
+    key = str(body.get("job_id") or "") or uuid.uuid4().hex[:12]
+    if not re.fullmatch(r"[0-9a-z]{8,32}", key):
+        raise ValueError("bad job id")
     with JOBS_LOCK:
+        if key in JOBS:
+            raise ValueError("job id is in use")
         work = _comfyui_work()
         if work:
             raise ValueError(f"{_work_text(work)} Draw this picture when {'they are all' if work['waiting'] else 'that is'} done.")
         DRAWING[key] = {"project": body["project"], "number": number, "slot": slot}
+        JOBS[key] = {"status": "queued", "log": [], "error": None, "started_at": None, "project": body["project"],
+                     "kind": "picture", "numbers": [number], "cancelled": False}
+    ended = {}
+
+    def run():
+        try:
+            ended["result"] = draw()
+        except (Exception, SystemExit) as e:
+            ended["error"] = e
+            raise
     try:
-        return draw()
+        _run_job(key, run)
+        if "error" in ended:
+            raise ended["error"]
+        return ended["result"]
     finally:
         with JOBS_LOCK:
             DRAWING.pop(key, None)
@@ -3945,7 +3963,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.41.1</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.42.0</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
@@ -10772,6 +10790,7 @@ async function resumeActiveVideoGenJob() {
   // kind, so without this it was invisible to the Manage tab's normal
   // render-progress panel: only the video player's own corner overlay
   // showed it, nothing did once you left fullscreen or switched tabs.
+  active.filter(j => j.kind === 'picture').forEach(j => resumeDrawing(j.job_id, j.numbers[0]));
   const videoGenJobs = active.filter(j => j.kind === 'generate' || j.kind === 'rework' || j.kind === 'feedback-rework');
   if (!videoGenJobs.length) return;
   const btn = document.getElementById('manage-run-video-btn');
@@ -12401,6 +12420,51 @@ async function renameSlotImage(number, workflow, fromSlot, toSlot) {
   } catch (e) { alert(e.message); }
 }
 
+// The log of the pictures being drawn, under the buttons where a render's is.
+// The page names each drawing's job itself (drawings.start()), since the answer
+// only comes when the picture is there. Several in one go share a card.
+const watchedDrawings = new Set();
+function watchDrawings(number, ids = []) {
+  let over = false;
+  const show = async (note = '') => {
+    // One that was refused, or drawn by another service, has no job.
+    const jobs = (await Promise.all(ids.map(id => api('GET', `/api/job/${id}`).catch(() => null)))).filter(Boolean);
+    // Another video may be open by now.
+    if (jobs.length && (note || !over) && document.querySelector(`tr[data-number="${number}"]`)) showJobsCard(jobs, note);
+    return jobs;
+  };
+  ids.forEach(id => watchedDrawings.add(id));
+  (async () => {
+    while (!over) {
+      await show();
+      await new Promise(r => setTimeout(r, 2000));
+    }
+  })();
+  return {
+    show,
+    start() {
+      const id = Array.from({ length: 12 }, () => Math.floor(Math.random() * 16).toString(16)).join('');
+      ids.push(id);
+      watchedDrawings.add(id);
+      return id;
+    },
+    async end(note) { over = true; return (await show(note)).length > 0; },
+  };
+}
+// One started before this page was loaded, or on another device.
+async function resumeDrawing(id, number) {
+  if (watchedDrawings.has(id)) return;
+  const drawings = watchDrawings(number, [id]);
+  for (;;) {
+    await new Promise(r => setTimeout(r, 2000));
+    let job;
+    try { job = await api('GET', `/api/job/${id}`); } catch (e) { continue; }
+    if (job.status !== 'queued' && job.status !== 'running') break;
+  }
+  await drawings.end(' ');
+  if (document.querySelector(`tr[data-number="${number}"]`)) await refreshManageRow(number);
+}
+
 // Draws from the slot's own prompt with the service picked in Draw with
 // (Settings' own unless changed there). Always the LIVE (possibly unsaved) textarea value. The result
 // replaces the slot's picture. i2v's single slot only -- fml2v rows use
@@ -12425,22 +12489,25 @@ async function generateSlotKeyframeImage(number, slot, type) {
   const btn = tr.querySelector(`.mf-slot[data-slot="${slot}"] .mf-generate-keyframe-btn`);
   if (!await comfyuiReadyFor(by, btn)) return;
   if (btn) { btn.disabled = true; btn.textContent = write ? 'Writing the prompt...' : 'Generating...'; }
+  const drawings = watchDrawings(number);
   try {
     if (write && !await writeSlotPrompts(number, [slot])) return;
     if (btn) btn.textContent = 'Generating...';
     const promptText = tr.querySelector(`.mf-slot[data-slot="${slot}"] .mf-slot-prompt`).value.trim();
     await api('POST', '/api/manage/generate-keyframe-image', {
-      project: state.project, number, type, slot, prompt_text: promptText, base, draw_with: by,
+      project: state.project, number, type, slot, prompt_text: promptText, base, draw_with: by, job_id: drawings.start(),
     });
     state.drawPick = null;
     const data = takeWorkflows(await api('GET', `/api/manage-rows?project=${encodeURIComponent(state.project)}&numbers=${number}`));
     keepFreshRow(data.rows[0]);
     renderManageRowSlots(number);
-    const results = document.getElementById('manage-results');
-    if (results) results.innerHTML = `<pre>#${number} (${slot}): new picture generated -- the next render uses it.</pre>`;
+    const results = document.getElementById('manage-results'), said = `#${number}: new picture drawn. The next render uses it.`;
+    if (!await drawings.end(said) && results) results.innerHTML = `<pre>${said}</pre>`;
   } catch (e) {
+    await drawings.end(' ');
     alert(e.message);
   } finally {
+    drawings.end();
     if (btn && btn.isConnected) { btn.disabled = false; btn.textContent = 'Generate new'; }
   }
 }
@@ -12552,12 +12619,13 @@ async function generateTickedKeyframes(number) {
     const btn = tr.querySelector('.mf-generate-ticked-btn');
     if (btn) { btn.disabled = true; btn.textContent = text; }
   };
-  const done = [];
+  const done = [], drawings = watchDrawings(number);
   try {
     for (let i = 0; i < slots.length; i++) {
       showProgress(`Generating ${SLOT_LETTER[slots[i]]} (${i + 1} of ${slots.length})...`);
       await api('POST', '/api/manage/generate-keyframe-image', {
         project: state.project, number, type: 'fml', slot: slots[i], prompt_text: prompts[slots[i]], base: bases[slots[i]], draw_with: by,
+        job_id: drawings.start(),
       });
       done.push(slots[i]);
       await refreshManageRow(number);
@@ -12568,8 +12636,10 @@ async function generateTickedKeyframes(number) {
       });
     }
     state.drawPick = null;
-    if (results) results.innerHTML = `<pre>#${number}: generated ${letters(done)} -- the next render uses them.</pre>`;
+    const said = `#${number}: ${letters(done)} drawn. The next render uses ${done.length > 1 ? 'them' : 'it'}.`;
+    if (!await drawings.end(said) && results) results.innerHTML = `<pre>${said}</pre>`;
   } catch (e) {
+    await drawings.end(' ');
     alert(`#${number}: generating ${SLOT_LETTER[slots[done.length]]} failed` +
       (done.length ? ` (${letters(done)} done)` : '') + `.\n\n${e.message}`);
     try { await refreshManageRow(number); } catch (_) { /* keep the alert's message */ }
@@ -13624,33 +13694,11 @@ async function generateKeyframesForRow(number) {
 // side, often with one empty, just looked like noise). A spinner stands
 // in for "still going" instead of only text, and the log is one
 // continuously-scrolling <pre> that grows as new lines arrive.
-async function pollManageJobs(jobIds, btn, originalLabel) {
-  const jobs = await Promise.all(jobIds.map(id => api('GET', `/api/job/${id}`)));
+function showJobsCard(jobs, note = '') {
   const active = jobs.filter(j => j.status === 'queued' || j.status === 'running');
   const failed = jobs.filter(j => j.status === 'failed');
   const overallStatus = active.length ? (active.some(j => j.status === 'running') ? 'running' : 'queued')
     : failed.length ? 'failed' : 'done';
-  // Button text tracks overallStatus every poll -- setting it once
-  // ("Starting...") and never touching it again would be misleading for
-  // renders that run minutes, since it would keep saying "Starting..."
-  // long after ComfyUI is actually rendering.
-  //
-  // While active, the button is a real Cancel button, so there's a way
-  // to stop a render short of killing processes by hand outside the
-  // tool. Enabled (not disabled) and the active job ids are stashed on the
-  // button itself (data-active-job-ids) for handleManagePrimaryClick to
-  // find; cleared once the job leaves the active set below.
-  if (btn && active.length) {
-    btn.disabled = false;
-    btn.textContent = 'Cancel';
-    btn.classList.remove('btn-primary');
-    btn.classList.add('btn-danger');
-    // jobs and jobIds are parallel arrays (Promise.all preserves order,
-    // see the jobIds.map(...) call above) -- index-match instead of an
-    // object-identity lookup.
-    btn.dataset.activeJobIds = JSON.stringify(
-      jobIds.filter((id, i) => jobs[i].status === 'queued' || jobs[i].status === 'running'));
-  }
   // ComfyUI is one shared global resource, not one per job -- when
   // "Render video" dispatches both /api/generate and /api/rework for the
   // same numbers (each self-filters to what it applies to, see
@@ -13697,13 +13745,12 @@ async function pollManageJobs(jobIds, btn, originalLabel) {
   // While ComfyUI is down its own status is "unknown", which shows nothing.
   const waiting = active.some(j => j.stage === 'waiting for ComfyUI')
     ? 'ComfyUI is not answering. Waiting for it, then this carries on.' : '';
-  const rendering = jobs.some(j => j.kind === 'generate' || j.kind === 'rework');
-  if (rendering) { renderBarFrom(jobs); setRenderBusy(active.length > 0); }
   // Two jobs at once both hear the one ComfyUI: its lines come from the first.
+  // Pictures are drawn one after another, so the same line twice was said twice.
   const comfyLine = l => l.includes('] [comfyui] ') && l.replace(/^\[[\d:]+\] /, '');
   const heard = new Set();
   const combinedLog = jobs.map(j => {
-    const lines = (j.log || '').split('\n').filter(l => !heard.has(comfyLine(l)));
+    const lines = (j.log || '').split('\n').filter(l => j.kind === 'picture' || !heard.has(comfyLine(l)));
     lines.map(comfyLine).filter(Boolean).forEach(l => heard.add(l));
     return lines.join('\n');
   }).filter(Boolean).join('\n');
@@ -13733,10 +13780,41 @@ async function pollManageJobs(jobIds, btn, originalLabel) {
     <div class="row">${spinner}<span class="badge ${statusBadgeClass}">${esc(overallStatus)}</span>${waiting || comfy ? `<span class="muted">${esc(waiting || comfy)}</span>` : ''}${elapsedText ? `<span class="muted">${esc(elapsedText)}</span>` : ''}</div>
     ${progressBar}
     ${slow ? `<p class="mf-slow" role="status">${esc(slow)}</p>` : ''}
+    ${note.trim() ? `<p>${esc(note)}</p>` : ''}
     ${failureCallout}
     ${logBlock}
   </div>`;
   applyResultsHtmlFollowingLogTail(resultsEl, html);
+  return html;
+}
+
+async function pollManageJobs(jobIds, btn, originalLabel) {
+  const jobs = await Promise.all(jobIds.map(id => api('GET', `/api/job/${id}`)));
+  const active = jobs.filter(j => j.status === 'queued' || j.status === 'running');
+  // The button's text follows the job at every poll -- setting it once
+  // ("Starting...") and never touching it again would be misleading for
+  // renders that run minutes, since it would keep saying "Starting..."
+  // long after ComfyUI is actually rendering.
+  //
+  // While active, the button is a real Cancel button, so there's a way
+  // to stop a render short of killing processes by hand outside the
+  // tool. Enabled (not disabled) and the active job ids are stashed on the
+  // button itself (data-active-job-ids) for handleManagePrimaryClick to
+  // find; cleared once the job leaves the active set below.
+  if (btn && active.length) {
+    btn.disabled = false;
+    btn.textContent = 'Cancel';
+    btn.classList.remove('btn-primary');
+    btn.classList.add('btn-danger');
+    // jobs and jobIds are parallel arrays (Promise.all preserves order,
+    // see the jobIds.map(...) call above) -- index-match instead of an
+    // object-identity lookup.
+    btn.dataset.activeJobIds = JSON.stringify(
+      jobIds.filter((id, i) => jobs[i].status === 'queued' || jobs[i].status === 'running'));
+  }
+  const rendering = jobs.some(j => j.kind === 'generate' || j.kind === 'rework');
+  if (rendering) { renderBarFrom(jobs); setRenderBusy(active.length > 0); }
+  const html = showJobsCard(jobs);
   if (active.length) {
     setTimeout(() => pollManageJobs(jobIds, btn, originalLabel), 2000);
   } else {
