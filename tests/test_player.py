@@ -51,6 +51,17 @@ class PlayerTest(unittest.TestCase):
         self.assertTrue(synced)
         self.assertLessEqual(synced, markup)
 
+    def test_a_slider_that_was_let_go_follows_the_video_again(self):
+        """The user (27 December 2026): the knob "doesnt always resume movement
+        when playing". It stood still for as long as it had the focus."""
+        sync = function_body("syncPlayerBar")
+        self.assertNotIn("activeElement", sync)
+        self.assertIn("playerHeld !== range", sync)
+        self.assertIn("playerHeld !== volume", sync)
+        release = function_body("releasePlayerSlider")
+        self.assertLess(release.index("playerHeld = null"), release.index("syncPlayerBar()"))
+        self.assertIn("['pointerup', 'pointercancel', 'touchend', 'touchcancel', 'blur']) window.addEventListener(e, releasePlayerSlider)", PAGE)
+
     def test_syncing_the_bar_never_replaces_an_unchanged_icon(self):
         """It runs several times a second during playback. An icon replaced
         between press and release loses the click."""

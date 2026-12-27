@@ -3963,7 +3963,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.42.0</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.42.1</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
@@ -6392,6 +6392,22 @@ function setPlayerIcon(button, html) {
   button.innerHTML = html;
 }
 
+// The slider under a finger or the mouse now: only that one is left alone while
+// the video plays on. It used to be the one with the focus, which a slider keeps
+// after it is let go, so its knob stood still until something else was clicked.
+let playerHeld = null;
+for (const e of ['pointerdown', 'touchstart']) {
+  document.addEventListener(e, ev => { playerHeld = ev.target.closest && ev.target.closest('#pl-range, #pl-volume'); }, { capture: true, passive: true });
+}
+function releasePlayerSlider(ev) {
+  // A touch the browser takes over is cancelled as a pointer while the finger
+  // is still down; its own touchend follows.
+  if (!playerHeld || (ev.type === 'pointercancel' && ev.pointerType === 'touch')) return;
+  playerHeld = null;
+  syncPlayerBar();
+}
+for (const e of ['pointerup', 'pointercancel', 'touchend', 'touchcancel', 'blur']) window.addEventListener(e, releasePlayerSlider);
+
 // Writes the video's state into the bar in place: re-rendering the bar
 // would cost nothing, but re-rendering #player restarts the video.
 function syncPlayerBar() {
@@ -6400,7 +6416,7 @@ function syncPlayerBar() {
   if (!video || !wrap) return;
   const dur = isFinite(video.duration) ? video.duration : 0, t = video.currentTime || 0;
   const range = document.getElementById('pl-range');
-  if (range && document.activeElement !== range) { range.max = String(dur); range.value = String(t); }
+  if (range && playerHeld !== range) { range.max = String(dur); range.value = String(t); }
   const fill = document.getElementById('pl-fill');
   if (fill) fill.style.width = dur ? `${Math.min(100, (t / dur) * 100)}%` : '0';
   const time = document.getElementById('pl-time');
@@ -6426,7 +6442,7 @@ function syncPlayerBar() {
     mute.title = `${label} (M)`;
   }
   const volume = document.getElementById('pl-volume');
-  if (volume && document.activeElement !== volume) volume.value = String(silent ? 0 : video.volume);
+  if (volume && playerHeld !== volume) volume.value = String(silent ? 0 : video.volume);
   const full = document.getElementById('pl-full');
   if (full) {
     const isFull = isPlayerFull(wrap);
