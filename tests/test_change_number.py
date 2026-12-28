@@ -383,7 +383,7 @@ class DeleteReplacedTest(Fixture):
 
     def test_the_new_video_is_up_before_the_old_one_goes(self):
         text = Path(upload_dream.__file__).read_text(encoding="utf-8")
-        self.assertLess(text.index("request.next_chunk()"), text.index("= delete_replaced("))
+        self.assertLess(text.index("= send_file("), text.index("= delete_replaced("))
 
 
 @unittest.skipIf(upload_dream is None, "needs the google packages")

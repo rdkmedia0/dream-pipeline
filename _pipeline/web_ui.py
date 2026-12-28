@@ -445,30 +445,35 @@ def _run_upload_retry_poller():
     while True:
         time.sleep(UPLOAD_RETRY_POLL_INTERVAL_S)
         for name, retry in ds.due_upload_retry_projects():
-            ds.resolve_project_globals(name)
-            log = io.StringIO()
-            _STDOUT_ROUTER.set_target(log)
             try:
-                result = ds.do_upload(retry["numbers"], force=False)
-            finally:
-                _STDOUT_ROUTER.set_target(io.StringIO())
-            pc = result.get("pending_confirmation")
-            if pc and (pc.get("already_published") or pc.get("diagnose") or pc.get("conflict")):
+                job_id = _start_upload(name, retry["numbers"], False)
+            except ValueError:
+                continue    # one is running: try again next time
+            while True:
+                with JOBS_LOCK:
+                    job = dict(JOBS[job_id])
+                if job["status"] not in ("queued", "running"):
+                    break
+                time.sleep(2)
+            ds.resolve_project_globals(name)
+            log = "\n".join(job["log"] + ([job["error"]] if job["error"] else []))
+            pc = job.get("pending_confirmation")
+            if job["error"] or pc and (pc.get("already_published") or pc.get("diagnose") or pc.get("conflict")):
                 # Needs a human decision this poller can't make -- stop
                 # retrying an unresolvable state every poll indefinitely;
                 # the human resolves it manually next time they open
                 # Upload (the normal reactive flow handles it from there).
                 ds.cancel_upload_retry()
-                ds._write_upload_retry_result("needs_attention", log.getvalue())
+                ds._write_upload_retry_result("needs_attention", log)
             elif pc and pc.get("upload_limit"):
                 # Hit the SAME limit again -- leave the (now-stale)
                 # schedule in place rather than deleting it; this poller
                 # never decides to reschedule on the human's behalf, same
                 # opt-in-only rule as scheduling itself.
-                ds._write_upload_retry_result("limit_again", log.getvalue())
+                ds._write_upload_retry_result("limit_again", log)
             else:
                 ds.cancel_upload_retry()
-                ds._write_upload_retry_result("done", log.getvalue())
+                ds._write_upload_retry_result("done", log)
 
 
 def h_preview_feedback(qs, body):
@@ -1598,23 +1603,74 @@ def h_generate_or_rework(qs, body, is_rework):
     return {"job_id": job_id}
 
 
+_UPLOAD_START_LOCK = threading.Lock()
+
+
+def _last_upload(project):
+    """(id, job) of the project's newest upload since the server started, or (None, None)."""
+    with JOBS_LOCK:
+        return next(((i, dict(j)) for i, j in reversed(JOBS.items())
+                     if j["kind"] == "upload" and j["project"] == project), (None, None))
+
+
+def _start_upload(project, numbers, force, answers=None):
+    """Upload in the background, so it goes on when the page is closed, with
+    where each video is in the job's "uploads". One that goes on after a
+    question keeps the videos and the log from before it."""
+    with _UPLOAD_START_LOCK:
+        _, last = _last_upload(project)
+        if last and last["status"] in ("queued", "running"):
+            raise ValueError("An upload is already running. Wait until it is done.")
+        before, log = [], []
+        asked = (last or {}).get("pending_confirmation")
+        if asked and set(numbers) <= set(asked["remaining_numbers"]) and time.time() - last["ended_at"] < 3600:
+            before = [{**u, "state": u["state"] if u["state"] in ("done", "failed") else "stopped"}
+                      for u in last["uploads"] if u["number"] not in numbers]
+            log = last["log"]
+        data = ds.projects_root() / project / "_data"
+        rows = before + [{"number": n, "state": "waiting",
+                          "title": ds.load_json(data / f"spec_{n:03d}.json", {}).get("title") or ""} for n in numbers]
+        job_id = uuid.uuid4().hex[:12]
+        return _start_job(project, "upload", numbers, _upload_job, job_id, project, numbers, force, answers, rows, log,
+                          job_id=job_id)
+
+
+def _upload_job(job_id, project, numbers, force, answers, rows, log):
+    at = {u["number"]: i for i, u in enumerate(rows)}
+    with JOBS_LOCK:
+        JOBS[job_id].update(uploads=rows, log=list(log), force=force)
+
+    def progress(number, **now):
+        with JOBS_LOCK:     # a new dict each time: the page may be reading the old one
+            rows[at[number]] = {**rows[at[number]], **now}
+            JOBS[job_id]["current_number"] = number
+    ds.resolve_project_globals(project)
+    asked = None
+    try:
+        asked = ds.do_upload(numbers, force=force, answers=answers, progress=progress).get("pending_confirmation")
+    finally:
+        with JOBS_LOCK:
+            for i, u in enumerate(rows):
+                if u["state"] in ("checking", "sending"):   # it ended with an error
+                    rows[i] = {**u, "state": "failed", "note": "The log says more."}
+                elif u["state"] == "waiting":
+                    rows[i] = {**u, "state": "stopped"}
+            # Set when do_upload stopped to ask a human, for the page to ask.
+            JOBS[job_id].update(pending_confirmation=asked, ended_at=time.time())
+
+
 def h_upload(qs, body):
     project = _project_from_body(body)
     s = ds.compute_status(project)
     numbers = ds.parse_number_spec(str(body["numbers"]))
     numbers = ds.resolve_all(numbers, s["rendered_not_uploaded"], "all rendered-but-not-uploaded")
-    log = io.StringIO()
-    _STDOUT_ROUTER.set_target(log)
-    try:
-        result = ds.do_upload(numbers, force=bool(body.get("force")),
-                              answers={int(n): a for n, a in (body.get("answers") or {}).items()})
-    finally:
-        _STDOUT_ROUTER.clear_target()
-    # pending_confirmation set means do_upload stopped mid-batch to ask a
-    # human before guessing which file is the right one -- surfaced here
-    # as its own field (not just buried in the log text) so the frontend
-    # can show a real Yes/No prompt instead of just displaying an error.
-    return {"log": log.getvalue(), "pending_confirmation": result.get("pending_confirmation")}
+    return {"job_id": _start_upload(project, numbers, bool(body.get("force")),
+                                    {int(n): a for n, a in (body.get("answers") or {}).items()})}
+
+
+def h_last_upload(qs, body):
+    """The upload to show on Publish after the page was closed or reloaded."""
+    return {"job_id": _last_upload(qs["project"][0])[0]}
 
 
 def h_upload_update_metadata(qs, body):
@@ -1720,7 +1776,7 @@ def _refuse_restore_while_rendering(project, body):
         busy = m and any(j.get("status") in ("queued", "running") and j.get("project") == project
                          and int(m.group(1)) in (j.get("numbers") or []) for j in JOBS.values())
     if busy:
-        raise ValueError(f"#{m.group(1)} is being rendered. Try again when that is done.")
+        raise ValueError(f"#{m.group(1)} is being rendered or uploaded. Try again when that is done.")
 
 
 def h_restore_reserve(qs, body):
@@ -1764,7 +1820,7 @@ def h_swap_numbers(qs, body):
     with FEEDBACK_QUEUE_LOCK:
         busy |= {item["number"] for item in FEEDBACK_QUEUE if item["project"] == project}
     if numbers & busy:
-        raise ValueError(f"#{min(numbers & busy)} is being rendered. Move it when that is done.")
+        raise ValueError(f"#{min(numbers & busy)} is being rendered or uploaded. Move it when that is done.")
     return ds.swap_numbers(body["number"], body.get("with"))
 
 
@@ -1938,7 +1994,7 @@ def _refuse_while_rendering(project, number):
     with FEEDBACK_QUEUE_LOCK:
         busy = busy or any(i["project"] == project and i["number"] == number for i in FEEDBACK_QUEUE)
     if busy:
-        raise SystemExit(f"#{number} is being rendered. Change its title when that is done.")
+        raise SystemExit(f"#{number} is being rendered or uploaded. Change its title when that is done.")
 
 
 def h_title_change(qs, body):
@@ -3478,6 +3534,7 @@ ROUTES = {
     ("POST", "/api/manage/accept-feedback"): h_accept_feedback,
     ("GET", "/api/manage/feedback-queue-status"): h_feedback_queue_status,
     ("GET", "/api/active-jobs"): h_active_jobs,
+    ("GET", "/api/upload/last"): h_last_upload,
     ("GET", "/api/health"): h_health,
     ("POST", "/api/upload"): h_upload,
     ("POST", "/api/upload/rename-video"): h_upload_rename_video,
@@ -3969,7 +4026,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.44.1</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.45.0</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
@@ -9250,7 +9307,7 @@ function uploadForm() {
 // before (runUploadNumbers): it still stops and asks about a renamed
 // file, a video already on YouTube, or YouTube's daily upload limit. It
 // used to start from a typed number range under the whole template.
-const publishPage = { project: null, template: null, error: null, rows: [], picked: new Set(), view: 'main', saved: null, justSaved: false, channel: null, showResults: 0, mainScroll: 0 };
+const publishPage = { project: null, template: null, error: null, rows: [], picked: new Set(), view: 'main', saved: null, justSaved: false, channel: null, showResults: 0, mainScroll: 0, upload: null, following: null };
 
 const PB_CATEGORIES = [['1', 'Film & Animation'], ['2', 'Autos & Vehicles'], ['10', 'Music'], ['15', 'Pets & Animals'], ['17', 'Sports'],
   ['19', 'Travel & Events'], ['20', 'Gaming'], ['22', 'People & Blogs'], ['23', 'Comedy'], ['24', 'Entertainment'], ['25', 'News & Politics'],
@@ -9378,7 +9435,7 @@ async function loadUploadTab(preservedScrollY) {
   // renderMenu restores the scroll before this content arrives; restore
   // it again once it is in (see loadManageTable).
   const scrollY = preservedScrollY !== undefined ? preservedScrollY : window.scrollY;
-  if (publishPage.project !== state.project) Object.assign(publishPage, { project: state.project, picked: new Set(), view: 'main', channel: null });
+  if (publishPage.project !== state.project) Object.assign(publishPage, { project: state.project, picked: new Set(), view: 'main', channel: null, upload: null, following: null });
   let tpl, rows;
   try {
     [tpl] = await Promise.all([api('GET', `/api/upload-template?project=${encodeURIComponent(state.project)}`), reloadVideos()]);
@@ -9402,6 +9459,7 @@ async function loadUploadTab(preservedScrollY) {
   if (publishPage.showResults > Date.now() - 30000) { publishPage.showResults = 0; pbShowResults(); } else window.scrollTo(0, toSettings ? 0 : scrollY);
   if (state.connectOnLoad) { state.connectOnLoad = false; startConnectProjectChannel(); } else loadProjectChannelStatus();
   refreshUploadRetryStatus();
+  resumeUpload();
 }
 
 function renderPublish(keepSaved) {
@@ -9418,6 +9476,7 @@ function renderPublish(keepSaved) {
     container.querySelectorAll('textarea.cp-grow').forEach(cpGrow);
   } else {
     publishPage.saved = null;
+    paintUpload();
     pbUpdateBar();
   }
   if (publishPage.channel) pbShowChannel(publishPage.channel);
@@ -9447,6 +9506,7 @@ function publishMainHtml() {
   <p class="cp-sub pb-sub"><span>${esc(state.project)}</span><span id="pb-channel-line"></span></p>
   <div class="cp pb">
     <div id="upload-retry-status" class="pb-retry"></div>
+    <section class="cp-card cp-list pb-up" id="pb-up" aria-labelledby="pb-h-up" hidden></section>
     <section class="cp-card cp-list" aria-labelledby="pb-h-ready">
       <div class="cp-head"><h3 class="cp-h" id="pb-h-ready">Ready to upload · ${ready.length}</h3>${ready.length > 1 ? `<button type="button" class="pb-link" data-pb="all">${allOn ? 'Select none' : 'Select all'}</button>` : ''}</div>
       <p class="cp-help">${ready.length ? `Approved and not on YouTube yet.${on ? ' Each one goes out on its date.' : ''}` : `Nothing approved yet. A video you approve in ${esc(videoLabel(true))} shows here.`}</p>
@@ -9490,6 +9550,12 @@ function pbUpdateBar() {
   bar.textContent = k ? `${k} ticked: ${shown}` : `Tick the ${videoLabel(true)} to upload.`;
   bar.classList.toggle('is-dirty', k > 0);
   const btn = document.getElementById('pb-upload');
+  if (uploadRuns()) {
+    bar.textContent = 'Uploading. You can leave this page.';
+    btn.disabled = true;
+    btn.innerHTML = '<span class="mf-spinner"></span>Uploading…';
+    return;
+  }
   btn.textContent = k ? `Upload ${k}` : 'Upload';
   btn.disabled = !k || !!publishPage.error;
   const all = document.querySelector('[data-pb="all"]');
@@ -9610,15 +9676,128 @@ async function pbConfirmUpload() {
   const btn = document.getElementById('pb-upload');
   if (bar) bar.textContent = `Uploading ${pbNums(picked)}…`;
   if (btn) { btn.disabled = true; btn.innerHTML = '<span class="mf-spinner"></span>Uploading…'; }
-  publishPage.showResults = Date.now();
   try {
     await runUploadNumbers(picked.join(','), false);
-    picked.forEach(n => publishPage.picked.delete(n));
   } catch (e) {
     showResult(`<pre>ERROR: ${esc(e.message)}</pre>`);
     pbUpdateBar();
+    pbShowResults();
   }
-  pbShowResults();
+}
+
+// ---- The upload on Publish: a bar for each video, and the log ----
+// It runs on the server (web_ui._start_upload), so it goes on when the page
+// is closed, and is shown again when Publish is opened.
+const UPLOAD_SAYS = { waiting: 'Waiting', checking: 'Checking YouTube', done: 'Uploaded', ask: 'Needs your answer', limit: "YouTube's upload limit is reached",
+  failed: 'Not uploaded', stopped: 'Not uploaded' };
+function uploadRuns(job = publishPage.upload) { return !!job && (job.status === 'queued' || job.status === 'running'); }
+function uploadPercent(u) { return u.state === 'done' ? 100 : u.state === 'sending' && u.total ? Math.floor(100 * u.sent / u.total) : 0; }
+function uploadLine(u) {
+  const mb = n => (n / 1e6).toFixed(1);
+  const says = u.state !== 'sending' ? UPLOAD_SAYS[u.state] : u.total ? `${mb(u.sent)} of ${mb(u.total)} MB` : 'Sending';
+  return `#${u.number} · ${says}${u.note ? `. ${u.note}` : ''}`;
+}
+function uploadHeading(job) {
+  const all = job.uploads || [], done = all.filter(u => u.state === 'done').length;
+  if (uploadRuns(job)) {
+    const at = all.findIndex(u => u.state === 'checking' || u.state === 'sending');
+    return `Uploading ${Math.max(at, 0) + 1} of ${all.length || 1}`;
+  }
+  return done === all.length && done ? `Uploaded ${done}` : `Upload stopped · ${done} of ${all.length} uploaded`;
+}
+function uploadLog(job) { return `${job.log || ''}${job.error ? `\n${job.error}` : ''}`.replace(/\[dream_step\] (>>> )?/g, '').replace(/ via upload_dream\.py/g, '').trim(); }
+
+function paintUpload() {
+  const box = document.getElementById('pb-up'), job = publishPage.upload;
+  if (!box) return;
+  box.hidden = !job;
+  if (!job) return;
+  const rows = job.uploads || [], key = `${job.job_id} ${rows.map(u => u.number)}`;
+  if (box.dataset.key !== key) {
+    box.dataset.key = key;
+    box.innerHTML = `<div class="cp-head"><h3 class="cp-h" id="pb-h-up" role="status"></h3><button type="button" class="pb-link" data-up="close">Close</button></div>
+      <div class="pb-list">${rows.map(u => `<div class="pb-up-row" data-n="${u.number}">
+        <span class="pb-title">${esc(u.title || `${videoLabel()} #${u.number}`)}</span><span class="pb-up-pct"></span>
+        <div class="mf-progress-bar pb-up-bar" role="progressbar" aria-label="#${u.number}" aria-valuemin="0" aria-valuemax="100"><div class="mf-progress-bar-fill"></div></div>
+        <span class="pb-when"></span><a class="pb-link" target="_blank" rel="noopener" hidden>Open on YouTube</a></div>`).join('')}</div>
+      <button type="button" class="btn-primary pb-up-answer" data-up="answer">Answer</button>
+      <h4 class="pb-up-h">Log</h4><pre class="pb-up-log" tabindex="0"></pre>`;
+    box.querySelector('[data-up="close"]').onclick = () => {
+      try { localStorage.setItem('uploadClosed', publishPage.upload.job_id); } catch (e) { /* it shows again next time */ }
+      publishPage.upload = null;
+      paintUpload();
+    };
+    box.querySelector('[data-up="answer"]').onclick = () => askAboutUpload(publishPage.upload);
+  }
+  const put = (el, text) => { if (el.textContent !== text) el.textContent = text; };
+  put(box.querySelector('h3'), uploadHeading(job));
+  box.querySelector('[data-up="close"]').hidden = uploadRuns(job);
+  box.querySelector('[data-up="answer"]').hidden = uploadRuns(job) || !job.pending_confirmation;
+  rows.forEach((u, i) => {
+    const row = box.querySelectorAll('.pb-up-row')[i], pct = uploadPercent(u);
+    row.dataset.state = u.state;
+    put(row.querySelector('.pb-up-pct'), u.state === 'sending' || u.state === 'done' ? `${pct}%` : '');
+    put(row.querySelector('.pb-when'), uploadLine(u));
+    row.querySelector('.mf-progress-bar').setAttribute('aria-valuenow', pct);
+    row.querySelector('.mf-progress-bar-fill').style.width = `${pct}%`;
+    const link = row.querySelector('a');
+    link.hidden = !u.url;
+    if (u.url) link.href = u.url;
+  });
+  const log = box.querySelector('pre'), text = uploadLog(job);
+  if (log.textContent !== text) {
+    const end = log.scrollHeight - log.scrollTop - log.clientHeight < 30;
+    log.textContent = text;
+    if (end) log.scrollTop = log.scrollHeight;
+  }
+}
+
+// Shows a running upload until it ends, then what it asks, if anything.
+async function followUpload(id) {
+  if (publishPage.following === id) return;
+  publishPage.following = id;
+  const project = state.project, here = () => state.project === project && publishPage.following === id;
+  for (;;) {
+    try {
+      const job = await api('GET', `/api/job/${id}`);
+      if (!here()) return;
+      publishPage.upload = { ...job, job_id: id };
+    } catch (e) {
+      if (!here()) return;
+      if (!/unknown job/.test(e.message)) { await new Promise(r => setTimeout(r, 4000)); continue; }
+      publishPage.upload = { ...(publishPage.upload || {}), job_id: id, status: 'failed', pending_confirmation: null,
+        error: 'The server restarted, so the upload stopped. Compare with YouTube shows what arrived.' };
+    }
+    paintUpload();
+    if (!uploadRuns()) break;
+    pbUpdateBar();
+    await new Promise(r => setTimeout(r, 1000));
+  }
+  publishPage.following = null;
+  const job = publishPage.upload;
+  (job.uploads || []).forEach(u => { if (u.state === 'done') publishPage.picked.delete(u.number); });
+  state.status = await api('GET', `/api/status?project=${encodeURIComponent(project)}`);
+  // Somewhere else by now, or in the settings: it waits on Publish.
+  if (state.project !== project || state.view !== 'upload' || publishPage.view !== 'main') return;
+  renderMenu('upload');
+  await askAboutUpload(job);
+}
+
+async function resumeUpload() {
+  const project = state.project;
+  if (publishPage.following) return;
+  try {
+    const { job_id: id } = await api('GET', `/api/upload/last?project=${encodeURIComponent(project)}`);
+    let closed = null;
+    try { closed = localStorage.getItem('uploadClosed'); } catch (e) { /* not remembered */ }
+    if (!id || id === closed || (publishPage.upload || {}).job_id === id) return;
+    const job = await api('GET', `/api/job/${id}`);
+    if (state.project !== project || publishPage.following) return;
+    publishPage.upload = { ...job, job_id: id };
+    paintUpload();
+    pbUpdateBar();
+    if (uploadRuns(job)) await followUpload(id);
+  } catch (e) { /* the next visit shows it */ }
 }
 
 // Compare with YouTube (dream_step.compare_with_youtube): what differs, in
@@ -13956,31 +14135,26 @@ function showResult(html) {
 // resuming the full original list would immediately re-trigger an
 // "already published" stop on each of them right back.
 async function runUploadNumbers(numbersStr, force, answers) {
-  const data = await api('POST', '/api/upload', { project: state.project, numbers: numbersStr, force, answers });
-  // renderSidebar() alone left the "specs: X | rendered: Y | uploaded:
-  // Z" summary line (and the Upload tab's own ⚠ crumb) showing stale
-  // pre-upload counts -- that line is rendered by renderMenu() from
-  // state.status, and updating state.status alone doesn't re-render
-  // anything on its own. renderMenu() rebuilds #results too, so call
-  // it BEFORE showResult below, not after, or the fresh render wipes
-  // the log message right back out (same ordering requirement as
-  // saveManageRowContent's own reload-then-message pattern).
-  state.status = await api('GET', `/api/status?project=${encodeURIComponent(state.project)}`);
-  renderMenu('upload');
-  showResult(`<pre>${esc(data.log)}</pre>`);
+  const { job_id: id } = await api('POST', '/api/upload', { project: state.project, numbers: numbersStr, force, answers });
+  const results = document.getElementById('results');
+  if (results) results.innerHTML = '';    // an answered question
+  const follow = followUpload(id);
+  const box = document.getElementById('pb-up');
+  if (box) setTimeout(() => box.scrollIntoView({ block: 'start' }), 300);
+  await follow;
+}
 
-  const pc = data.pending_confirmation;
+// What the upload stopped to ask (do_upload's pending_confirmation).
+async function askAboutUpload(job) {
+  const pc = job.pending_confirmation;
   if (!pc) return;
-
-  if (pc.diagnose) {
-    await handleUploadMismatch(pc, data.log);
-  } else if (pc.already_published) {
-    await handleUploadAlreadyPublished(pc, data.log);
-  } else if (pc.conflict) {
-    await handleUploadConflict(pc, force);
-  } else if (pc.upload_limit) {
-    handleUploadLimit(pc, data.log);
-  }
+  if (pc.conflict) { await handleUploadConflict(pc, job.force); return; }
+  // These answer under the page.
+  publishPage.showResults = Date.now();
+  if (pc.diagnose) await handleUploadMismatch(pc);
+  else if (pc.already_published) handleUploadAlreadyPublished(pc);
+  else if (pc.upload_limit) handleUploadLimit(pc);
+  pbShowResults();
 }
 
 // YouTube's own account-level upload cap, not a failure of this tool
@@ -13988,10 +14162,9 @@ async function runUploadNumbers(numbersStr, force, answers) {
 // wall immediately if the cap hasn't actually lifted, but harmless to
 // try) or scheduling an unattended auto-retry after a human-chosen
 // delay. Never schedules anything on its own.
-function handleUploadLimit(pc, priorLog) {
+function handleUploadLimit(pc) {
   const remaining = pc.remaining_numbers.join(',');
   document.getElementById('results').innerHTML = `<div class="card">
-    <pre>${esc(priorLog)}</pre>
     <p>#${pc.number} hit YouTube's upload limit. Not a failure of this tool -- ${esc(pc.upload_limit.error)}</p>
     <div class="gap-5 items-center row">
       <button onclick="runUploadNumbers('${remaining}', false)">Try again now</button>
@@ -14046,7 +14219,7 @@ async function refreshUploadRetryStatus() {
   el.innerHTML = parts.join('');
 }
 
-async function handleUploadMismatch(pc, priorLog) {
+async function handleUploadMismatch(pc) {
   const d = pc.diagnose;
   const remaining = pc.remaining_numbers.join(',');
 
@@ -14062,20 +14235,20 @@ async function handleUploadMismatch(pc, priorLog) {
     if (ok) {
       const renamed = await api('POST', '/api/upload/rename-video', { project: state.project, number: pc.number });
       if (renamed.status !== 'ok') {
-        showResult(`<pre>${esc(priorLog)}\n\nRename did not go through as expected: ` +
+        showResult(`<pre>Rename did not go through as expected: ` +
           `${esc(JSON.stringify(renamed))}\n${esc(renamed.log || '')}</pre>`);
         return;
       }
       await runUploadNumbers(remaining, false);
     } else {
-      showResult(`<pre>${esc(priorLog)}\n\nThe video for #${pc.number} is missing and may need to ` +
+      showResult(`<pre>The video for #${pc.number} is missing and may need to ` +
         `be regenerated. Address by moving video "${d.found}" out of the Reviewed folder and ` +
         `reworking, or uploading the correct video to ${d.folder}/${d.expected}.</pre>`);
     }
   } else if (d.status === 'ambiguous') {
     // 2+ candidate files -- NOT safe to auto-pick one, so this only
     // ever informs, never offers a rename.
-    showResult(`<pre>${esc(priorLog)}\n\nMultiple video files found in ${d.folder} for #${pc.number}, ` +
+    showResult(`<pre>Multiple video files found in ${d.folder} for #${pc.number}, ` +
       `none named "${d.expected}": ${d.candidates.join(', ')}. Resolve manually by keeping only the ` +
       `correct one, named "${d.expected}", then try uploading again.</pre>`);
   }
@@ -14124,7 +14297,6 @@ async function handleUploadConflict(pc, force) {
     if (rest.length) await runUploadNumbers(rest.join(','), force);
     return;
   }
-  showResult(`<span class="badge">working</span> uploading #${n}…`);
   await runUploadNumbers(pc.remaining_numbers.join(','), force, { [n]: { action, ids: them.map(c => c.id) } });
 }
 
@@ -14132,11 +14304,10 @@ async function handleUploadConflict(pc, force) {
 // no upfront "force" checkbox to predict in advance; plain Upload just
 // stops here and asks. resendUpload/metadataOnlyUpload are the two
 // buttons rendered into the results panel below.
-async function handleUploadAlreadyPublished(pc, priorLog) {
+async function handleUploadAlreadyPublished(pc) {
   const remaining = pc.remaining_numbers.join(',');
   const ap = pc.already_published;
   document.getElementById('results').innerHTML = `<div class="card">
-    <pre>${esc(priorLog)}</pre>
     <p>#${pc.number} already exists at <a href="${esc(ap.url)}" target="_blank">${esc(ap.url)}</a>.</p>
     <div class="gap-5 row">
       ${ap.gone_out ? '' : `<button onclick="resendUpload('${remaining}')">Resend (file + metadata)</button>`}
@@ -14152,7 +14323,6 @@ async function resendUpload(remainingStr) {
   if (!await confirmModal(
     `Resend #${remainingStr}? The current file and details are uploaded, then any of these already on YouTube ` +
     `is deleted there. This can't be undone.`)) return;
-  showResult('<span class="badge">working</span> resending...');
   try {
     await runUploadNumbers(remainingStr, true);
   } catch (e) { showResult(`<pre>ERROR: ${e.message}</pre>`); }

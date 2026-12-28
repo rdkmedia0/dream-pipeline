@@ -2162,6 +2162,16 @@ body.new-shell:not(.chat-open) .sidebar { display: none; }
 .pb-gap { display: flex; align-items: center; gap: 12px; min-height: 56px; padding: 8px 0; border-top: 1px solid var(--border-soft); }
 .pb-gap > svg { flex: none; width: 22px; color: color-mix(in srgb, var(--warning) 85%, var(--fg)); }
 .pb-gap-title { font-size: 14px; font-weight: 600; color: color-mix(in srgb, var(--warning) 80%, var(--fg)); }
+.pb-up { scroll-margin-top: calc(var(--app-head, 60px) + 12px); }
+.pb-up-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px 12px; align-items: baseline; padding: 12px 0; border-top: 1px solid var(--border-soft); }
+.pb-up-bar { grid-column: 1 / -1; }
+.pb-up-row .pb-when { overflow-wrap: anywhere; }
+.pb-up-row .pb-link { min-height: 0; font-size: 13px; }
+.pb-up-pct { justify-self: end; font-size: 13px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.pb-up[hidden], .pb-up [hidden] { display: none; }
+.pb-up-answer { margin: 4px 0 12px; }
+.pb-up-h { margin: 8px 0 6px; font-size: 13px; }
+.pb-up-log { margin: 0 0 10px; max-height: 220px; overflow: auto; font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .pb-stats { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; padding: 4px 0 10px; }
 .pb-stat { display: flex; flex-direction: column; gap: 2px; padding: 10px 12px; border: 1px solid var(--border-soft); border-radius: 10px; background: var(--bg); min-width: 0; }
 .pb-stat b { font-size: 22px; font-weight: 700; font-variant-numeric: tabular-nums; }

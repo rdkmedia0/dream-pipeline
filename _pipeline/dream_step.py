@@ -7754,7 +7754,7 @@ def format_number_ranges(numbers):
     return ", ".join(parts)
 
 
-def _upload_dream_subprocess(*extra_args):
+def _upload_dream_subprocess(*extra_args, on_sent=None):
     """Shared plumbing for every upload_dream.py subprocess call this
     file makes -- captures stdout/stderr (see do_upload's own comment on
     why capturing beats inheriting here) and returns (returncode,
@@ -7763,12 +7763,25 @@ def _upload_dream_subprocess(*extra_args):
     prints a clean one-line summary on success and the full raw output
     only on failure; a human reading the upload log wants to see an
     error in detail, not a wall of JSON for every video that worked
-    fine)."""
+    fine). on_sent(sent, total), in bytes, is called while the file goes up."""
     cmd = [sys.executable, str(PIPELINE_DIR / "upload_dream.py"),
            "--project", PROJECT_DIR.name, *extra_args]
-    result = subprocess.run(cmd, cwd=str(PIPELINE_DIR), capture_output=True, text=True)
+    proc = subprocess.Popen(cmd, cwd=str(PIPELINE_DIR), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    errors = []     # read beside stdout: a full pipe would stop the upload
+    reader = threading.Thread(target=lambda: errors.append(proc.stderr.read()), daemon=True)
+    reader.start()
+    lines = []
+    for line in proc.stdout:
+        m = re.match(r"PROGRESS (\d+) (\d+)$", line.strip())
+        if not m:
+            lines.append(line)
+        elif on_sent:
+            on_sent(int(m.group(1)), int(m.group(2)))
+    returncode = proc.wait()
+    reader.join()
+    stdout, stderr = "".join(lines), "".join(errors)
     parsed = None
-    for line in reversed(result.stdout.splitlines()):
+    for line in reversed(stdout.splitlines()):
         line = line.strip()
         if line.startswith("{"):
             try:
@@ -7776,7 +7789,7 @@ def _upload_dream_subprocess(*extra_args):
             except Exception:
                 pass
             break
-    return result.returncode, parsed, result.stdout, result.stderr
+    return returncode, parsed, stdout, stderr
 
 
 def _print_raw_subprocess_output(stdout, stderr):
@@ -7877,7 +7890,7 @@ def renumber_on_youtube(numbers):
     return {"done": done, "failed": failed}
 
 
-def do_upload(numbers, force, answers=None):
+def do_upload(numbers, force, answers=None, progress=None):
     """Call upload_dream.py for each listed number, in order, stopping on
     the first failure -- same discipline as do_rework. upload_dream.py
     itself refuses to re-upload an already-published number unless --force
@@ -7921,52 +7934,85 @@ def do_upload(numbers, force, answers=None):
     "ids": [...]}}: "delete" removes those videos once the new one is up,
     "renumber" first gives them their own row's number and date. A video
     that isn't named, because it turned up since, is asked about again.
-    If YouTube can't be asked, nothing is uploaded."""
+    If YouTube can't be asked, nothing is uploaded.
+
+    progress(number, state=..., **more) hears where each video is: checking,
+    sending (sent and total in bytes), done (url), ask, limit or failed (note)."""
     any_uploaded = False
+    project = PROJECT_DIR.name
+    tell = progress or (lambda number, **now: None)
     for i, number in enumerate(numbers):
+        if PROJECT_DIR.name != project:     # another project was opened meanwhile
+            resolve_project_globals(project)
+        tell(number, state="checking")
         diag = diagnose_upload_video(number)
         if diag["status"] in ("mismatch", "ambiguous"):
+            tell(number, state="ask")
             print(f"[dream_step] >>> #{number}'s video file isn't where expected -- "
                   f"{diag}. Stopping here to ask before guessing.")
             return {"any_uploaded": any_uploaded,
                     "pending_confirmation": {"number": number, "diagnose": diag,
                                               "remaining_numbers": list(numbers[i:])}}
+        # Its row got a new title, maybe a whole new story, after the video was
+        # made. Said here, before anything is sent: #167 only heard "expected
+        # video not found", and once renamed went up with the new story's text.
+        other = [v for v in _videos_of(number) if v["number_owner"]] if diag["status"] == "missing" else []
+        if other:
+            note = (f'The video is "{other[0]["title"]}", but the title here is "{other[0]["number_owner"]}". '
+                    "Check that the title and description belong to this video, then rename it on its page.")
+            print(f"[dream_step] >>> #{number} was not uploaded. {note}")
+            tell(number, state="failed", note=note)
+            return {"any_uploaded": any_uploaded, "pending_confirmation": None}
         extra = ["--number", str(number)]
         if force:
             extra.append("--force")
         uploaded = any(e.get("number") == number and e.get("published") for e in _index_lines())
         if force and uploaded and date_passed(number):
             print(f"[dream_step] >>> #{number} has gone out, so its video on YouTube is not replaced.")
+            tell(number, state="failed", note="It has gone out, so its video on YouTube is not replaced.")
             return {"any_uploaded": any_uploaded, "pending_confirmation": None}
         if force or not uploaded:
             conflicts, error = _check_upload_conflicts(number)
             if error:
                 print(f"[dream_step] >>> #{number} was not uploaded: YouTube could not be checked for a video "
                       f"in its place ({error}).")
+                tell(number, state="failed", note=f"YouTube could not be checked: {error}")
                 return {"any_uploaded": any_uploaded, "pending_confirmation": None}
             answer = (answers or {}).get(number) or {}
             if not {c["id"] for c in conflicts} <= set(answer.get("ids") or []):
                 print(f"[dream_step] >>> #{number}'s place on YouTube is taken by "
                       + ", ".join(repr(c["title"]) for c in conflicts) + ". Stopping here to ask.")
+                tell(number, state="ask")
                 return {"any_uploaded": any_uploaded,
                         "pending_confirmation": {"number": number, "conflict": conflicts,
                                                   "remaining_numbers": list(numbers[i:])}}
             if any(c["gone_out"] for c in conflicts):   # answered, but it went out meanwhile, or by hand
                 print(f"[dream_step] >>> #{number} was not uploaded: the video in its place has gone out.")
+                tell(number, state="failed", note="The video in its place has gone out.")
                 return {"any_uploaded": any_uploaded, "pending_confirmation": None}
             if conflicts and answer.get("action") == "renumber":
                 failed = renumber_on_youtube([c["here"] for c in conflicts])["failed"]
                 if failed:
                     print(f"[dream_step] >>> #{number} was not uploaded: its place is still taken.")
+                    tell(number, state="failed", note="Its place on YouTube is still taken.")
                     return {"any_uploaded": any_uploaded, "pending_confirmation": None}
             elif conflicts and answer.get("action") == "delete":
                 extra += ["--replace", ",".join(c["id"] for c in conflicts)]
             elif conflicts:
                 raise SystemExit(f"[dream_step] no usable answer for the video in #{number}'s place")
         print(f"[dream_step] uploading #{number} via upload_dream.py", flush=True)
-        returncode, parsed, stdout, stderr = _upload_dream_subprocess(*extra)
+        shown = [0]
+
+        def on_sent(sent, total, number=number, shown=shown):
+            tell(number, state="sending", sent=sent, total=total)
+            quarter = 4 * sent // total if total else 0
+            if quarter > shown[0]:
+                shown[0] = quarter
+                print(f"[dream_step] #{number}: {100 * sent // total}% of {total / 1e6:.1f} MB sent", flush=True)
+        returncode, parsed, stdout, stderr = _upload_dream_subprocess(*extra, **({"on_sent": on_sent} if progress else {}))
         if returncode == 0:
             any_uploaded = True
+            tell(number, state="done", url=(parsed or {}).get("url"))
             # Clean one-liner, not the raw JSON/subprocess output -- a
             # successful upload doesn't need the full transparency an
             # actual failure does (see the else branch below); only real
@@ -7985,6 +8031,8 @@ def do_upload(numbers, force, answers=None):
                     warnings.append(f"live metadata doesn't match what was intended: {parsed.get('mismatches')}")
                 suffix = f" -- WARNING: {'; '.join(warnings)}" if warnings else ""
                 print(f"[dream_step] #{number} uploaded: {parsed.get('url')}{suffix}")
+                if warnings:
+                    tell(number, state="done", note="; ".join(warnings))
         elif parsed and parsed.get("status") == "already_published":
             # Expected, common state -- not a failure -- so this stops
             # with a real choice (see h_upload/the web UI) rather than
@@ -7994,6 +8042,7 @@ def do_upload(numbers, force, answers=None):
             # from the current spec + template, no delete, no re-upload).
             print(f"[dream_step] >>> #{number} already exists at {parsed.get('url')}. "
                   f"Stopping here to ask: resend, or metadata only?")
+            tell(number, state="ask")
             return {"any_uploaded": any_uploaded,
                     "pending_confirmation": {"number": number,
                                               "already_published": {**parsed, "gone_out": date_passed(number)},
@@ -8007,6 +8056,7 @@ def do_upload(numbers, force, answers=None):
             # a real user action), never assumed.
             print(f"[dream_step] >>> #{number} hit YouTube's upload limit: {parsed.get('error')}. "
                   f"Stopping here -- retry manually later, or schedule an auto-retry.")
+            tell(number, state="limit")
             return {"any_uploaded": any_uploaded,
                     "pending_confirmation": {"number": number, "upload_limit": parsed,
                                               "remaining_numbers": list(numbers[i:])}}
@@ -8016,6 +8066,7 @@ def do_upload(numbers, force, answers=None):
             _print_raw_subprocess_output(stdout, stderr)
             print(f"[dream_step] >>> #{number} upload did not succeed{_failure_reason(parsed)}. "
                   f"Stopping here rather than continuing past it silently.")
+            tell(number, state="failed", note=(parsed or {}).get("error") or "The log says more.")
             return {"any_uploaded": any_uploaded, "pending_confirmation": None}
     if not any_uploaded:
         print("[dream_step] Nothing was uploaded this run.")

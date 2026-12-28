@@ -977,6 +977,26 @@ def friendly_http_error(e):
     return f"YouTube API error: {e}", None
 
 
+def part_size(size):
+    """How much of the file goes up at a time: small enough for a bar that
+    moves, large enough that a big file isn't hundreds of requests. YouTube
+    only takes multiples of 256 KB."""
+    step = 256 * 1024
+    return max(4 * step, -(-size // (40 * step)) * step)
+
+
+def send_file(request, size):
+    """Send the video in parts and print how far it is, for dream_step's
+    _upload_dream_subprocess. A part that fails is tried again in the same
+    upload, so it never makes a second video."""
+    print(f"PROGRESS 0 {size}", flush=True)
+    while True:
+        status, response = request.next_chunk(num_retries=3)
+        if response is not None:
+            return response
+        print(f"PROGRESS {status.resumable_progress} {size}", flush=True)
+
+
 def verify_upload(youtube, video_id, expected_body):
     """Fetches the live video via a fresh videos.list() call, then diffs
     it (see diff_video_resource). Used by --check-only, an independent
@@ -1256,11 +1276,10 @@ def main():
         video_path = find_video_file(project_dir, args.number, spec["title"], episode_label)
         youtube = get_authenticated_service(youtube_dir, template.get("channel_handle"))
         body = build_metadata(spec, template, args.number)
-        media = MediaFileUpload(str(video_path), chunksize=-1, resumable=True, mimetype="video/mp4")
+        size = video_path.stat().st_size
+        media = MediaFileUpload(str(video_path), chunksize=part_size(size), resumable=True, mimetype="video/mp4")
         request = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
-        response = None
-        while response is None:
-            status, response = request.next_chunk()
+        response = send_file(request, size)
         video_id = response["id"]
         update_index_published(data_dir, args.number, video_id)
         delete_warning = delete_replaced(youtube, data_dir, replaced)
