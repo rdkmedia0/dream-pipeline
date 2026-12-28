@@ -171,19 +171,20 @@ class ProgressTest(unittest.TestCase):
 @unittest.skipUnless(shutil.which("node"), "needs Node")
 class PageTest(unittest.TestCase):
     def show(self, expr):   # Windows reads Node's dots in another encoding
-        return json.loads(run_js(["uploadRuns", "uploadPercent", "uploadLine", "uploadHeading", "uploadLog"], ["UPLOAD_SAYS"],
-                      "const publishPage = {};", f"JSON.stringify({expr}).replaceAll('·', '|')"))
+        return json.loads(run_js(["uploadRuns", "uploadPart", "uploadPercent", "uploadState", "uploadHeading", "uploadDetail", "uploadLog"],
+                                 ["UPLOAD_SAYS"], "const publishPage = {};", f"JSON.stringify({expr}).replaceAll('·', '|')"))
 
-    def test_words_and_percent(self):
-        u = '{number: 4, state: "sending", sent: 3100000, total: 12400000}'
-        self.assertEqual(self.show(f"[uploadPercent({u}), uploadLine({u})]"), [25, "#4 | 3.1 of 12.4 MB"])
-        self.assertEqual(self.show('uploadLine({number: 4, state: "failed", note: "No sign-in"})'), "#4 | Not uploaded. No sign-in")
+    def test_one_bar_for_the_whole_upload(self):
+        job = '{status: "running", uploads: [{state: "done"}, {number: 4, state: "sending", sent: 3100000, total: 12400000}, {state: "waiting"}]}'
+        self.assertEqual(self.show(f"[uploadHeading({job}), uploadPercent({job}), uploadState({job}.uploads[1]), uploadDetail({job})]"),
+                         ["Uploading 2 of 3", 41, "25%", "#4, 3.1 of 12.4 MB. You can leave this page."])
 
-    def test_heading(self):
-        rows = 'uploads: [{state: "done"}, {state: "%s"}]'
-        for status, state, want in (("running", "sending", "Uploading 2 of 2"), ("done", "done", "Uploaded 2"),
-                                    ("done", "failed", "Upload stopped | 1 of 2 uploaded")):
-            self.assertEqual(self.show('uploadHeading({status: "%s", %s})' % (status, rows % state)), want)
+    def test_how_it_ended(self):
+        job = '{status: "done", uploads: [{state: "done"}, {number: 4, state: "%s", note: "No sign-in"}]}'
+        for state, want in (("failed", "#4 was not uploaded. No sign-in"), ("ask", "#4 needs your answer.")):
+            self.assertEqual(self.show("[uploadHeading(%s), uploadDetail(%s)]" % (job % state, job % state)),
+                             ["Upload stopped | 1 of 2 uploaded", want])
+        self.assertEqual(self.show('uploadHeading({status: "done", uploads: [{state: "done"}]})'), "Uploaded 1")
 
     def test_log_without_the_tools_own_names(self):
         self.assertEqual(self.show(r'uploadLog({log: "[10:00:00] [dream_step] >>> #4 stopped", error: "why"})'), "[10:00:00] #4 stopped\nwhy")

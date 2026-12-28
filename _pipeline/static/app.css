@@ -2162,16 +2162,30 @@ body.new-shell:not(.chat-open) .sidebar { display: none; }
 .pb-gap { display: flex; align-items: center; gap: 12px; min-height: 56px; padding: 8px 0; border-top: 1px solid var(--border-soft); }
 .pb-gap > svg { flex: none; width: 22px; color: color-mix(in srgb, var(--warning) 85%, var(--fg)); }
 .pb-gap-title { font-size: 14px; font-weight: 600; color: color-mix(in srgb, var(--warning) 80%, var(--fg)); }
-.pb-up { scroll-margin-top: calc(var(--app-head, 60px) + 12px); }
-.pb-up-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px 12px; align-items: baseline; padding: 12px 0; border-top: 1px solid var(--border-soft); }
-.pb-up-bar { grid-column: 1 / -1; }
-.pb-up-row .pb-when { overflow-wrap: anywhere; }
-.pb-up-row .pb-link { min-height: 0; font-size: 13px; }
-.pb-up-pct { justify-self: end; font-size: 13px; font-weight: 600; font-variant-numeric: tabular-nums; }
-.pb-up[hidden], .pb-up [hidden] { display: none; }
-.pb-up-answer { margin: 4px 0 12px; }
-.pb-up-h { margin: 8px 0 6px; font-size: 13px; }
-.pb-up-log { margin: 0 0 10px; max-height: 220px; overflow: auto; font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+/* While videos go up: each one's state at the end of its row, and one bar with
+   the log folded above it, in the bar at the bottom. */
+.pb-tale.is-locked { cursor: default; }
+.pb-tale.is-locked input { display: none; }
+.pb-up-state { flex: none; font-size: 13px; font-weight: 600; color: var(--muted-fg); font-variant-numeric: tabular-nums; }
+.pb-up-state:empty { display: none; }
+.pb-up-state[data-state="sending"], .pb-up-state[data-state="checking"] { color: var(--accent); }
+.pb-up-state[data-state="done"] a { color: var(--success); }
+.pb-up-state[data-state="failed"], .pb-up-state[data-state="ask"], .pb-up-state[data-state="limit"], .pb-up-note { color: color-mix(in srgb, var(--danger) 75%, var(--fg)); }
+.pb-up-note { font-size: 13px; font-weight: 400; overflow-wrap: anywhere; }
+.pb-up, .pb-bar-row { flex: 1 1 100%; min-width: 0; }
+.pb-bar-row, .pb-up-line { display: flex; align-items: center; gap: 8px; }
+.pb-up-bar { margin: 0 0 10px; }
+.pb-up-line .pb-when { overflow-wrap: anywhere; }
+.pb-up-log { margin: 0 0 10px; max-height: min(40vh, 300px); overflow: auto; font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+#pb-bar[hidden], #pb-bar [hidden], .pb-up-note[hidden] { display: none; }
+/* After an upload, the Upload row comes back once something is ticked. */
+#pb-bar:has(> .pb-up:not([hidden])) .pb-bar-row:has(button:disabled) { display: none; }
+.pb-up:not([hidden]) + .pb-bar-row { padding-top: 8px; border-top: 1px solid var(--border-soft); }
+/* Three buttons leave no room for the text on a phone: it goes above them. */
+@media (max-width: 900px) {
+  .pb-up-line:has(> [data-up="answer"]:not([hidden])) { flex-wrap: wrap; }
+  .pb-up-line:has(> [data-up="answer"]:not([hidden])) .pb-text { flex-basis: 100%; }
+}
 .pb-stats { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; padding: 4px 0 10px; }
 .pb-stat { display: flex; flex-direction: column; gap: 2px; padding: 10px 12px; border: 1px solid var(--border-soft); border-radius: 10px; background: var(--bg); min-width: 0; }
 .pb-stat b { font-size: 22px; font-weight: 700; font-variant-numeric: tabular-nums; }

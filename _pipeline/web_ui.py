@@ -4026,7 +4026,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.45.0</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.46.0</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
@@ -9307,7 +9307,7 @@ function uploadForm() {
 // before (runUploadNumbers): it still stops and asks about a renamed
 // file, a video already on YouTube, or YouTube's daily upload limit. It
 // used to start from a typed number range under the whole template.
-const publishPage = { project: null, template: null, error: null, rows: [], picked: new Set(), view: 'main', saved: null, justSaved: false, channel: null, showResults: 0, mainScroll: 0, upload: null, following: null };
+const publishPage = { project: null, template: null, error: null, rows: [], picked: new Set(), view: 'main', saved: null, justSaved: false, channel: null, showResults: 0, mainScroll: 0, upload: null, following: null, logOpen: false };
 
 const PB_CATEGORIES = [['1', 'Film & Animation'], ['2', 'Autos & Vehicles'], ['10', 'Music'], ['15', 'Pets & Animals'], ['17', 'Sports'],
   ['19', 'Travel & Events'], ['20', 'Gaming'], ['22', 'People & Blogs'], ['23', 'Comedy'], ['24', 'Entertainment'], ['25', 'News & Politics'],
@@ -9484,11 +9484,14 @@ function renderPublish(keepSaved) {
 
 function publishMainHtml() {
   const t = publishPage.template || {};
-  const { ready, items, uploaded } = pbItems();
+  const { ready, items: planned, uploaded } = pbItems();
+  // The ones already up stay in the list until the whole upload is done.
+  const sent = uploadRuns() ? (publishPage.upload.uploads || []).filter(u => u.state === 'done' && !ready.includes(u.number)) : [];
+  const items = [...planned, ...sent.map(u => ({ kind: 'tale', n: u.number }))].sort((a, b) => (a.n || a.from) - (b.n || b.from));
   const on = pbScheduleOn();
   const picked = ready.filter(n => publishPage.picked.has(n));
   const tale = n => `<label class="pb-tale"><input type="checkbox" data-pb-n="${n}"${picked.includes(n) ? ' checked' : ''}>
-      <span class="pb-text"><span class="pb-title">${esc(pbTitle(n))}</span><span class="pb-when">#${n} · ${on ? `goes out ${esc(pbWhen(n))}` : `goes up ${esc(t.privacy_status || 'private')}`}</span></span></label>`;
+      <span class="pb-text"><span class="pb-title">${esc(pbTitle(n))}</span><span class="pb-when">#${n} · ${on ? `goes out ${esc(pbWhen(n))}` : `goes up ${esc(t.privacy_status || 'private')}`}</span><span class="pb-up-note" hidden></span></span><span class="pb-up-state"></span></label>`;
   const gap = g => {
     const label = g.from === g.to ? `#${g.from}` : g.to === g.from + 1 ? `#${g.from} and #${g.to}` : `#${g.from} to #${g.to}`;
     const d = on ? talePublishDate(g.from) : null;
@@ -9506,7 +9509,6 @@ function publishMainHtml() {
   <p class="cp-sub pb-sub"><span>${esc(state.project)}</span><span id="pb-channel-line"></span></p>
   <div class="cp pb">
     <div id="upload-retry-status" class="pb-retry"></div>
-    <section class="cp-card cp-list pb-up" id="pb-up" aria-labelledby="pb-h-up" hidden></section>
     <section class="cp-card cp-list" aria-labelledby="pb-h-ready">
       <div class="cp-head"><h3 class="cp-h" id="pb-h-ready">Ready to upload · ${ready.length}</h3>${ready.length > 1 ? `<button type="button" class="pb-link" data-pb="all">${allOn ? 'Select none' : 'Select all'}</button>` : ''}</div>
       <p class="cp-help">${ready.length ? `Approved and not on YouTube yet.${on ? ' Each one goes out on its date.' : ''}` : `Nothing approved yet. A video you approve in ${esc(videoLabel(true))} shows here.`}</p>
@@ -9529,10 +9531,22 @@ function publishMainHtml() {
       ${setRow('details', 'pb-set-details', 'Video details', pbDetailsLine(t))}
       ${setRow('description', 'pb-set-description', 'Description', pbDescriptionLine(t))}`}
     </section>
-    ${ready.length ? `<div class="cp-bar" id="pb-bar">
-      <span id="pb-bar-text" class="cp-bar-text" role="status"></span>
-      <button type="button" class="btn-primary" data-pb="upload" id="pb-upload">Upload</button>
-    </div>` : ''}
+    <div class="cp-bar" id="pb-bar">
+      <div class="pb-up" id="pb-up" hidden>
+        <pre class="pb-up-log" id="pb-up-log" tabindex="0" aria-label="Upload log" hidden></pre>
+        <div class="mf-progress-bar pb-up-bar" role="progressbar" aria-label="Upload" aria-valuemin="0" aria-valuemax="100"><div class="mf-progress-bar-fill"></div></div>
+        <div class="pb-up-line">
+          <span class="pb-text"><span class="pb-title" role="status"></span><span class="pb-when"></span></span>
+          <button type="button" class="btn-primary" data-up="answer">Answer</button>
+          <button type="button" data-up="log" aria-controls="pb-up-log">Log</button>
+          <button type="button" data-up="close">Close</button>
+        </div>
+      </div>
+      <div class="pb-bar-row" id="pb-bar-row"${ready.length ? '' : ' hidden'}>
+        <span id="pb-bar-text" class="cp-bar-text" role="status"></span>
+        <button type="button" class="btn-primary" data-pb="upload" id="pb-upload">Upload</button>
+      </div>
+    </div>
   </div>`;
 }
 
@@ -9550,12 +9564,6 @@ function pbUpdateBar() {
   bar.textContent = k ? `${k} ticked: ${shown}` : `Tick the ${videoLabel(true)} to upload.`;
   bar.classList.toggle('is-dirty', k > 0);
   const btn = document.getElementById('pb-upload');
-  if (uploadRuns()) {
-    bar.textContent = 'Uploading. You can leave this page.';
-    btn.disabled = true;
-    btn.innerHTML = '<span class="mf-spinner"></span>Uploading…';
-    return;
-  }
   btn.textContent = k ? `Upload ${k}` : 'Upload';
   btn.disabled = !k || !!publishPage.error;
   const all = document.querySelector('[data-pb="all"]');
@@ -9685,71 +9693,92 @@ async function pbConfirmUpload() {
   }
 }
 
-// ---- The upload on Publish: a bar for each video, and the log ----
+// ---- The upload on Publish: each video's state in the list, one bar and the log below ----
 // It runs on the server (web_ui._start_upload), so it goes on when the page
 // is closed, and is shown again when Publish is opened.
-const UPLOAD_SAYS = { waiting: 'Waiting', checking: 'Checking YouTube', done: 'Uploaded', ask: 'Needs your answer', limit: "YouTube's upload limit is reached",
+const UPLOAD_SAYS = { waiting: 'Waiting', checking: 'Checking', done: 'Uploaded', ask: 'Needs your answer', limit: 'Limit reached',
   failed: 'Not uploaded', stopped: 'Not uploaded' };
 function uploadRuns(job = publishPage.upload) { return !!job && (job.status === 'queued' || job.status === 'running'); }
-function uploadPercent(u) { return u.state === 'done' ? 100 : u.state === 'sending' && u.total ? Math.floor(100 * u.sent / u.total) : 0; }
-function uploadLine(u) {
-  const mb = n => (n / 1e6).toFixed(1);
-  const says = u.state !== 'sending' ? UPLOAD_SAYS[u.state] : u.total ? `${mb(u.sent)} of ${mb(u.total)} MB` : 'Sending';
-  return `#${u.number} · ${says}${u.note ? `. ${u.note}` : ''}`;
+function uploadPart(u) { return u.state === 'sending' && u.total ? u.sent / u.total : ['waiting', 'checking', 'sending'].includes(u.state) ? 0 : 1; }
+function uploadPercent(job) {
+  const all = job.uploads || [];
+  return all.length ? Math.floor(100 * all.reduce((sum, u) => sum + uploadPart(u), 0) / all.length) : 0;
 }
+function uploadState(u) { return u.state === 'sending' ? `${Math.floor(100 * uploadPart(u))}%` : UPLOAD_SAYS[u.state]; }
 function uploadHeading(job) {
   const all = job.uploads || [], done = all.filter(u => u.state === 'done').length;
   if (uploadRuns(job)) {
     const at = all.findIndex(u => u.state === 'checking' || u.state === 'sending');
-    return `Uploading ${Math.max(at, 0) + 1} of ${all.length || 1}`;
+    return `Uploading ${at < 0 ? Math.min(done + 1, all.length || 1) : at + 1} of ${all.length || 1}`;
   }
   return done === all.length && done ? `Uploaded ${done}` : `Upload stopped · ${done} of ${all.length} uploaded`;
+}
+function uploadDetail(job) {
+  const all = job.uploads || [], mb = n => (n / 1e6).toFixed(1);
+  if (uploadRuns(job)) {
+    const u = all.find(x => x.state === 'checking' || x.state === 'sending');
+    const now = !u ? '' : u.total ? `#${u.number}, ${mb(u.sent)} of ${mb(u.total)} MB. ` : `#${u.number}, checking YouTube. `;
+    return `${now}You can leave this page.`;
+  }
+  const u = all.find(x => ['failed', 'ask', 'limit'].includes(x.state));
+  if (!u) return job.error || '';
+  return u.state === 'ask' ? `#${u.number} needs your answer.` : u.state === 'limit' ? `YouTube's upload limit was reached at #${u.number}.`
+    : `#${u.number} was not uploaded. ${u.note || ''}`.trim();
 }
 function uploadLog(job) { return `${job.log || ''}${job.error ? `\n${job.error}` : ''}`.replace(/\[dream_step\] (>>> )?/g, '').replace(/ via upload_dream\.py/g, '').trim(); }
 
 function paintUpload() {
-  const box = document.getElementById('pb-up'), job = publishPage.upload;
+  const box = document.getElementById('pb-up'), job = publishPage.upload, runs = uploadRuns();
   if (!box) return;
-  box.hidden = !job;
-  if (!job) return;
-  const rows = job.uploads || [], key = `${job.job_id} ${rows.map(u => u.number)}`;
-  if (box.dataset.key !== key) {
-    box.dataset.key = key;
-    box.innerHTML = `<div class="cp-head"><h3 class="cp-h" id="pb-h-up" role="status"></h3><button type="button" class="pb-link" data-up="close">Close</button></div>
-      <div class="pb-list">${rows.map(u => `<div class="pb-up-row" data-n="${u.number}">
-        <span class="pb-title">${esc(u.title || `${videoLabel()} #${u.number}`)}</span><span class="pb-up-pct"></span>
-        <div class="mf-progress-bar pb-up-bar" role="progressbar" aria-label="#${u.number}" aria-valuemin="0" aria-valuemax="100"><div class="mf-progress-bar-fill"></div></div>
-        <span class="pb-when"></span><a class="pb-link" target="_blank" rel="noopener" hidden>Open on YouTube</a></div>`).join('')}</div>
-      <button type="button" class="btn-primary pb-up-answer" data-up="answer">Answer</button>
-      <h4 class="pb-up-h">Log</h4><pre class="pb-up-log" tabindex="0"></pre>`;
-    box.querySelector('[data-up="close"]').onclick = () => {
-      try { localStorage.setItem('uploadClosed', publishPage.upload.job_id); } catch (e) { /* it shows again next time */ }
-      publishPage.upload = null;
-      paintUpload();
-    };
-    box.querySelector('[data-up="answer"]').onclick = () => askAboutUpload(publishPage.upload);
-  }
   const put = (el, text) => { if (el.textContent !== text) el.textContent = text; };
-  put(box.querySelector('h3'), uploadHeading(job));
-  box.querySelector('[data-up="close"]').hidden = uploadRuns(job);
-  box.querySelector('[data-up="answer"]').hidden = uploadRuns(job) || !job.pending_confirmation;
-  rows.forEach((u, i) => {
-    const row = box.querySelectorAll('.pb-up-row')[i], pct = uploadPercent(u);
-    row.dataset.state = u.state;
-    put(row.querySelector('.pb-up-pct'), u.state === 'sending' || u.state === 'done' ? `${pct}%` : '');
-    put(row.querySelector('.pb-when'), uploadLine(u));
-    row.querySelector('.mf-progress-bar').setAttribute('aria-valuenow', pct);
-    row.querySelector('.mf-progress-bar-fill').style.width = `${pct}%`;
-    const link = row.querySelector('a');
-    link.hidden = !u.url;
-    if (u.url) link.href = u.url;
+  const ready = pbItems().ready.length;
+  document.getElementById('pb-bar-row').hidden = runs || !ready;
+  document.getElementById('pb-bar').hidden = !job && !ready;
+  box.hidden = !job;
+  const all = document.querySelector('[data-pb="all"]');
+  if (all) all.hidden = runs;
+  document.querySelectorAll('.pb-tale').forEach(row => {
+    const n = Number(row.querySelector('input').dataset.pbN), u = job && (job.uploads || []).find(x => x.number === n);
+    row.classList.toggle('is-locked', runs);
+    row.querySelector('input').disabled = runs;
+    const state = row.querySelector('.pb-up-state'), note = row.querySelector('.pb-up-note');
+    state.dataset.state = u ? u.state : '';
+    if (!u) state.textContent = '';
+    else if (!u.url) put(state, uploadState(u));
+    else if (!state.querySelector('a')) state.innerHTML = `<a href="${esc(u.url)}" target="_blank" rel="noopener" aria-label="Uploaded, open #${n} on YouTube">Uploaded</a>`;
+    if (u && u.title) put(row.querySelector('.pb-title'), u.title);
+    note.hidden = !(u && u.note);
+    put(note, (u && u.note) || '');
   });
-  const log = box.querySelector('pre'), text = uploadLog(job);
-  if (log.textContent !== text) {
-    const end = log.scrollHeight - log.scrollTop - log.clientHeight < 30;
-    log.textContent = text;
-    if (end) log.scrollTop = log.scrollHeight;
-  }
+  if (!job) return;
+  const pct = uploadPercent(job), bar = box.querySelector('.pb-up-bar');
+  bar.hidden = !runs;
+  bar.setAttribute('aria-valuenow', pct);
+  bar.firstElementChild.style.width = `${pct}%`;
+  put(box.querySelector('.pb-title'), uploadHeading(job));
+  put(box.querySelector('.pb-when'), uploadDetail(job));
+  const act = name => box.querySelector(`[data-up="${name}"]`), log = document.getElementById('pb-up-log');
+  act('close').hidden = runs;
+  act('answer').hidden = runs || !job.pending_confirmation;
+  const showLog = open => {
+    publishPage.logOpen = open;
+    log.hidden = !open;
+    act('log').setAttribute('aria-expanded', open);
+    put(act('log'), open ? 'Hide log' : 'Log');
+  };
+  const wasOpen = !log.hidden;
+  showLog(publishPage.logOpen);
+  act('log').onclick = () => { showLog(!publishPage.logOpen); log.scrollTop = log.scrollHeight; };
+  act('answer').onclick = () => askAboutUpload(publishPage.upload);
+  act('close').onclick = () => {
+    try { localStorage.setItem('uploadClosed', publishPage.upload.job_id); } catch (e) { /* it shows again next time */ }
+    publishPage.upload = null;
+    publishPage.logOpen = false;
+    paintUpload();
+  };
+  const end = !wasOpen || log.scrollHeight - log.scrollTop - log.clientHeight < 30;
+  put(log, uploadLog(job));
+  if (end) log.scrollTop = log.scrollHeight;
 }
 
 // Shows a running upload until it ends, then what it asks, if anything.
@@ -9770,7 +9799,6 @@ async function followUpload(id) {
     }
     paintUpload();
     if (!uploadRuns()) break;
-    pbUpdateBar();
     await new Promise(r => setTimeout(r, 1000));
   }
   publishPage.following = null;
@@ -9794,8 +9822,7 @@ async function resumeUpload() {
     const job = await api('GET', `/api/job/${id}`);
     if (state.project !== project || publishPage.following) return;
     publishPage.upload = { ...job, job_id: id };
-    paintUpload();
-    pbUpdateBar();
+    if (publishPage.view === 'main') renderPublish();
     if (uploadRuns(job)) await followUpload(id);
   } catch (e) { /* the next visit shows it */ }
 }
@@ -14138,10 +14165,7 @@ async function runUploadNumbers(numbersStr, force, answers) {
   const { job_id: id } = await api('POST', '/api/upload', { project: state.project, numbers: numbersStr, force, answers });
   const results = document.getElementById('results');
   if (results) results.innerHTML = '';    // an answered question
-  const follow = followUpload(id);
-  const box = document.getElementById('pb-up');
-  if (box) setTimeout(() => box.scrollIntoView({ block: 'start' }), 300);
-  await follow;
+  await followUpload(id);
 }
 
 // What the upload stopped to ask (do_upload's pending_confirmation).
