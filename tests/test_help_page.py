@@ -60,7 +60,33 @@ class HelpLinks(unittest.TestCase):
         chips = re.findall(r'<a href="#([a-z-]+)">', HELP[HELP.index("<nav"):HELP.index("</nav>")])
         parts = re.findall(r'<section id="([a-z-]+)">', HELP)
         self.assertEqual(chips, parts)
-        self.assertEqual(len(parts), 8)
+        self.assertEqual(len(parts), 11)
+        self.assertEqual(parts[-1], "faq")
+
+    def test_no_id_twice(self):
+        ids = re.findall(r'\sid="([^"]+)"', HELP)
+        self.assertEqual(sorted(ids), sorted(set(ids)))
+
+    def test_every_control_has_a_name_and_says_what_it_does(self):
+        # What Find lists: a row without one of the two would be an empty hit.
+        rows = HELP.count("<dt>")
+        self.assertGreater(rows, 100)
+        self.assertEqual(len(re.findall(r"<div><dt>.+?</dt><dd>.+?</dd></div>", HELP)), rows)
+
+    def test_every_question_has_an_answer(self):
+        questions = re.findall(r'<details class="faq"><summary>(.*?)</summary><p>(.*?)</p></details>', HELP)
+        self.assertGreaterEqual(len(questions), 20)
+        for question, answer in questions:
+            with self.subTest(question=question):
+                self.assertTrue(question.endswith("?") and answer.strip())
+
+    def test_the_place_a_control_is_in_exists(self):
+        # Help names these; a renamed button would send people looking for it.
+        for name in ("Research & add ideas", "Edit the list", "Rewrite this", "Change number", "Use for all unapproved",
+                     "Move to the schedule's dates", "Compare with YouTube", "Get AI review", "Check files again",
+                     "Previous renders kept", "Learn from top videos", "Use as guides", "New motion"):
+            with self.subTest(name=name):
+                self.assertTrue(name in SOURCE or name.replace("&", "&amp;") in SOURCE)
 
 
 class HelpPictures(unittest.TestCase):

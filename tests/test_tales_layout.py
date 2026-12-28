@@ -1,7 +1,6 @@
 """The Tales layout (v1.6.0): a list of Tales beside one Tale's page, four
-places plus More, and the old layout kept as Classic. Its editor and player
-are Manage's and the side panel's own code, moved; these catch the ways that
-reuse can break, and the old layout being lost."""
+places plus More. It is the only layout: the older one, with the Manage table
+and the videos in a side panel, was removed in v1.47.0."""
 import re
 import unittest
 from pathlib import Path
@@ -21,15 +20,18 @@ def function_body(name):
 
 
 class TalesLayoutTest(unittest.TestCase):
-    def test_tales_opens_first_and_classic_keeps_manage(self):
+    def test_the_video_list_opens_first(self):
         menu = function_body("renderMenu")
-        self.assertIn("activeKey = 'tales'", menu)
-        self.assertIn("isClassicLayout()", menu)
-        # The classic branch still defaults to Manage, as before 1.6.0.
-        self.assertIn("visible.some(v => v.key === 'manage') ? 'manage'", menu)
-        self.assertIn("setLayout('new')", menu)
+        self.assertIn("if (!NEW_PLACES.has(activeKey)) activeKey = 'tales';", menu)
         self.assertIn("data-more=\"${action}\"", function_body("toggleMoreMenu"))
-        self.assertIn("item('classic'", function_body("toggleMoreMenu"))
+
+    def test_nothing_is_left_of_the_classic_layout(self):
+        for gone in ("isClassicLayout", "inNewShell", "setLayout(", "renderListCard", "sidebar-tabs",
+                     "sidebar-toggle", "media-filter", "manage-numbers", "applyManageFilters",
+                     "manageForm", "checkVideoList", "Classic layout"):
+            with self.subTest(gone=gone):
+                self.assertNotIn(gone, PAGE)
+                self.assertNotIn(gone, CSS)
 
     def test_every_place_in_the_menu_has_a_screen(self):
         nav = function_body("renderMainNav")
@@ -38,14 +40,14 @@ class TalesLayoutTest(unittest.TestCase):
         allowed = set(re.search(r"const NEW_PLACES = new Set\(\[([^\]]+)\]\)", PAGE).group(1).replace("'", "").replace(" ", "").split(","))
         self.assertTrue(places <= allowed)
         more = set(re.findall(r"item\('(\w+)'", function_body("toggleMoreMenu")))
-        self.assertEqual(more, {"chat", "creative", "settings", "help", "projects", "classic"})
+        self.assertEqual(more, {"chat", "creative", "settings", "help", "projects"})
 
-    def test_the_editor_reloads_without_the_numbers_box(self):
-        """Saving on a Tale's page reloads through loadManageTable, which read
-        a box only Manage has."""
+    def test_the_editor_reloads_only_what_is_open(self):
+        """Saving reloads through loadManageTable, which also runs after a
+        render ends, when another place may be on the screen."""
         body = function_body("loadManageTable")
-        self.assertIn("const numbersInput = document.getElementById('manage-numbers');", body)
-        self.assertNotIn("document.getElementById('manage-numbers').value", body)
+        self.assertIn("if (!wrap || state.view !== 'tales' || !state.tales || !state.tales.open) return;", body)
+        self.assertIn("String(state.tales.open)", body)
 
     def test_the_tale_page_uses_manages_own_row(self):
         body = function_body("renderTalePage")
@@ -53,12 +55,10 @@ class TalesLayoutTest(unittest.TestCase):
         self.assertIn("renderManageTable();", body)
 
     def test_the_player_works_outside_the_side_panel(self):
-        self.assertIn("if (!listCard) return;", function_body("renderListCard"))
         self.assertIn("app.addEventListener('click', onTaleVideo(onMediaClick));", PAGE)
         self.assertIn("app.addEventListener('input', onTaleVideo(onMediaInput));", PAGE)
-        # Only one player card at a time: the new layout's panel is Chat only.
-        side = function_body("renderSidebar")
-        self.assertLess(side.index("if (inNewShell())"), side.index("sidebar-player-card"))
+        # Only one player card at a time: the side panel is Chat only.
+        self.assertNotIn("sidebar-player-card", function_body("renderSidebar"))
 
     def test_a_refresh_leaves_unsaved_edits_alone(self):
         body = function_body("refreshTales")
@@ -83,7 +83,7 @@ class TalesLayoutTest(unittest.TestCase):
         self.assertIn("index = n - (sch.anchor_number || 1)", body)
         self.assertIn("if (count === index) return", body)
 
-    def test_the_new_layout_leaves_the_classic_one_alone(self):
+    def test_the_editors_looks_stay_on_a_videos_page(self):
         block = CSS[CSS.index("/* ---- The Tales layout (v1.6.0)"):]
         for line in block.splitlines():
             rule = line.split("{")[-2] if line.count("{") > 1 else line.split("{")[0]
@@ -182,8 +182,6 @@ class RenderingFromTalesTest(unittest.TestCase):
         # The menu is only a face on Manage's .mf-type select: saving, the
         # unsaved-changes check and Render all read that select.
         tabs = function_body("manageSlotsHtml")
-        self.assertIn("state.view === 'tales' && inNewShell()", tabs)
-        self.assertIn("return manageSlotsInnerHtml(row, wf)", tabs)   # classic Manage unchanged
         self.assertIn("row.uploaded", tabs)
         handler = function_body("setRowWorkflow")
         self.assertIn("querySelector('.mf-type')", handler)

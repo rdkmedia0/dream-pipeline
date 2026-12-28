@@ -7,6 +7,7 @@ to the jobs page it's running", "It could also include what it is rendering".
 """
 import json
 import shutil
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -74,6 +75,45 @@ class PageTest(unittest.TestCase):
         # Only running work: how it ended is never hidden.
         self.assertIn("if (st === 'running' && jobBarsFolded()) {", show)
         self.assertIn("${st === 'running' ? '<button type=\"button\" class=\"job-bar-fold\"", show)
+
+
+@unittest.skipUnless(shutil.which("node"), "needs node")
+class OneRenderAtATimeTest(unittest.TestCase):
+    """The user (28 December 2026): "Rendering #221, 3:21" stood above the title
+    of #204. #221 had ended, but was still first in the list."""
+    ENDED = {"status": "done", "project": "P", "numbers": [221], "current_number": 221, "elapsed_s": 201,
+             "subject": {"number": 221, "title": "Raccoon", "workflow": "W"}}
+    RUNS = {"status": "running", "project": "P", "numbers": [204], "current_number": 204, "elapsed_s": 62,
+            "comfyui": "rendering", "percent": 66, "subject": {"number": 204, "title": "Doug", "workflow": "W"}}
+
+    def bar(self, jobs, comfy=None):
+        code = PAGE.replace("\r\n", "\n")
+        part = code[code.index("function jobAtWork("):code.index("// Follows renders started earlier or somewhere else")]
+        script = ("let shown; const showJobBar = b => { shown = b; }, comfyWaitingText = () => '', fmtRanges = n => n.join(', ');"
+                  f"const comfyWork = {json.dumps(comfy)};{part}renderBarFrom({json.dumps(jobs)});console.log(JSON.stringify(shown));")
+        done = subprocess.run(["node", "-"], input=script, capture_output=True, text=True, encoding="utf-8", timeout=30)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return json.loads(done.stdout)
+
+    def test_number_time_title_and_page_are_of_the_same_render(self):
+        for jobs in ([self.ENDED, self.RUNS], [self.RUNS, self.ENDED]):
+            bar = self.bar(jobs)
+            self.assertEqual(bar["title"], "Rendering #204, 1:02")
+            self.assertEqual(bar["about"][0], "Doug")
+            self.assertEqual(bar["goTo"]["number"], 204)
+
+    def test_of_two_that_run_it_is_the_one_comfyui_has(self):
+        waits = {**self.ENDED, "status": "running"}
+        bar = self.bar([waits, self.RUNS], {"project": "P", "number": 204})
+        self.assertEqual((bar["title"], bar["about"][0]), ("Rendering #204, 1:02", "Doug"))
+
+    def test_when_all_ended_it_names_them_all(self):
+        bar = self.bar([self.ENDED, {**self.RUNS, "status": "done"}])
+        self.assertEqual((bar["state"], bar["title"]), ("done", "#204, 221 rendered"))
+
+    def test_one_that_has_not_started_has_no_time(self):
+        bar = self.bar([{"status": "queued", "project": "P", "numbers": [5], "subject": {"number": 5, "title": "Five"}}])
+        self.assertEqual(bar["title"], "Rendering #5")
 
 
 class ConsoleTest(unittest.TestCase):

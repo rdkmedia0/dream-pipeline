@@ -19,9 +19,7 @@ class PhoneLayoutTest(unittest.TestCase):
         """On a touch screen a hover style sticks after the tap."""
         loose = [line.strip() for line in CSS.splitlines()
                  if re.match(r"\s*[^/*@\s][^{]*:hover[^{]*[{,]", line) and "scrollbar" not in line]
-        # A rule's second selector line follows the one that opens the query.
-        self.assertEqual([".manage-table tbody tr:hover td:nth-child(2) { background: "
-                          "color-mix(in srgb, var(--accent) 12%, var(--card-bg)); } }"], loose)
+        self.assertEqual([], loose)
 
     def test_the_page_can_use_the_whole_phone_screen_and_still_zoom(self):
         viewport = re.search(r'<meta name="viewport" content="([^"]+)"', PAGE).group(1)

@@ -127,34 +127,6 @@ textarea { min-height: 8rem; }
   input, select, textarea { min-height: 44px; }
   input[type="checkbox"], input[type="radio"] { min-height: 0; width: 1.2rem; height: 1.2rem; }
 }
-/* Collapsed, the sidebar leaves the flex layout ENTIRELY (position:fixed
-   takes it out of flow) and docks as a small tab at the right edge of
-   the viewport -- #app then has the full layout width to itself for the
-   manage table, not just "whatever the sidebar didn't take". */
-.sidebar.collapsed {
-  position: fixed; top: 6rem; right: 0; flex: 0 0 0; width: 0 !important; min-width: 0 !important;
-  max-height: none; z-index: 20; border-left: none; padding-left: 0;
-}
-.sidebar.collapsed .card, .sidebar.collapsed .sidebar-resize-handle { display: none; }
-/* A fixed, always-vertical tab STACK -- Videos and Chat are two
-   separate tabs on the same dock, not one panel with a nested toggle.
-   The stack's own position (not each button individually) is set by JS
-   (see positionSidebarToggle) from the sidebar's REAL rendered box
-   rather than an assumed width -- required once the panel became
-   resizable, a hardcoded offset would drift out of sync the moment
-   it's dragged. */
-#sidebar-tabs { position: fixed; z-index: 25; display: flex; flex-direction: column; }
-.sidebar-toggle {
-  writing-mode: vertical-rl; padding: 0.8rem 0.4rem; border-radius: 10px 0 0 10px;
-  background: var(--card-bg); box-shadow: var(--shadow-md); margin: 0 0 -10px 0; position: relative; z-index: 1;
-}
-/* Real file-tab overlap: whichever is selected sits on top of its
-   neighbor instead of the two just touching edge-to-edge -- both stay
-   aligned on the same edge, only stacking order (z-index) changes. */
-.sidebar-toggle.active {
-  background: var(--accent); color: var(--accent-fg); border-color: var(--accent);
-  z-index: 2;
-}
 .sidebar-player { flex: 0 0 auto; }
 /* An unbounded <video> at its native aspect ratio could run 400-500px
    tall, leaving almost nothing for the list below it in the sidebar's
@@ -417,16 +389,6 @@ button.pl-btn:focus-visible { outline: 2px solid #8ab4f8; outline-offset: 1px; }
   border-radius: 999px; font-size: 0.78em; max-width: 80%;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
-.sidebar-list-card { flex: 1 1 auto; min-height: 220px; display: flex; flex-direction: column; overflow: hidden; }
-.video-list { flex: 1 1 auto; min-height: 0; overflow-y: auto; margin-top: 0.5rem; }
-@media (max-width: 900px) { .sidebar-list-card { flex: 1 1 auto; overflow: visible; min-height: 0; } .video-list { max-height: 55vh; } }
-.video-item { border-bottom: 1px solid var(--border-soft); padding: 0.5rem 0.5rem; cursor: pointer; border-radius: var(--radius-sm); transition: background 0.1s ease; }
-.video-item:last-child { border-bottom: none; }
-@media (hover: hover) and (pointer: fine) { .video-item:hover { background: var(--border-soft); } }
-.video-item.selected { background: var(--accent-soft); }
-.video-title { font-size: 0.88em; }
-#media-tabs button.active { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); }
-#media-filter { margin-top: 0.5rem; }
 
 .card {
   border: 1px solid var(--border); background: var(--card-bg); border-radius: var(--radius);
@@ -498,7 +460,7 @@ h4.pill-h4 { display: flex; align-items: center; justify-content: space-between;
 
 /* Plain buttons are a solid but non-accent surface (--border-soft) --
    deliberately NOT --accent: --accent-soft is already the row-hover/
-   selection highlight color throughout the app (.video-item.selected,
+   selection highlight color throughout the app (such as
    table row hover), so an accent-tinted button sitting inside a
    highlighted row/cell would blend into that highlight instead of
    reading as a button. --border-soft keeps color reserved for actual
@@ -549,6 +511,7 @@ button.btn-success {
   display: flex; align-items: center; justify-content: center;
   padding: 0.75rem;
 }
+.mf-confirm-card input[type=checkbox] { width: auto; margin: 0; }
 .mf-confirm-card { max-width: 28rem; max-height: 100%; overflow-y: auto; margin: 0; box-shadow: var(--shadow-md); }
 .mf-confirm-message { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0 0 1rem 0; }
 /* A slot's earlier pictures next to the one in use (openEarlierPictures).
@@ -580,8 +543,6 @@ button.btn-success {
 }
 @media (hover: hover) and (pointer: fine) { .breadcrumb a:hover { background: var(--border-soft); color: var(--fg); } }
 .breadcrumb a.active { color: var(--accent); font-weight: 700; }
-.breadcrumb .crumb-current { font-weight: 700; color: var(--fg); padding: 0.2rem 0.1rem; }
-.breadcrumb .crumb-sep { color: var(--border); }
 
 pre {
   background: var(--border-soft); padding: 0.75rem; border-radius: var(--radius-sm);
@@ -672,126 +633,16 @@ pre {
   100% { background: transparent; }
 }
 
-/* table-layout:fixed + colgroup widths keep every row a uniform height
-   -- multiline fields show a one-line ellipsis preview by default
-   (.mf-cell-preview) and only grow when a cell is clicked into edit
-   mode, so the table reads like a spreadsheet, not a stack of unevenly
-   sized text boxes. */
-/* Bounded height (not just overflow-x) so the horizontal scrollbar sits
-   at a fixed, always-reachable spot on screen -- with only overflow-x,
-   this div grows as tall as ALL the rows combined, so its horizontal
-   scrollbar would end up wherever that total height happens to end,
-   often far below the visible viewport on a table with many rows,
-   forcing a scroll-down-then-scroll-right-then-scroll-back-up cycle
-   just to see another column. Capping height and adding overflow-y
-   here instead turns this into its own self-contained scrolling
-   viewport (the thead's existing position:sticky keeps the header
-   pinned to ITS top, same visual effect, just relative to this box
-   instead of the page).*/
-/* max-width:100% (not just overflow:auto) is load-bearing -- without an
-   explicit cap, this div's own box grows to match its ~2000px-wide
-   table (table-layout:fixed's column widths force that intrinsic
-   size) instead of staying capped to its container, so overflow:auto
-   never has anything to actually scroll -- the whole PAGE stretches
-   horizontally on mobile instead of just this one element getting its
-   own internal scrollbar. min-width:0 undoes the default
-   min-width:auto that lets a block child's intrinsic content width
-   push a flex/grid ancestor wider than intended, the same class of bug
-   at the container level. */
-.manage-table-scroll { overflow: auto; max-height: 70vh; max-width: 100%; min-width: 0; }
-/* border-collapse:separate (+ spacing:0), not collapse -- position:sticky
-   on a <td>/<th> is silently ignored by Chromium-based browsers when
-   the table uses border-collapse:collapse (a long-standing,
-   well-documented limitation), which would break the sticky
-   checkbox/row-number columns below -- their computed position would
-   read "sticky" but they'd scroll off-screen like any normal cell.
-   Each cell already draws its own 1px border, so cells still look
-   bordered as before; the only visible difference is adjacent cells no
-   longer share a single collapsed border line between them. Also
-   drops the table's own overflow:hidden (there to clip content to the
-   table's rounded corners) -- an ancestor with overflow != visible
-   becomes its own scroll container for position:sticky purposes even
-   when nothing inside it actually scrolls, which would silently
-   redirect the sticky columns' containing block away from the REAL
-   scrolling ancestor (.manage-table-scroll) and make them track the
-   horizontal scroll like any other cell instead of staying pinned.
-   Corner-rounding is cosmetic and border-radius on a <table> is never
-   reliably clipped by real browsers anyway -- not a meaningful loss. */
-/* width:100% -- table-layout:fixed's <col> widths become PROPORTIONS
-   (not literal values) once the table's own width is a definite length
-   like this, so columns flex to fit the container dynamically instead
-   of forcing a permanent giant table + horizontal scroll for everyone
-   regardless of window size. (A cell min-width was tried as a per-
-   column floor here, but the table algorithm and the buttons/inputs'
-   own width:100% resolved against different pre/post-adjustment
-   widths, leaving a visible gap next to the controls -- reverted. Each
-   column's <col> width below is just its plain proportional share.) */
+/* The editor's fields. Laid out as a form by the #tale-page rules below. */
+.manage-table-scroll { max-width: 100%; min-width: 0; }
 .manage-table { border-collapse: separate; border-spacing: 0; width: 100%; font-size: 0.85em; table-layout: fixed; background: var(--card-bg); border-radius: var(--radius); box-shadow: var(--shadow); }
-.manage-table th, .manage-table td { border: 1px solid var(--border-soft); padding: 0.4rem 0.5rem; vertical-align: top; text-align: left; overflow: hidden; }
-.manage-table thead th {
-  position: sticky; top: 0; z-index: 2; background: var(--border-soft);
-  vertical-align: top; font-weight: 650; border-bottom: 1px solid var(--border);
-}
-@media (hover: hover) and (pointer: fine) { .manage-table tbody tr:hover { background: var(--accent-soft); } }
-/* Freezes the checkbox + row-number columns while scrolling
-   horizontally -- on a narrow screen this table is ~2000px wide (12
-   columns, mostly 13rem text fields), and without a fixed reference
-   column, scrolling right to reach a later field loses all track of
-   which row you're even editing. left offsets match mf-col-select's own 2.2rem width exactly
-   so the second sticky column starts right where the first ends, no
-   gap or overlap. z-index:3 (above both the plain top-sticky header at
-   2 and these same two columns' own body cells at 1) is only needed on
-   the header row, where sticky-top and sticky-left intersect -- that
-   corner cell must stay above everything scrolling underneath it in
-   BOTH directions at once. */
-.manage-table td:nth-child(1), .manage-table td:nth-child(2) {
-  position: sticky; z-index: 1; background: var(--card-bg);
-  box-shadow: 2px 0 4px -2px rgba(0,0,0,0.15);
-}
-.manage-table thead th:nth-child(1), .manage-table thead th:nth-child(2) {
-  z-index: 3;
-}
-.manage-table td:nth-child(1), .manage-table th:nth-child(1) { left: 0; }
-.manage-table td:nth-child(2), .manage-table th:nth-child(2) { left: 2.2rem; }
-/* Row hover normally comes from the row's own background (tr:hover),
-   but a cell's OWN background (needed above, to stay opaque while
-   other cells scroll underneath it) always paints over that -- these
-   two columns would otherwise never visibly highlight on hover.
-   var(--accent-soft) itself is translucent (e.g. #4a90e21f, ~12%
-   alpha) -- fine as an overlay tint on a normal cell, but on a STICKY
-   cell it let whatever's scrolled underneath show straight through,
-   defeating the whole point of td:nth-child(1)/(2)'s opaque
-   background above. color-mix here bakes the same tint onto the
-   card's own opaque background instead of layering a see-through one
-   on top. */
-@media (hover: hover) and (pointer: fine) { .manage-table tbody tr:hover td:nth-child(1),
-.manage-table tbody tr:hover td:nth-child(2) { background: color-mix(in srgb, var(--accent) 12%, var(--card-bg)); } }
-/* Filters live inside the header cell itself, under the label -- Excel-
-   style, instead of a separate filter row (which left the header row's
-   own empty space unused and needed its own sticky-offset math). */
-.mf-th-label { white-space: nowrap; cursor: help; margin-bottom: 0.3rem; }
-.manage-table thead input, .manage-table thead select {
-  font-size: 0.8em; font-weight: normal; padding: 0.25rem 0.4rem; margin: 0; cursor: default;
-}
-/* Placeholder for header cells with no sensible filter (Image(s), etc)
-   -- keeps every header cell the same shape instead of some having a
-   filter box and others just trailing off into empty space. */
-.mf-th-filler { height: 1.6rem; border-bottom: 1px solid var(--border-soft); }
+.manage-table td { border: 1px solid var(--border-soft); padding: 0.4rem 0.5rem; vertical-align: top; text-align: left; overflow: hidden; }
 .mf-help {
   opacity: 0.6; font-size: 0.75em; border: 1px solid currentColor; border-radius: 50%;
   width: 1.1em; height: 1.1em; display: inline-flex; align-items: center; justify-content: center; cursor: help;
 }
 .mf-help:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; opacity: 1; }
 .manage-table input, .manage-table select { width: 100%; margin: 0; box-sizing: border-box; }
-.manage-table col.mf-col-select { width: 2.2rem; }
-/* 4.5rem clipped the "rendered"/"uploaded" status badges below the row
-   number -- .badge's own pill padding plus white-space:nowrap made
-   them wider than that, and the cell's overflow:hidden cut off their
-   trailing edge. 6rem is enough for the widest of those labels. */
-.manage-table col.mf-col-num { width: 6rem; }
-.manage-table col.mf-col-narrow { width: 8rem; }
-.manage-table col.mf-col-wide { width: 13rem; }
-.manage-table col.mf-col-type { width: 12rem; }
 .mf-spinner {
   display: inline-block; width: 0.9em; height: 0.9em; border: 2px solid var(--border);
   border-top-color: var(--accent); border-radius: 50%; animation: mf-spin 0.7s linear infinite;
@@ -815,7 +666,6 @@ pre {
   0% { left: -40%; }
   100% { left: 100%; }
 }
-.manage-table col.mf-col-images { width: 11rem; }
 
 .mf-cell-row { display: flex; align-items: center; gap: 0.15rem; }
 .mf-cell-preview {
@@ -1008,8 +858,6 @@ button.badge { border: none; min-height: 0; line-height: inherit; cursor: pointe
   padding: 0.6rem 0.75rem; border-radius: var(--radius-sm); border: 1px solid var(--border);
   background: var(--card-bg); color: var(--fg); box-shadow: var(--shadow-md); font-size: 0.875rem; line-height: 1.45;
 }
-#sidebar-tab-project { display: none; }  /* phone bar only */
-.mf-row-toggle { display: none; }        /* phone cards only */
 
 /* The player covering the page where the browser has no full screen for
    page elements (iPhone), see enterPlayerFull. Below the dialogs (100). */
@@ -1024,12 +872,12 @@ body.player-is-full { overflow: hidden; }
 
 /* ---- Touch, at any size ---- */
 html { -webkit-tap-highlight-color: transparent; -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
-button, a, summary, label, .video-item, .mf-help { touch-action: manipulation; }
-button, .video-item, .mf-help { -webkit-user-select: none; user-select: none; }
-.video-item:active, .breadcrumb a:active { background: var(--border-soft); }
+button, a, summary, label, .mf-help { touch-action: manipulation; }
+button, .mf-help { -webkit-user-select: none; user-select: none; }
+.breadcrumb a:active { background: var(--border-soft); }
 /* iPhones zoom into any field under 16px and stay zoomed in. */
 @media (pointer: coarse), (max-width: 900px) {
-  input, select, textarea, input[class], select[class], textarea[class], .manage-table thead input, .manage-table thead select { font-size: 16px !important; }
+  input, select, textarea, input[class], select[class], textarea[class] { font-size: 16px !important; }
 }
 @media (prefers-reduced-motion: reduce) {
   button:active { transform: none; }
@@ -1072,45 +920,20 @@ button, .video-item, .mf-help { -webkit-user-select: none; user-select: none; }
   .app-header .row { flex-wrap: nowrap; gap: 0.35rem; }
   .app-header button { padding: 0 0.75rem; }
 
-  /* Project on the first line, its screens as equal tabs on the second. */
   .breadcrumb { gap: 0 0.25rem; margin-bottom: 0.5rem; font-size: 0.95rem; }
   .breadcrumb a { min-height: 44px; display: flex; align-items: center; justify-content: center; padding: 0 0.35rem; }
-  .breadcrumb .crumb-current { flex: 1 1 60%; padding: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .breadcrumb .crumb-current ~ .crumb-sep { display: none; }
-  .breadcrumb .crumb-current ~ a { flex: 1 1 20%; border-bottom: 2px solid var(--border-soft); border-radius: 0; }
-  .breadcrumb .crumb-current ~ a.active { border-bottom-color: var(--accent); }
-
-  /* Project / Videos / Chat, see setPhonePane. */
+  /* The page or Chat, see setPhonePane. */
   .layout { gap: 0; }
   .sidebar { max-width: none; }
   body:not([data-pane="panel"]) .sidebar, body[data-pane="panel"] #app { display: none; }
-  #sidebar-tabs {
-    left: 0; right: 0; bottom: 0; flex-direction: row; background: var(--card-bg);
-    border-top: 1px solid var(--border); padding: 0 env(safe-area-inset-right, 0px) env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px);
-  }
-  .sidebar-toggle, .sidebar-toggle.active {
-    display: block !important; flex: 1 1 0; writing-mode: horizontal-tb; min-height: 3.25rem; margin: 0; padding: 0;
-    border: none; border-top: 2px solid transparent; border-radius: 0; box-shadow: none; background: none;
-    color: var(--muted-fg); font-size: 0.95rem;
-  }
-  .sidebar-toggle.active { color: var(--fg); font-weight: 650; border-top-color: var(--accent); }
   /* 48, not 58: the player's own top line and bar (about 140 px) must fit
      on the screen with the video, or Play is out of reach. */
   .sidebar-player video, .sidebar-player img { max-height: 48vh; max-height: 48dvh; }
-  .video-list { max-height: 60vh; max-height: 60dvh; }
-  .video-item { padding: 0.7rem 0.5rem; }
-  .video-title { font-size: 0.95rem; }
 
   /* Manage: every Tale a card, opened to see its fields. */
   .manage-table-scroll { overflow: visible; max-height: none; }
   .manage-table { display: block; background: none; box-shadow: none; font-size: 0.95rem; }
-  .manage-table colgroup { display: none; }
-  .manage-table thead, .manage-table tbody { display: block; }
-  .manage-table thead tr { display: flex; align-items: center; gap: 0.6rem; margin: 0.5rem 0; padding: 0 0.6rem; }
-  .manage-table thead th { display: none; position: static; background: none; border: none; padding: 0; }
-  .manage-table thead th:nth-child(1) { display: block; }
-  .manage-table thead th:nth-child(3) { display: block; flex: 1 1 auto; }
-  .manage-table thead .mf-th-label { display: none; }
+  .manage-table tbody { display: block; }
   .manage-table tbody tr {
     display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; column-gap: 0.6rem;
     margin: 0 0 0.5rem; padding: 0.35rem 0.6rem; scroll-margin-top: 4rem;
@@ -1119,15 +942,13 @@ button, .video-item, .mf-help { -webkit-user-select: none; user-select: none; }
   .manage-table tbody td { display: none; border: none; padding: 0; box-shadow: none; position: static; background: none; overflow: visible; }
   .manage-table tbody td:nth-child(1), .manage-table tbody td:nth-child(2) { position: static; box-shadow: none; }
   .manage-table tbody td:nth-child(1) { display: flex; align-items: center; min-height: 44px; }
-  .manage-table .mf-select, #manage-select-all { width: 1.5rem; height: 1.5rem; margin: 0; }
+  .manage-table .mf-select { width: 1.5rem; height: 1.5rem; margin: 0; }
   .manage-table tbody td:nth-child(2) { display: flex; flex-wrap: wrap; align-items: center; gap: 0.35rem; min-height: 44px; font-weight: 650; }
   .manage-table tbody td:nth-child(2) br { display: none; }
   .manage-table tbody td:nth-child(2) button { font-size: 0.875rem !important; padding: 0 0.75rem !important; margin: 0 !important; }
   .manage-table tbody td:nth-child(2) .mf-save-text-btn { display: none !important; }  /* the bar's Save text covers every edited row */
-  .manage-table tbody td:nth-child(2) .mf-row-toggle { display: inline-block; margin-left: auto !important; }
   .manage-table tbody td:nth-child(3) { display: block; grid-column: 1 / -1; padding: 0 0 0.35rem; }
   .mf-cell-preview { white-space: normal; overflow-wrap: anywhere; padding: 0.2rem 0; }
-  tr:not(.mf-open) .mf-cell-clear { display: none; }
   .manage-table tr.mf-open td { grid-column: 1 / -1; display: block; padding: 0.5rem 0; }
   .manage-table tr.mf-open td:nth-child(1) { grid-column: 1; display: flex; padding: 0; }
   .manage-table tr.mf-open td:nth-child(2) { grid-column: 2; display: flex; padding: 0; }
@@ -1181,11 +1002,9 @@ button, .video-item, .mf-help { -webkit-user-select: none; user-select: none; }
 
 /* ---- The Tales layout (v1.6.0) -----------------------------------------
    Four places in a rail on the left (a bar at the bottom on a phone),
-   Tales as a list beside one Tale's page. Manage and the side panel are
-   the classic layout (More > Classic layout), which none of this touches:
-   every rule here is under body.new-shell or the new elements. */
+   Tales as a list beside one Tale's page. body.new-shell: a project is
+   open. Without one there is only the project picker, with no rail. */
 #main-nav:empty, body:not(.new-shell) #main-nav { display: none; }
-body.new-shell #sidebar-tabs { display: none !important; }
 body.new-shell .header-tools { display: none; }
 body.new-shell:not(.chat-open) .sidebar { display: none; }
 .nav-item {
@@ -1341,7 +1160,6 @@ body.new-shell:not(.chat-open) .sidebar { display: none; }
    rules without !important. */
 #tale-page .manage-table-scroll { overflow: visible; max-height: none; }
 #tale-page .manage-table { display: block; background: none; box-shadow: none; font-size: 0.95rem; border-radius: 0; }
-#tale-page .manage-table colgroup, #tale-page .manage-table thead { display: none; }
 #tale-page .manage-table tbody { display: block; }
 #tale-page .manage-table tbody tr { display: flex; flex-direction: column; gap: 12px; margin: 0; padding: 0; border: 0; background: none; }
 @media (hover: hover) and (pointer: fine) { #tale-page .manage-table tbody tr:hover { background: none; } }

@@ -1860,23 +1860,6 @@ def h_retitle_video(qs, body):
     return ds.retitle_media_folder(body["folder"], body["location"])
 
 
-def h_check_video_list(qs, body):
-    _project_from_qs(qs)
-    return ds.check_video_list()
-
-
-def h_sync_video_list(qs, body):
-    _project_from_body(body)
-    log = io.StringIO()
-    _STDOUT_ROUTER.set_target(log)
-    try:
-        result = ds.sync_video_list()
-    finally:
-        _STDOUT_ROUTER.clear_target()
-    result["log"] = log.getvalue()
-    return result
-
-
 def h_delete_video(qs, body):
     _refuse_folder_in_use(_project_from_body(body), body["folder"])
     ds.delete_media_folder(body["folder"], body["location"])
@@ -3560,8 +3543,6 @@ ROUTES = {
     ("POST", "/api/youtube/compare/sync"): h_sync_with_youtube,
     ("POST", "/api/youtube/renumber"): h_renumber_on_youtube,
     ("POST", "/api/videos/retitle"): h_retitle_video,
-    ("GET", "/api/videos/check"): h_check_video_list,
-    ("POST", "/api/videos/sync"): h_sync_video_list,
     ("GET", "/api/upload-template"): h_upload_template_get,
     ("POST", "/api/upload-template"): h_upload_template_save,
     ("GET", "/api/youtube/client-secret-status"): h_youtube_client_secret_status,
@@ -4026,7 +4007,7 @@ INDEX_HTML = r"""<!doctype html>
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/app.css"></head>
 <body>
 <div class="app-header">
-  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="Semantic versioning (MAJOR.MINOR.PATCH) -- bump PATCH for fixes, MINOR for new features, MAJOR for breaking changes. Bump this by hand in web_ui.py whenever the UI changes; it exists so a running instance can be confirmed against what was actually just published, since Docker doesn't refresh a container just because a new image was pushed.">v1.46.0</span></h1>
+  <h1>Dream Pipeline <span class="muted" style="font-size:0.55em;font-weight:normal;vertical-align:middle" title="The version of the tool">v1.47.0</span></h1>
   <button type="button" id="health-light" class="health-light"><span class="health-dot"></span><span class="health-label">Checking...</span></button>
   <div class="w-auto row header-tools">
     <button onclick="openHelp()">Help</button>
@@ -4046,11 +4027,6 @@ INDEX_HTML = r"""<!doctype html>
 <div class="layout">
   <div id="app"></div>
   <div id="sidebar" class="sidebar"></div>
-</div>
-<div id="sidebar-tabs">
-  <button id="sidebar-tab-project" class="sidebar-toggle" onclick="setPhonePane('app')">Project</button>
-  <button id="sidebar-tab-videos" class="sidebar-toggle" onclick="selectSidebarTab('videos')">Videos</button>
-  <button id="sidebar-tab-chat" class="sidebar-toggle" onclick="selectSidebarTab('chat')">Chat</button>
 </div>
 <nav id="main-nav" aria-label="Main"></nav>
 <script>
@@ -6005,7 +5981,7 @@ async function renderProjectList() {
   // Names can contain apostrophes/quotes -- data-project-name (read via
   // the delegated listener below) instead of string-embedding into an
   // onclick="...('...')" handler, same reasoning/fix as the video-folder
-  // apostrophe bug (see renderListCard's item()).
+  // apostrophe bug.
   const manageRow = name => `
     <div class="row" style="justify-content:space-between;align-items:center;padding:0.3rem 0;border-bottom:1px solid var(--border-soft)">
       <span>${esc(name)}</span>
@@ -6030,9 +6006,7 @@ async function renderProjectList() {
     <div id="project-manage-list">${projects.map(manageRow).join('')}</div>` : ''}
   </div>`;
   sidebar.innerHTML = '';
-  sidebar.classList.remove('collapsed');
   setPhonePane('app');
-  positionSidebarToggle();
   if (pre && projects.includes(pre)) selectProject(pre);
 }
 
@@ -6156,59 +6130,23 @@ async function selectProject(name) {
   checkHealth();
 }
 
-// Videos and Chat are two SEPARATE tabs on the same dock, not one panel
-// with a nested toggle -- #sidebar-tabs (a fixed, always-vertical button
-// stack outside this skeleton, positioned by positionSidebarToggle) picks
-// which one is showing. Clicking the already-open tab collapses the
-// panel; clicking the other tab switches content without needing a
-// separate expand step.
-async function renderSidebar() {
-  if (!state.project) { sidebar.innerHTML = ''; sidebar.classList.remove('collapsed'); setPhonePane('app'); return; }
-  // New layout: the videos are on each Tale's page, so the panel is Chat
-  // or nothing. Called after every move, delete or render: Tales catch up.
-  if (inNewShell()) {
-    sidebar.classList.remove('collapsed');
-    if (document.body.classList.contains('chat-open')) {
-      if (!document.getElementById('chat-card')) {
-        sidebar.innerHTML = `
-          <div class="sidebar-resize-handle" onmousedown="startSidebarResize(event)" title="Drag to resize"></div>
-          <div class="card" id="chat-card"></div>`;
-        renderChatCard();
-      }
-    } else if (sidebar.innerHTML) sidebar.innerHTML = '';
-    refreshTales();
-    return;
-  }
-  if (state.sidebarCollapsed === undefined) state.sidebarCollapsed = localStorage.getItem('sidebarCollapsed') === '1';
-  if (!state.sidebarActiveTab) state.sidebarActiveTab = localStorage.getItem('sidebarActiveTab') || 'videos';
-  updateSidebarTabButtons();
-
-  if (state.sidebarActiveTab === 'chat') {
+// The side panel is Chat or nothing: the videos are on their own pages.
+// Called after every move, delete or render, so the video list catches up.
+function renderSidebar() {
+  if (!state.project) { sidebar.innerHTML = ''; setPhonePane('app'); return; }
+  if (!document.body.classList.contains('chat-open')) sidebar.innerHTML = '';
+  else if (!document.getElementById('chat-card')) {
     sidebar.innerHTML = `
       <div class="sidebar-resize-handle" onmousedown="startSidebarResize(event)" title="Drag to resize"></div>
       <div class="card" id="chat-card"></div>`;
     renderChatCard();
-  } else {
-    sidebar.innerHTML = `
-      <div class="sidebar-resize-handle" onmousedown="startSidebarResize(event)" title="Drag to resize"></div>
-      <div class="card sidebar-player" id="sidebar-player-card"></div>
-      <div class="card sidebar-list-card" id="sidebar-list-card"></div>`;
-    state.selected = null;
-    state.playerHtml = null;
-    if (!state.mediaTab) state.mediaTab = 'active';
-    if (state.mediaFilter === undefined) state.mediaFilter = '';
-    renderPlayerCard();
-    state.reservePlaying = null;
-    await reloadVideos();
   }
-  positionSidebarToggle();
+  refreshTales();
 }
 
-// A phone has no room for the app and the side panel next to each other,
-// and stacked, the videos started two screens down. So it shows one at a
-// time: the tab stack becomes a bar at the bottom (Project / Videos /
-// Chat) and this picks which is on screen. Must match app.css's phone
-// block. On a wide window data-pane is set but nothing reads it.
+// A phone has no room for the page and Chat next to each other, so it shows
+// one at a time, and this picks which. Must match app.css's phone block. On
+// a wide window data-pane is set but nothing reads it.
 const phoneLayout = window.matchMedia('(max-width: 900px)');
 const phonePaneScroll = { app: 0, panel: 0 };
 function setPhonePane(pane) {
@@ -6222,68 +6160,10 @@ function setPhonePane(pane) {
     document.body.dataset.pane = pane;
     if (phoneLayout.matches) window.scrollTo(0, phonePaneScroll[pane]);
   }
-  updateSidebarTabButtons();
-  if (inNewShell()) renderMainNav();
+  if (state.project) renderMainNav();
 }
 
-function selectSidebarTab(tab) {
-  if (phoneLayout.matches) {
-    // Switching back must not reload the panel: that would stop the video
-    // and throw away a half-written note.
-    const same = state.sidebarActiveTab === tab && sidebar.innerHTML;
-    state.sidebarActiveTab = tab;
-    localStorage.setItem('sidebarActiveTab', tab);
-    setPhonePane('panel');
-    if (!same) renderSidebar();
-    return;
-  }
-  if (!state.sidebarCollapsed && state.sidebarActiveTab === tab) {
-    state.sidebarCollapsed = true;
-  } else {
-    state.sidebarCollapsed = false;
-    state.sidebarActiveTab = tab;
-  }
-  localStorage.setItem('sidebarCollapsed', state.sidebarCollapsed ? '1' : '0');
-  localStorage.setItem('sidebarActiveTab', state.sidebarActiveTab);
-  renderSidebar();
-}
-
-function updateSidebarTabButtons() {
-  const videosBtn = document.getElementById('sidebar-tab-videos');
-  const chatBtn = document.getElementById('sidebar-tab-chat');
-  if (!videosBtn || !chatBtn) return;
-  const onPhone = phoneLayout.matches;
-  const showActive = state.project && (onPhone ? document.body.dataset.pane === 'panel' : !state.sidebarCollapsed);
-  document.getElementById('sidebar-tab-project').classList.toggle('active', onPhone && !showActive);
-  sidebar.classList.toggle('collapsed', !!state.project && !onPhone && !!state.sidebarCollapsed);
-  videosBtn.classList.toggle('active', showActive && state.sidebarActiveTab === 'videos');
-  chatBtn.classList.toggle('active', showActive && state.sidebarActiveTab === 'chat');
-}
-
-// The tab stack's position is computed from the sidebar's actual rendered
-// box, not assumed from a fixed 340px width -- necessary now that the
-// panel is user-resizable (a hardcoded width would drift out of sync the
-// moment someone drags the resize handle). Sits just outside the
-// sidebar's left edge, flush against its border, in both states.
-function positionSidebarToggle() {
-  const stack = document.getElementById('sidebar-tabs');
-  if (!stack || !state.project) { if (stack) stack.style.display = 'none'; return; }
-  stack.style.display = '';
-  // A phone's bar sits where app.css puts it.
-  if (phoneLayout.matches) { stack.style.top = stack.style.left = ''; return; }
-  const rect = sidebar.getBoundingClientRect();
-  stack.style.top = `${Math.max(rect.top, 80)}px`;
-  stack.style.left = `${Math.max(rect.left - stack.offsetWidth, 0)}px`;
-}
-
-new ResizeObserver(() => positionSidebarToggle()).observe(sidebar);
-window.addEventListener('scroll', () => positionSidebarToggle(), { passive: true });
-window.addEventListener('resize', () => positionSidebarToggle());
-phoneLayout.addEventListener('change', () => { updateSidebarTabButtons(); positionSidebarToggle(); if (inNewShell()) renderMainNav(); });
-// Belt-and-suspenders for the drag-resize handle specifically: a native
-// CSS resize drag ends with mouseup, so this catches the final size even
-// in a context where ResizeObserver doesn't fire promptly (confirmed).
-document.addEventListener('mouseup', () => positionSidebarToggle());
+phoneLayout.addEventListener('change', () => { if (state.project) renderMainNav(); });
 
 // Custom drag-to-resize from the LEFT border -- native CSS `resize` only
 // offers a bottom-right-corner handle that grows the box's RIGHT edge,
@@ -6306,7 +6186,6 @@ function onSidebarResizeMove(ev) {
   const delta = sidebarResizeStartX - ev.clientX;
   const newWidth = Math.min(640, Math.max(260, sidebarResizeStartWidth + delta));
   sidebar.style.width = `${newWidth}px`;
-  positionSidebarToggle();
 }
 function stopSidebarResize() {
   sidebarResizeStartX = null;
@@ -6314,33 +6193,21 @@ function stopSidebarResize() {
   document.body.style.userSelect = '';
   document.removeEventListener('mousemove', onSidebarResizeMove);
 }
-// Belt-and-suspenders for the drag-resize handle specifically: a native
-// CSS resize drag ends with mouseup, so this catches the final size even
-// in a context where ResizeObserver doesn't fire promptly (confirmed).
-document.addEventListener('mouseup', () => positionSidebarToggle());
-
-// Same active/reviewed + title/number filtering renderListCard uses, in
-// selection order -- shared so the fullscreen prev/next overlay steps
-// through exactly the list the user sees in the sidebar, not the raw
-// unfiltered /api/videos response.
-function filteredVideoList() {
-  const videos = state.videos || [];
-  const filterText = (state.mediaFilter || '').trim().toLowerCase();
-  return videos.filter(v => v.location === state.mediaTab)
-    .filter(v => !filterText || v.title.toLowerCase().includes(filterText) ||
-                 String(v.number ?? '').includes(filterText));
+// What Prev and Next step through in full screen: the videos in the same
+// place as the one playing (waiting for you, or approved).
+function videosBeside(sel) {
+  return (state.videos || []).filter(v => v.location === sel.location);
 }
 
 function playAdjacentVideo(dir) {
   const sel = state.selected;
   if (!sel) return;
-  const list = filteredVideoList();
+  const list = videosBeside(sel);
   const idx = list.findIndex(v => v.folder === sel.folder && v.location === sel.location);
   if (idx === -1) return;
   const next = list[idx + dir];
   if (!next) return;
   state.selected = { folder: next.folder, location: next.location, video_file: next.video_file };
-  renderListCard();
   if (next.video_file) playVideo(next.folder, next.location, next.video_file);
   else { state.playerHtml = null; renderPlayerCard(); }
 }
@@ -6379,7 +6246,7 @@ function uncoverPage() {
   if (wrap) wrap.classList.remove('is-full', 'pl-idle');
   document.body.classList.remove('player-is-full');
   syncPlayerBar();
-  if (inNewShell()) setTimeout(followPlayerToTale, 0);
+  setTimeout(followPlayerToTale, 0);
 }
 function exitPlayerFull() {
   state.player.turnedFull = false;  // closed by hand: turning back leaves it closed
@@ -6735,7 +6602,7 @@ document.addEventListener('fullscreenchange', () => {
 // and Approve there. Delete stays out of full screen: it cannot be undone.
 function buildFsOverlayHtml() {
   const sel = state.selected;
-  const list = sel ? filteredVideoList() : [];
+  const list = sel ? videosBeside(sel) : [];
   const idx = sel ? list.findIndex(v => v.folder === sel.folder && v.location === sel.location) : -1;
   const v = selectedVideo();
   const has = !!(sel && state.playerHtml);
@@ -6747,7 +6614,7 @@ function buildFsOverlayHtml() {
         <div class="pl-name">${name}</div>
         <div class="pl-pos">${idx + 1} of ${list.length}${state.reservePlaying ? ' &middot; an earlier take' : ''}</div>
       </div>
-      ${sel.location === 'active' ? '<button type="button" class="pl-approve" data-action="fs-move" title="Moves it to Reviewed and plays the next video. Nothing is uploaded.">Approve</button>' : ''}
+      ${sel.location === 'active' ? '<button type="button" class="pl-approve" data-action="fs-move" title="Approves it and plays the next video. Nothing is uploaded.">Approve</button>' : ''}
       <button type="button" class="pl-btn" data-action="fs-prev" ${idx <= 0 ? 'disabled' : ''} aria-label="Previous video" title="Previous video (&uarr;)">${PL_ICON.up}</button>
       <button type="button" class="pl-btn" data-action="fs-next" ${idx === -1 || idx >= list.length - 1 ? 'disabled' : ''} aria-label="Next video" title="Next video (&darr;)">${PL_ICON.down}</button>
     </div>` : '';
@@ -6911,7 +6778,7 @@ function reserveHtml(v) {
 // script and the record stay); YouTube keeps the video.
 function selectedTaleUploaded() {
   const v = selectedVideo();
-  if (!v || state.view !== 'tales' || !inNewShell() || !state.tales || !state.tales.rows) return false;
+  if (!v || state.view !== 'tales' || !state.tales || !state.tales.rows) return false;
   const row = state.tales.rows.find(r => r.number === v.number);
   return !!row && taleStage(row) === 'published';
 }
@@ -6926,8 +6793,8 @@ function renderPlayerCard() {
     : sel ? `
     <div class="mt-5 row">
       ${sel.location === 'active'
-        ? '<button data-action="move" class="btn-primary" title="Moves it to Reviewed. Nothing is uploaded.">Approve</button>'
-        : '<button data-action="move" title="Moves it back to Active, to be watched again">Back to Active</button>'}
+        ? '<button data-action="move" class="btn-primary" title="Moves it to Publish. Nothing is uploaded.">Approve</button>'
+        : '<button data-action="move" title="Takes the approval back, so it can be changed">Back to Active</button>'}
       ${selectedVideo() && selectedVideo().number_owner ? `<button data-action="retitle" title="Same Tale, corrected title: rename this video to the row's title">Rename</button>
       <button data-action="renumber" title="The row now holds another idea: give this video a row with no video, or a new row at the end">Renumber</button>` : ''}
       <span class="flex-1"></span>
@@ -6971,7 +6838,7 @@ function renderPlayerCard() {
     ${state.playerHtml ? '' : '<h3>Player</h3>'}
     <div class="player-fs-wrap${state.playerHtml ? ' has-video' : ''}" id="player-fs-wrap" ${state.playerHtml ? 'tabindex="0" aria-label="Video player"' : ''}>
       ${topLine}
-      <div id="player">${state.playerHtml || '<div class="muted">select a video below to play</div>'}</div>
+      <div id="player">${state.playerHtml || '<div class="muted">No video to play</div>'}</div>
       ${bar}
       ${feedbackInline}
       ${feedbackBanner}
@@ -6981,50 +6848,7 @@ function renderPlayerCard() {
   pollFeedbackQueueOnce();
 }
 
-// Tabbed Active/Reviewed list in a fixed-height scroll region with a
-// filter box -- a straight stacked list of every render (a couple hundred
-// once a project's been going a while), each with its own Move/Delete
-// pair, made the whole page balloon and buried the controls that actually
-// mattered under noise. Each row is just a title now -- click it to select
-// (and play); Move/Delete (in the player card) act on whichever one is
-// currently selected, so they exist once instead of once per row.
-function renderListCard() {
-  const videos = state.videos || [];
-  const counts = { active: 0, reviewed: 0 };
-  for (const v of videos) counts[v.location]++;
-  const filterText = state.mediaFilter.trim().toLowerCase();
-  const list = videos.filter(v => v.location === state.mediaTab)
-    .filter(v => !filterText || v.title.toLowerCase().includes(filterText) ||
-                 String(v.number ?? '').includes(filterText));
-  const sel = state.selected;
-
-  // Folder/file names can contain apostrophes ("Loris's"), which
-  // encodeURIComponent does NOT escape -- embedding them straight into an
-  // inline onclick="...('...')" attribute string breaks out of the quotes
-  // and corrupts the handler. data-* attributes + one delegated listener
-  // (below) sidestep the whole quoting problem instead.
-  const item = v => `
-    <div class="video-item${sel && sel.folder === v.folder && sel.location === v.location ? ' selected' : ''}"
-         data-folder="${esc(v.folder)}" data-location="${v.location}" data-video="${esc(v.video_file || '')}">
-      <div class="video-title">${v.number != null ? '#' + v.number + ' ' : ''}${esc(v.title)}</div>
-      ${v.video_file ? '' : '<div class="muted">no video file</div>'}
-      ${v.number_owner ? `<div class="muted text-sm">#${v.number} is now ${esc(v.number_owner)}</div>` : ''}
-    </div>`;
-
-  const listCard = document.getElementById('sidebar-list-card');
-  if (!listCard) return;   // the new layout has no list: Tales is the list
-  listCard.innerHTML = `
-    <div class="row" id="media-tabs">
-      <button class="${state.mediaTab === 'active' ? 'active' : ''}" data-tab="active">Active (${counts.active || 0})</button>
-      <button class="${state.mediaTab === 'reviewed' ? 'active' : ''}" data-tab="reviewed">Reviewed (${counts.reviewed || 0})</button>
-    </div>
-    <input id="media-filter" placeholder="Filter by title or number" value="${esc(state.mediaFilter)}">
-    <div class="video-list">${list.length ? list.map(item).join('') : '<div class="muted">none</div>'}</div>
-    <div class="mt-5 row"><button data-action="check-list" title="Compare the tool's list of rendered videos with the videos really in Active and Reviewed, and fix what is out of step">Check video list</button></div>`;
-}
-
-// Help chat -- its own sidebar tab (see selectSidebarTab), not nested
-// under the video panel. The agent can read/discuss/draft everything in
+// Chat, in the side panel. The agent can read/discuss/draft everything in
 // the tool (spec content, Creative fields, golden rules, video list) and
 // can save reversible content edits (Creative fields, golden rules)
 // directly -- see chat_with_agent's CHAT_BASE_TOOLS in dream_step.py.
@@ -7050,7 +6874,7 @@ async function renderChatCard() {
     </div>
     <div id="chat-log" class="chat-log"></div>
     <div class="mt-4 items-start row">
-      <textarea id="chat-input" rows="2" placeholder="Ask about the tool, or ask it to draft fields for a number already loaded in the table..." class="flex-1" onkeydown="onChatInputKeydown(event)"></textarea>
+      <textarea id="chat-input" rows="2" placeholder="Ask about the tool, or for new text for the open video" class="flex-1" onkeydown="onChatInputKeydown(event)"></textarea>
       <button id="chat-send-btn" class="btn-primary" onclick="sendChatMessage()">Send</button>
     </div>`;
   renderChatLog();
@@ -7215,8 +7039,6 @@ function applyFieldToRow(tr, field, value) {
 }
 
 function onMediaClick(ev) {
-  const tabBtn = ev.target.closest('button[data-tab]');
-  if (tabBtn) { state.mediaTab = tabBtn.dataset.tab; renderListCard(); return; }
   const actionBtn = ev.target.closest('button[data-action]');
   if (actionBtn) {
     const action = actionBtn.dataset.action;
@@ -7226,7 +7048,6 @@ function onMediaClick(ev) {
     else if (action === 'remove-local') removeLocalVideo(selectedVideo().number);
     else if (action === 'renumber') renumberVideo(state.selected.folder, state.selected.location);
     else if (action === 'retitle') retitleVideo(state.selected.folder, state.selected.location);
-    else if (action === 'check-list') checkVideoList();
     else if (action === 'reserve-current') playVideo(state.selected.folder, state.selected.location, state.selected.video_file);
     else if (action === 'reserve-play') playVideo(state.selected.folder, state.selected.location, state.selected.video_file, actionBtn.dataset.id);
     else if (action === 'reserve-restore') restoreReserve(actionBtn.dataset.id);
@@ -7251,24 +7072,13 @@ function onMediaClick(ev) {
     else if (action === 'fs-next') playAdjacentVideo(1);
     return;
   }
-  if (ev.target.closest('#player video')) { onPlayerVideoClick(); return; }
-  const row = ev.target.closest('.video-item');
-  if (!row) return;
-  const folder = row.dataset.folder, location = row.dataset.location, video = row.dataset.video;
-  state.selected = { folder, location, video_file: video };
-  renderListCard(); // just to move the "selected" highlight -- player card handled below
-  if (video) playVideo(folder, location, video);
-  else { state.playerHtml = null; state.reservePlaying = null; renderPlayerCard(); }
-  // The player is above the list on a phone, so it can be off screen.
-  if (phoneLayout.matches) window.scrollTo(0, 0);
+  if (ev.target.closest('#player video')) onPlayerVideoClick();
 }
-// The player sits in the side panel (classic layout) or on a Tale's page.
+// Only the player on a video's page.
 const onTaleVideo = handler => ev => { if (ev.target.closest && ev.target.closest('#tale-page .tp-video')) handler(ev); };
-sidebar.addEventListener('click', onMediaClick);
 app.addEventListener('click', onTaleVideo(onMediaClick));
 for (const [type, handler] of [['keydown', onPlayerKeydown], ['pointerdown', onPlayerPointerDown], ['pointerup', onPlayerPointerUp],
                                 ['pointermove', (ev) => { if (ev.pointerType === 'mouse' && ev.target.closest('#player-fs-wrap.is-full, #player-fs-wrap:fullscreen')) pokePlayer(); }]]) {
-  sidebar.addEventListener(type, handler);
   app.addEventListener(type, onTaleVideo(handler));
 }
 
@@ -7280,15 +7090,7 @@ function onMediaInput(ev) {
     syncPlayerBar(); pokePlayer();
     return;
   }
-  if (ev.target.id !== 'media-filter') return;
-  state.mediaFilter = ev.target.value;
-  const pos = ev.target.selectionStart;
-  renderListCard();
-  const filterInput = document.getElementById('media-filter');
-  filterInput.focus();
-  filterInput.selectionStart = filterInput.selectionEnd = pos;
 }
-sidebar.addEventListener('input', onMediaInput);
 app.addEventListener('input', onTaleVideo(onMediaInput));
 
 // reserveId: play a video kept in this one's reserve instead.
@@ -7344,7 +7146,7 @@ const scriptBackText = back => `Approved. This ${videoLabel()} had ${back.includ
 async function approveInFull() {
   const sel = state.selected;
   if (!sel || sel.location !== 'active') return;
-  const list = filteredVideoList();
+  const list = videosBeside(sel);
   const idx = list.findIndex(v => v.folder === sel.folder && v.location === sel.location);
   const next = list[idx + 1] || list[idx - 1] || null;
   try {
@@ -7356,7 +7158,6 @@ async function approveInFull() {
   refreshStatusCounts();
   if (next && next.video_file) {
     state.selected = { folder: next.folder, location: next.location, video_file: next.video_file };
-    renderListCard();
     playVideo(next.folder, next.location, next.video_file);
   } else {
     exitPlayerFull();
@@ -7379,17 +7180,12 @@ function selectedVideo() {
 // suggested number is the first one after it with no video, which is
 // what fills a gap in the publishing order; the server re-checks every
 // rule (no video there, never uploaded) and keeps the script it replaces.
-// The page-foot counts after a change to the video list. Only those two
-// lines, not renderMenu: that rebuilds the whole page and would throw
-// away unsaved edits in the Manage table.
+// What status counts, after a change to the video list. The page itself is
+// left alone: drawing it again would throw away unsaved edits.
 async function refreshStatusCounts() {
   try {
-    const s = state.status = await api('GET', `/api/status?project=${encodeURIComponent(state.project)}`);
-    const counts = document.getElementById('status-counts');
-    if (counts) counts.textContent = `specs: ${fmtRanges(s.specced)} | rendered: ${fmtRanges(s.rendered)} | uploaded: ${fmtRanges(s.uploaded)}`;
-    const list = document.getElementById('concept-list-stats');
-    if (list) list.textContent = `${s.concept_list_path} (${s.concept_list_total} entries, ${s.concept_list_remaining} remaining)`;
-  } catch (e) { /* the next full render shows them */ }
+    state.status = await api('GET', `/api/status?project=${encodeURIComponent(state.project)}`);
+  } catch (e) { /* the next one brings them */ }
 }
 
 // Renumber: the user picks where the video goes -- a row with no video,
@@ -7474,7 +7270,6 @@ async function reloadVideos() {
   const data = await api('GET', `/api/videos?project=${encodeURIComponent(state.project)}`);
   state.videos = data.videos;
   state.reserveLimit = data.reserve_limit;
-  if (document.getElementById('sidebar-list-card')) renderListCard();
 }
 
 async function restoreReserve(id) {
@@ -7482,8 +7277,8 @@ async function restoreReserve(id) {
   const take = v && v.reserve.find(r => r.id === id);
   if (!take) return;
   const back = take.has_pictures
-    ? 'Its script, pictures, weights and seeds go back into Manage with it, so the next render carries on from this one.'
-    : 'It was rendered before the tool kept pictures and weights with a video, so only its script and seeds go back into Manage with it. The pictures there stay as they are now.';
+    ? 'Its script, pictures, weights and seeds come back with it, so the next render carries on from this one.'
+    : 'It was rendered before the tool kept pictures and weights with a video, so only its script and seeds come back with it. The pictures stay as they are now.';
   if (!await confirmModal(`Restore the video of #${v.number} rendered ${fmtWhen(take.rendered_at)}?\n\n` +
       `It becomes the current video. ${back}\n\nThe current video takes its place in the reserve, so you can ` +
       `switch back. Title, description and tags stay as they are.`, 'Restore')) return;
@@ -7499,11 +7294,11 @@ async function showRestoredVideo(number) {
   await reloadVideos();
   const now = selectedVideo();
   if (now) { state.selected.video_file = now.video_file; playVideo(now.folder, now.location, now.video_file); }
-  // Manage still shows the script and pictures of the video just replaced.
+  // The editor still shows the script and pictures of the video just replaced.
   if ((state.manageRows || []).some(r => r.number === number) && document.getElementById('manage-table-wrap')) {
     if (manageEditedNumbers().length) {
-      await noticeModal(`Restored. Manage still shows #${number}'s previous script, because you have unsaved ` +
-        `edits there. Save or drop them, then load the rows again before you render.`);
+      await noticeModal(`Restored. The page still shows #${number}'s previous script, because it has edits not saved. ` +
+        `Save or revert them, then open the video again before you render.`);
     } else await loadManageTable();
   }
 }
@@ -7533,37 +7328,6 @@ async function retitleVideo(folder, location) {
     state.selected = { folder: r.folder, location: r.location, video_file: `${r.folder}.mp4` };
     state.playerHtml = null;
     renderSidebar();
-  } catch (e) { alert(e.message); }
-}
-
-// Check video list (dream_step.check_video_list / sync_video_list): the
-// list of rendered videos that status, Manage and upload read can drift
-// from the folders on disk. Fixes only what is safe (lines with no video,
-// videos with no line) and only on confirm; the rest names the Videos
-// action that settles it.
-async function checkVideoList() {
-  let r;
-  try { r = await api('GET', `/api/videos/check?project=${encodeURIComponent(state.project)}`); }
-  catch (e) { alert(e.message); return; }
-  const out = [];
-  if (r.listed_no_video.length)
-    out.push(`- Listed as rendered, but no video: #${fmtRanges(r.listed_no_video.map(x => x.number))}. Fix: remove these lines.`);
-  if (r.video_no_line.length)
-    out.push(`- Videos with no line in the list: ${r.video_no_line.map(x => x.folder).join(', ')}. Fix: add their lines.`);
-  const later = [];
-  r.number_taken.forEach(x => later.push(`- ${x.folder} (${x.location === 'active' ? 'Active' : 'Reviewed'}): #${x.number}'s row is now ${x.owner}. Open #${x.number}'s page to Rename or Renumber it.`));
-  r.same_name_twice.forEach(x => later.push(`- ${x.folder} is in both Active and Reviewed. Delete the one you don't want.`));
-  r.uploaded_no_video.forEach(x => later.push(`- #${x.number} ${x.title} is on YouTube but its video file is gone. Its line stays: it holds the YouTube link.`));
-  if (!out.length && !later.length) { await noticeModal('The video list matches the videos in Active and Reviewed.'); return; }
-  const text = (out.length ? `Out of step, and safe to fix:\n${out.join('\n')}\n\nA copy of the old list is kept. Nothing on YouTube changes.` : 'Nothing here can be fixed automatically.') +
-    (later.length ? `\n\nNeeds your choice:\n${later.join('\n')}` : '');
-  if (!r.fixable) { await noticeModal(text); return; }
-  if (!await confirmModal(text, `Fix ${r.fixable} line${r.fixable === 1 ? '' : 's'}`)) return;
-  try {
-    const done = await api('POST', '/api/videos/sync', { project: state.project });
-    await noticeModal(`Fixed ${done.changed} line${done.changed === 1 ? '' : 's'}.` + (done.kept ? ` The old list is kept as _data/replaced/${done.kept}.` : ''));
-    renderSidebar();
-    await refreshStatusCounts();
   } catch (e) { alert(e.message); }
 }
 
@@ -7601,7 +7365,7 @@ async function deleteVideo(folder, location) {
     return;
   }
   const label = v && v.number != null ? `#${v.number} "${folder}"` : `"${folder}"`;
-  const where = location === 'active' ? 'Active' : 'Reviewed';
+  const where = location === 'active' ? 'the ones to watch' : 'the approved ones';
   const hasVideo = v && v.video_file ? `its video file (${v.video_file})` : 'no video file';
   if (!await confirmModal(`Permanently delete ${label} from ${where}?\n\nThis removes the whole folder -- ${hasVideo}, its .txt sidecar, and any reference images inside it. This cannot be undone.`)) return;
   try { await deleteWholeVideo(folder, location); } catch (e) { alert(e.message); }
@@ -7829,7 +7593,7 @@ async function pollFeedbackQueueOnce() {
       if (selVid && selVid.number === status.last_result.number && selVid.video_file) {
         playVideo(selVid.folder, selVid.location, selVid.video_file);
       }
-      renderListCard();
+      renderTalesList();
     } catch (e) { /* best-effort refresh */ }
   }
   if (!status.current && !status.queue_length && feedbackPollTimer) {
@@ -7844,43 +7608,19 @@ async function pollFeedbackQueueOnce() {
   }
 }
 
-const VIEWS = [
-  { key: 'creative', label: 'Creative', always: true, title: 'Creative', body: () => creativeEditorForm() },
-  { key: 'manage', label: 'Manage', always: true, title: 'Manage', body: () => manageForm() },
-  { key: 'upload', label: 'Upload', when: s => s.rendered_not_uploaded.length || s.upload_template_error || state.channelAsked === state.project, title: 'Upload to YouTube', body: () => uploadForm() },
-  // Gated on youtube_authorized (a real OAuth token existing -- see
-  // h_status), NOT on this project's own upload history. The tab queries
-  // YouTube directly (fetch_channel_analytics pulls the whole channel's
-  // own uploads playlist, not local index.json records) once Refresh is
-  // clicked, so this works even on a fresh install/new machine with zero
-  // local render history, as long as SOME working YouTube session exists.
-  // Gating on s.uploaded.length instead would make the tab vanish
-  // whenever local project data is lost, even though the real
-  // channel/videos still exist on YouTube.
-  { key: 'analytics', label: 'Analytics', when: s => s.youtube_authorized, title: 'YouTube Analytics', body: () => analyticsForm() },
-];
-// Help is NOT a VIEWS entry -- it's reachable only via the header's "Help"
-// button (top-right, always visible), not a breadcrumb crumb. openHelp()
-// below still fills the main content area rather than opening a new tab,
-// by swapping just the .card body directly instead of going through
-// renderMenu/VIEWS -- so the breadcrumb keeps showing whatever it already
-// showed (Manage/Upload), with no "Help" crumb added to it.
+// The places drawn by renderMenu as one form each. The video list, Ideas and
+// Help draw themselves.
+const VIEWS = {
+  creative: { title: 'Creative', body: () => creativeEditorForm() },
+  upload: { title: 'Publish', body: () => uploadForm() },
+  analytics: { title: 'Numbers', body: () => analyticsForm() },
+};
 
-// Header "Help" button: fills the main content area (breadcrumb and
-// app-header's Settings/Theme buttons stay untouched, since only the
-// .card body is replaced) -- falls back to a new tab if no project is
-// loaded yet (no #app card exists to fill in that state).
+// Help, at a part of it. With no project open there is no page to show it in,
+// so it opens in a tab of its own.
 function openHelp(part) {
   state.helpPart = typeof part === 'string' ? part : '';
-  if (state.project && !isClassicLayout()) { goToPlace('help'); return; }
-  const src = helpSrc();
-  const card = document.querySelector('#app .card');
-  if (!card) {
-    window.open(src, '_blank');
-    return;
-  }
-  card.innerHTML = `<h3>Help</h3>
-    <iframe src="${src}" style="width:100%; height:78vh; border:none; border-radius:var(--radius-sm); background:var(--bg)"></iframe>`;
+  if (state.project) goToPlace('help'); else window.open(helpSrc(), '_blank');
 }
 // /help, at the part asked for once (a Settings row's Help link), then plain.
 function helpSrc() {
@@ -7889,103 +7629,29 @@ function helpSrc() {
   return part ? `/help#${encodeURIComponent(part)}` : '/help';
 }
 
+// The places: the video list opens first, on what needs you and then the
+// plan; a video's page holds everything about it.
+const NEW_PLACES = new Set(['tales', 'ideas', 'analytics', 'upload', 'creative', 'help']);
 function renderMenu(activeKey) {
-  const s = state.status;
-  if (!isClassicLayout()) {
-    document.body.classList.add('new-shell');
-    if (!activeKey || !NEW_PLACES.has(activeKey)) activeKey = 'tales';
-    state.view = activeKey;
-    renderMainNav();
-    if (activeKey === 'tales') { renderTalesView(); return; }
-    if (activeKey === 'ideas') { renderIdeasView(); return; }
-    if (activeKey === 'help') {
-      app.innerHTML = `<div class="card place-card"><h2 class="place-title">Help</h2>
-        <iframe src="${helpSrc()}" title="Help" style="width:100%; height:78vh; border:none; border-radius:var(--radius-sm); background:var(--bg)"></iframe></div>`;
-      return;
-    }
-    const view = VIEWS.find(v => v.key === activeKey);
-    const title = { analytics: 'Numbers', upload: 'Publish', creative: 'Creative' }[activeKey];
-    const scrollY = window.scrollY;
-    // Creative's and Publish's sections are cards of their own, on the page.
-    app.innerHTML = `<div class="card place-card${activeKey === 'creative' || activeKey === 'upload' ? ' place-bare' : ''}"><h2 class="place-title">${title}</h2>${view.body(s)}</div><div id="results"></div>`;
-    window.scrollTo(0, scrollY);
-    if (activeKey === 'upload') loadUploadTab(scrollY);
-    if (activeKey === 'creative') loadCreativeEditor();
-    if (activeKey === 'analytics') loadAnalyticsTab();
+  document.body.classList.add('new-shell');   // a project is open (app.css)
+  if (!NEW_PLACES.has(activeKey)) activeKey = 'tales';
+  state.view = activeKey;
+  renderMainNav();
+  if (activeKey === 'tales') { renderTalesView(); return; }
+  if (activeKey === 'ideas') { renderIdeasView(); return; }
+  if (activeKey === 'help') {
+    app.innerHTML = `<div class="card place-card"><h2 class="place-title">Help</h2>
+      <iframe src="${helpSrc()}" title="Help" style="width:100%; height:78vh; border:none; border-radius:var(--radius-sm); background:var(--bg)"></iframe></div>`;
     return;
   }
-  document.body.classList.remove('new-shell', 'chat-open');
-  renderMainNav();
-  const visible = VIEWS.filter(v => v.always || v.when(s));
-  // Manage is the default landing tab regardless of VIEWS' display
-  // order (Creative is listed first for the breadcrumb, but that's a
-  // display-order choice, not a "land here first" one).
-  if (!activeKey || !visible.some(v => v.key === activeKey)) {
-    activeKey = visible.some(v => v.key === 'manage') ? 'manage' : visible[0].key;
-  }
-  const active = visible.find(v => v.key === activeKey);
-  state.view = activeKey;
-  const crumbLink = v => `<a class="${v.key === activeKey ? 'active' : ''}" onclick="renderMenu('${v.key}')">${v.label}${v.key === 'upload' && s.upload_template_error ? ' &#9888;' : ''}</a>`;
-
-  const crumbs = [
-    `<a onclick="goToProjectList()">Projects</a>`,
-    `<span class="crumb-current">${esc(state.project)}</span>`,
-    ...visible.map(crumbLink),
-    `<a class="crumb-layout" onclick="setLayout('new')" title="Tales, one page per Tale">New layout</a>`,
-  ];
-  // renderMenu replaces the ENTIRE #app innerHTML -- called after every
-  // upload/render/save action to refresh state.status into the summary
-  // line, not just on tab switches. Wholesale-replacing the DOM this way
-  // momentarily shrinks the page's scroll height (old content gone,
-  // new content not laid out yet), and the browser clamps the current
-  // scroll position down to fit -- same root cause, same fix, as
-  // loadManageTable's identical scrollY capture/restore around its own
-  // innerHTML replace. Without this, e.g. finishing an upload job while
-  // scrolled down mid-page snapped the view back to the very top.
+  const view = VIEWS[activeKey];
   const scrollY = window.scrollY;
-  app.innerHTML = `
-    <nav class="breadcrumb" id="nav">${crumbs.join('<span class="crumb-sep">/</span>')}</nav>
-    <div class="card"><h3>${active.title}</h3>${active.body(s)}</div>
-    <div id="results"></div>
-    <div class="muted" style="margin-top:1.5em">
-      <span id="status-counts">specs: ${fmtRanges(s.specced)} | rendered: ${fmtRanges(s.rendered)} | uploaded: ${fmtRanges(s.uploaded)}</span><br>
-      master list: <span id="concept-list-stats">${s.concept_list_path} (${s.concept_list_total} entries, ${s.concept_list_remaining} remaining)</span>
-      <button type="button" style="font-size:0.75em;padding:0.15rem 0.5rem;margin-left:0.4rem" onclick="openConceptListModal()">Manage</button>
-    </div>`;
+  // Creative's and Publish's sections are cards of their own, on the page.
+  app.innerHTML = `<div class="card place-card${activeKey === 'analytics' ? '' : ' place-bare'}"><h2 class="place-title">${view.title}</h2>${view.body()}</div><div id="results"></div>`;
   window.scrollTo(0, scrollY);
-  // Passing scrollY through here matters -- these loaders fill their
-  // real content in ASYNCHRONOUSLY, after the restore just above already
-  // ran against the still-short placeholder. Without threading the
-  // ORIGINAL value through, each loader's own "restore after real
-  // content lands" would capture window.scrollY fresh at that point --
-  // but by then it's already been clamped down by the restore above, so
-  // it would just be preserving the wrong (already-corrupted) position
-  // instead of the one from before any of this started.
   if (activeKey === 'upload') loadUploadTab(scrollY);
-  if (activeKey === 'manage' && localStorage.getItem(manageNumbersKey())) loadManageTable(scrollY);
   if (activeKey === 'creative') loadCreativeEditor();
   if (activeKey === 'analytics') loadAnalyticsTab();
-}
-
-// ---- The Tales layout (v1.6.0) ----------------------------------------
-// Manage showed every field of every loaded Tale at once (673 controls for
-// 15 Tales) and the side panel held the videos, so one Tale's script,
-// pictures and video were in three places. The new layout has four places
-// (Tales, Numbers, Publish, Chat) and More. Tales opens on what needs you,
-// then the plan; a Tale's page holds everything about it. Manage and the
-// side panel are still there as the classic layout (More > Classic
-// layout), kept until the new one has proved itself.
-const NEW_PLACES = new Set(['tales', 'ideas', 'analytics', 'upload', 'creative', 'help']);
-function isClassicLayout() { return localStorage.getItem('layout') === 'classic'; }
-function inNewShell() { return document.body.classList.contains('new-shell'); }
-function setLayout(mode) {
-  if (mode === 'classic') localStorage.setItem('layout', 'classic'); else localStorage.removeItem('layout');
-  closeMoreMenu();
-  document.body.classList.remove('chat-open');
-  setPhonePane('app');
-  renderMenu();
-  renderSidebar();
-  window.scrollTo(0, 0);
 }
 
 const NAV_ICON = {
@@ -8002,7 +7668,7 @@ const navSvg = key => `<svg width="22" height="22" viewBox="0 0 24 24" fill="non
 // buttons, placed by app.css.
 function renderMainNav() {
   const nav = document.getElementById('main-nav');
-  if (!state.project || isClassicLayout()) { nav.innerHTML = ''; return; }
+  if (!state.project) { nav.innerHTML = ''; return; }
   const chatOpen = document.body.classList.contains('chat-open');
   const onPhone = phoneLayout.matches;
   const chatShown = chatOpen && (!onPhone || document.body.dataset.pane === 'panel');
@@ -8133,8 +7799,7 @@ function toggleMoreMenu(btn) {
     ${item('settings', 'Settings', 'Connections, AI, videos, colour')}
     ${item('help', 'Help')}
     <hr>
-    ${item('projects', 'Switch project', esc(state.project))}
-    ${item('classic', 'Classic layout', 'Manage and the side panel, as before')}`;
+    ${item('projects', 'Switch project', esc(state.project))}`;
   document.body.appendChild(menu);
   btn.setAttribute('aria-expanded', 'true');
   if (!phoneLayout.matches) {
@@ -8168,7 +7833,6 @@ document.addEventListener('click', async (ev) => {
   }
   if (action === 'chat') { toggleChat(); return; }
   if (action === 'settings') { openSettings(); return; }
-  if (action === 'classic') { setLayout('classic'); return; }
   if (!await leaveTaleOk()) return;
   if (action === 'manage-projects') { document.body.classList.remove('chat-open'); goToProjectList(); return; }
   goToPlace(action);
@@ -8905,7 +8569,7 @@ function taleHeadHtml(row) {
   // The one thing to do next, at the top. Script and render use the
   // editor's own button (it knows what is missing and asks first).
   const main = {
-    watch: '<button type="button" class="btn-primary" data-tp="approve" title="Moves the video to Reviewed. Nothing is uploaded.">Approve video</button>',
+    watch: '<button type="button" class="btn-primary" data-tp="approve" title="Moves the video to Publish. Nothing is uploaded.">Approve video</button>',
     ready: '<button type="button" class="btn-primary" data-tp="publish">Go to Publish</button>',
     empty: '',   // the idea form below is the next step: nothing to write from yet
     published: row.youtube_id ? `<a class="tp-link-btn" href="https://youtu.be/${esc(row.youtube_id)}" target="_blank" rel="noopener">Open on YouTube</a>` : '',
@@ -9087,7 +8751,6 @@ async function openRenderReview(numbers, write = false) {
     </div></header>
     <p class="tp-fold-note muted">${write ? 'Once the scripts are written, read them here, then render.' : `Read each script before rendering. Untick one to leave it out. Edits are saved when you render.`}</p>
     <div id="manage-table-wrap"></div>`;
-  rows.forEach(r => manageOpenRows.add(r.number));
   state.manageRows = rows;
   renderManageTable();
   resumeActiveVideoGenJob();
@@ -9130,7 +8793,6 @@ function renderTalePage(row) {
     </div>`;
   // The editor is Manage's own row, so saving, pictures and rendering work
   // exactly as they do there; app.css lays it out as a form.
-  manageOpenRows.add(n);
   state.manageRows = [row];
   renderManageTable();
   resumeActiveVideoGenJob();
@@ -9195,8 +8857,7 @@ function refreshTaleVideo(row) {
   showTaleVideo();
 }
 
-// The Tale's video in the player (Manage's side panel player, moved here).
-// Prev/Next in full screen step through the same list as the panel did.
+// The video in the player.
 function showTaleVideo() {
   const t = state.tales;
   if (!t || !t.open) return;
@@ -9204,15 +8865,13 @@ function showTaleVideo() {
   if (!document.getElementById('sidebar-player-card')) return;
   const v = taleVideo(t.open);
   if (!v) return;
-  state.mediaTab = v.location;
-  state.mediaFilter = '';
   state.selected = { folder: v.folder, location: v.location, video_file: v.video_file };
   if (v.video_file) playVideo(v.folder, v.location, v.video_file, null, false);
   else { state.playerHtml = null; renderPlayerCard(); }
 }
 
 // After a move, delete, restore or render: the list's stages and the open
-// Tale catch up. Called by renderSidebar in the new layout.
+// Tale catch up. Called by renderSidebar.
 async function refreshTales() {
   if (state.view !== 'tales' || !state.tales || !document.getElementById('tales')) return;
   const wrap = document.getElementById('player-fs-wrap');
@@ -9251,7 +8910,7 @@ const videoKey = v => v ? `${v.location}/${v.video_file}/${v.rendered_at}` : '';
 let catchingUp = false;
 async function catchUp() {
   const t = state.tales, project = state.project;
-  if (catchingUp || document.hidden || !t || !t.rows || state.view !== 'tales' || !inNewShell()) return;
+  if (catchingUp || document.hidden || !t || !t.rows || state.view !== 'tales') return;
   catchingUp = true;
   try {
     const keys = vids => new Map((vids || []).filter(v => v.video_file).map(v => [`${v.location}/${v.folder}`, [v.number, videoKey(v)]]));
@@ -9293,7 +8952,7 @@ function followPlayerToTale() {
   const row = state.tales.rows.find(r => r.number === state.tales.open);
   if (row) refreshTaleHead(row);
 }
-document.addEventListener('fullscreenchange', () => { if (!document.fullscreenElement && inNewShell()) setTimeout(followPlayerToTale, 300); });
+document.addEventListener('fullscreenchange', () => { if (!document.fullscreenElement) setTimeout(followPlayerToTale, 300); });
 
 function uploadForm() {
   return `<div id="upload-tab-content"><div class="muted">loading upload template...</div></div>`;
@@ -10263,26 +9922,6 @@ function workflowToType(workflow) {
   return { fp8_t2v: 't2v', i2v: 'i2v', fml2v: 'fml' }[workflow] || 't2v';
 }
 
-// "Need new ideas?": under Manage in the classic layout, under the plan in
-// Tales.
-function ideasCardHtml() {
-  return `
-    <div class="card">
-      <h4>Need new ideas?</h4>
-      <p class="mt-0 muted">
-        Searches the web for what works in this genre and writes ideas in this project's style.
-        They fill empty slots first, then go at the end of the plan. Takes a minute or two.
-      </p>
-      ${ideasAskHtml()}
-      <label class="w-auto gap-4 mt-4 row" title="Uses the titles and tags of this channel's best videos to guide the ideas. Needs Numbers refreshed once.">
-        <input type="checkbox" id="concepts-use-trends" class="w-auto" onchange="onConceptsTrendToggle(this)">
-        Use performance trends (optional)
-      </label>
-      <div id="concepts-trend-panel"></div>
-      <div id="concepts-result"></div>
-    </div>`;
-}
-
 // How many, the button, and where the answer goes.
 function ideasAskHtml() {
   // Empty slots first: coming from "1 empty slot", 1 is the number wanted.
@@ -10840,19 +10479,6 @@ app.addEventListener('click', async (ev) => {
   if (use) await reloadTaleRow(row.number); else drawRewrite();
 });
 
-function manageNumbersKey() { return `manageNumbers:${state.project}`; }
-
-function manageForm() {
-  const savedNumbers = localStorage.getItem(manageNumbersKey()) || '';
-  return `
-    <div class="row">
-      <label class="flex-1">Number(s) <span class="mf-help" title="'all' loads every row with a spec EXCEPT ones already moved to Reviewed -- those are done, and reloading them just brings back an old spec with nothing left to act on. A specific number or range (e.g. 83 or 1-5) always loads exactly what you typed, reviewed or not.">?</span> <input id="manage-numbers" placeholder="e.g. 83 or 1-5 or all" value="${esc(savedNumbers)}" onkeydown="if (event.key === 'Enter') loadManageTable()"></label>
-      <button onclick="loadManageTable()" class="mt-9">Load</button>
-    </div>
-    <div id="manage-table-wrap"></div>
-    ${ideasCardHtml()}`;
-}
-
 // Lazy -- only hits the network the first time the checkbox is actually
 // ticked, not on every Manage tab render, since most idea-generation
 // requests won't use trend mode.
@@ -10866,12 +10492,12 @@ async function onConceptsTrendToggle(cb) {
     const data = await api('GET', `/api/concepts/trend-availability?project=${encodeURIComponent(state.project)}`);
     _conceptsTrendChecked = true;
     if (!data.current_has_data && !data.other_projects_with_data.length) {
-      panel.innerHTML = '<p class="muted">No performance data available yet for this or any other project -- refresh a project\'s Analytics tab first.</p>';
+      panel.innerHTML = '<p class="muted">No numbers yet for this or any other project. Open Numbers and click Refresh first.</p>';
       cb.checked = false;
       return;
     }
     const currentNote = data.current_has_data ? '' :
-      '<p class="muted">This project has no analytics data of its own yet -- only the other project(s) selected below will be used.</p>';
+      '<p class="muted">This project has no numbers of its own yet. Only the other projects ticked below are used.</p>';
     // <details>/<summary> (same collapsed-by-default pattern manageSlotHtml
     // already uses for "Edit prompt") instead of a <select multiple> --
     // that stays permanently open showing several rows, which gets
@@ -10941,21 +10567,14 @@ async function reloadTalesRows() {
   loadOlderTales();
 }
 
-// Remembers the last-loaded range (per project) and the table/single view
-// choice in localStorage -- so switching tabs, reloading the page, or
-// restarting the server doesn't drop back to an empty Manage tab every
-// time, same as the last-selected-project persistence.
+// The open video's editor again (or the review page's several), from what is
+// saved.
 async function loadManageTable({ quiet = false } = {}) {
-  // On a Tale's page there is no numbers box: the editor holds that Tale.
-  const numbersInput = document.getElementById('manage-numbers');
-  const taleMode = !numbersInput && state.view === 'tales' && !!(state.tales && state.tales.open);
-  // The review page holds several Tales: reload all of them, not "review".
-  const reviewing = taleMode && state.tales.open === 'review';
-  const numbersStr = numbersInput ? numbersInput.value
-    : reviewing ? (state.tales.reviewNumbers || []).join(',') : taleMode ? String(state.tales.open) : '';
-  if (numbersInput) localStorage.setItem(manageNumbersKey(), numbersStr);
   const wrap = document.getElementById('manage-table-wrap');
-  if (!numbersStr.trim()) { wrap.innerHTML = ''; return; }
+  if (!wrap || state.view !== 'tales' || !state.tales || !state.tales.open) return;
+  // The review page holds several Tales: reload all of them, not "review".
+  const reviewing = state.tales.open === 'review';
+  const numbersStr = reviewing ? (state.tales.reviewNumbers || []).join(',') : String(state.tales.open);
   // The "loading..." placeholder below collapses this (often very tall)
   // table down to one line WHILE the fetch is in flight -- the page's
   // total scroll height shrinks along with it, and the browser clamps
@@ -10981,14 +10600,13 @@ async function loadManageTable({ quiet = false } = {}) {
     }
     const data = takeWorkflows(await api('GET', `/api/manage-rows?project=${encodeURIComponent(state.project)}&numbers=${encodeURIComponent(numbersStr)}`));
     state.manageRows = data.rows;
-    if (taleMode) for (const row of data.rows) {
+    for (const row of data.rows) {
       const i = state.tales.rows.findIndex(r => r.number === row.number);
       if (i !== -1) state.tales.rows[i] = row;
-      manageOpenRows.add(row.number);
     }
     renderManageTable();
     resumeActiveVideoGenJob();
-    if (taleMode && data.rows[0]) { if (!reviewing) refreshTaleHead(data.rows[0]); renderTalesList(); }
+    if (data.rows[0]) { if (!reviewing) refreshTaleHead(data.rows[0]); renderTalesList(); }
     window.scrollTo(0, scrollY);
   } catch (e) { wrap.innerHTML = `<pre>ERROR: ${e.message}</pre>`; }
 }
@@ -11029,15 +10647,6 @@ async function resumeActiveVideoGenJob() {
   pollManageJobs(videoGenJobs.map(j => j.job_id), btn, btn ? 'Render video' : null);
 }
 
-// Multiline fields (premise/positive_prompt/negative_prompt/description)
-// render as a single-line, ellipsis-truncated preview by default -- click
-// to expand into a resizable textarea, click away (blur) to collapse back.
-// Keeps every row a uniform height so the table reads like a spreadsheet
-// instead of a stack of unevenly-sized text boxes; only the ONE cell being
-// edited grows, and expand/collapse only ever touches that single <td> so
-// in-progress edits elsewhere on the table are never disturbed.
-const MANAGE_MULTILINE_FIELDS = ['premise', 'positive_prompt', 'negative_prompt', 'description'];
-
 // The Tale page's field help: one line on what the field is for.
 const TALE_FIELD_HELP = {
   title: 'The title on YouTube.',
@@ -11050,7 +10659,7 @@ const TALE_FIELD_HELP = {
   workflow: 'Text to video, or key frames that visually guide the video.',
 };
 function taleFieldHelpHtml(field) {
-  return state.view === 'tales' && inNewShell() && TALE_FIELD_HELP[field]
+  return state.view === 'tales' && TALE_FIELD_HELP[field]
     ? `<span class="mf-help tp-field-help" title="${esc(TALE_FIELD_HELP[field])}">?</span>` : '';
 }
 
@@ -11061,7 +10670,7 @@ function manageCellHtml(field, value) {
 function manageCellPreviewHtml(value, field) {
   const v = value || '';
   const hasContent = !!v.trim();
-  const full = state.view === 'tales' && inNewShell();
+  const full = state.view === 'tales';
   // A video's script reads as its parts, not one block of text.
   // Only the reading view changes: a tap still edits the plain text.
   const parsed = full && field === 'positive_prompt' && hasContent ? scriptPartsHtml(v) : '';
@@ -11579,85 +11188,14 @@ function setCellValue(tr, field, value) {
   td.innerHTML = manageCellPreviewHtml(value || '', field);
 }
 
-function setTagsValue(tr, field, valueCsv) {
-  const pills = tr.querySelector(`.mf-tags-pills[data-field="${field}"]`);
-  const td = pills && pills.closest('td');
-  if (!td) return;
-  const placeholder = pills.querySelector('.mf-tags-input')?.placeholder || 'add...';
-  td.outerHTML = manageTagsCellHtml(field, valueCsv, placeholder);
-}
-
-function setSlotPromptValue(tr, field, value) {
-  const ta = [...tr.querySelectorAll('.mf-slot-prompt')].find(el => el.dataset.field === field);
-  if (!ta) return;
-  ta.value = value || '';
-  // The textarea is collapsed behind a <details>/"Edit prompt" toggle
-  // when an image already exists for this slot (see manageSlotHtml) --
-  // auto-open it here so freshly K-generated text is actually visible
-  // instead of silently landing somewhere collapsed.
-  const details = ta.closest('details');
-  if (details) details.open = true;
-}
-
-// Filters live INSIDE each header cell (Excel-style), not in a separate
-// row below -- one sticky header row instead of two, and the header cells
-// (which had empty space under the label anyway once every column got a
-// fixed width) now actually use that space. The primary button (Auto-
-// generate missing content/Render video) acts on rows that are BOTH
-// selected (checkbox column) AND currently visible under any active
-// filter -- see manageSelectedRows's own comment on why filtered-out
-// rows are excluded even if their checkbox is still checked.
+// The editor: one row per video, laid out as a form by app.css. The buttons
+// act on the ticked ones (one video's page has only its own, always ticked).
 function renderManageTable() {
   const wrap = document.getElementById('manage-table-wrap');
   if (!state.manageRows || !state.manageRows.length) { wrap.innerHTML = '<div class="muted">no rows</div>'; return; }
 
-  // Every header cell fills the same vertical space -- a real filter
-  // where one makes sense, otherwise a placeholder line (.mf-th-filler)
-  // instead of leaving it visibly empty under the label.
-  const th = (label, hint, filterHtml) => `
-    <th title="${esc(hint)}">
-      <div class="mf-th-label">${label} <span class="mf-help" title="${esc(hint)}">?</span></div>
-      ${filterHtml || '<div class="mf-th-filler"></div>'}
-    </th>`;
-  const textFilter = (col, placeholder) => `<input class="mf-filter" data-col="${col}" placeholder="${esc(placeholder || 'filter...')}">`;
-  const typeFilter = `<select class="mf-filter" data-col="type">
-    <option value="">any</option>${wfOptionsHtml(workflowList().map(w => ({ ...w, offered: true })), '')}
-  </select>`;
   wrap.innerHTML = `
     <div class="manage-table-scroll"><table class="manage-table">
-      <colgroup>
-        <col class="mf-col-select"><col class="mf-col-num"><col class="mf-col-wide"><col class="mf-col-wide"><col class="mf-col-wide">
-        <col class="mf-col-wide"><col class="mf-col-wide"><col class="mf-col-wide"><col class="mf-col-type">
-        <col class="mf-col-wide"><col class="mf-col-images">
-      </colgroup>
-      <thead>
-        <tr>
-          <th title="Select which rows Auto-generate missing content / Render video act on.">
-            <input type="checkbox" id="manage-select-all" ${manageAnyDeselected() ? '' : 'checked'}
-                   onchange="toggleManageSelectAll(this.checked)">
-          </th>
-          ${th('#', 'Row number, plus status badges: new (no spec yet), from list (title/premise pre-filled from the master concept list), rendered, uploaded.', textFilter('number', 'filter #'))}
-          ${th('Title', 'The video’s title. Type it directly and it’s saved verbatim; leave blank with "AI: spec" ticked to have it composed.', textFilter('title', 'filter title'))}
-          ${th('Premise', 'A 1-2 sentence internal story summary -- context for the AI, not shown to viewers.', textFilter('premise'))}
-          ${th('Positive prompt', 'Sent to the video model as its positive prompt: describe only what should be seen and heard, simply. No negatives here; they go in the negative prompt. Needs [Scene Setup]: and [Timeline & Audio Sync]: sections, at least 2 timestamped beats each with Video: and Audio: lines.', textFilter('positive_prompt'))}
-          ${th('Negative prompt', 'What to avoid in the render. A sensible default is applied if left blank.', textFilter('negative_prompt'))}
-          ${th('Description', 'Short public-facing summary used in the video’s upload description -- required, separate from Premise.', textFilter('description'))}
-          ${th('Tags', 'Comma-separated, e.g. loris,pirate,treasure -- never a list/array.', textFilter('tags'))}
-          <th title="Which render pipeline: t2v (text only), i2v (needs 1 reference image), fml (needs 3 keyframe images: first/middle/last).">
-            <div class="mf-th-label">Workflow <span class="mf-help" title="What the video is made with. It decides which pictures it takes.">?</span></div>
-            ${typeFilter}
-            <div class="gap-2 mt-2 row">
-              <select id="mf-bulk-type" class="flex-1 text-sm">
-                ${wfOptionsHtml(workflowList(), state.defaultWorkflow, state.videoSeconds)}
-              </select>
-              <button type="button" style="font-size:0.75em;padding:0 0.4em" title="Set the workflow for every SELECTED row (checkbox column) to the value above. Doesn't save on its own -- click a button below (Save text / Auto-generate missing content / Render video) after."
-                      onclick="applyBulkGraphType()">Set</button>
-            </div>
-          </th>
-          ${th('AI direction', 'Optional creative direction for the AI, used whenever a blank field on this row is auto-composed.', textFilter('note'))}
-          ${th('Image(s)', 'Reference image(s) for i2v/fml. Auto-generate missing content only writes the PROMPT text for a blank slot -- the actual image is generated during Render video itself. A slot with a prompt but no image yet already counts as ready. You can also upload your own image, type a description yourself, or draw one now with Generate.')}
-        </tr>
-      </thead>
       <tbody>${state.manageRows.map(manageRowHtml).join('')}</tbody>
     </table></div>
     <div class="my-5 row mf-actions">
@@ -11680,24 +11218,10 @@ function renderManageTable() {
   updateManagePrimaryButton();
   updateManageRevertButtons();
 
-  // The filter row's inputs live inside `wrap`'s innerHTML, which gets
-  // rebuilt by every renderManageTable() call (e.g. after the primary
-  // button's own generate/render reloads) -- a plain addEventListener
-  // here would stack up a fresh duplicate listener on `wrap` (which
-  // itself persists) each time this runs. Guard so the delegated
-  // listener attaches exactly once.
-  if (!wrap.dataset.filterBound) {
-    wrap.addEventListener('input', (ev) => {
-      if (ev.target.classList.contains('mf-filter')) applyManageFilters();
-      updateManagePrimaryButton();
-  updateManageRevertButtons();
-    });
-    wrap.addEventListener('change', (ev) => {
-      if (ev.target.classList.contains('mf-filter')) applyManageFilters();
-      updateManagePrimaryButton();
-  updateManageRevertButtons();
-    });
-    wrap.dataset.filterBound = '1';
+  // `wrap` outlives what is drawn in it: its listener is added once.
+  if (!wrap.dataset.bound) {
+    for (const type of ['input', 'change']) wrap.addEventListener(type, () => { updateManagePrimaryButton(); updateManageRevertButtons(); });
+    wrap.dataset.bound = '1';
   }
 }
 
@@ -11713,89 +11237,18 @@ function manageIsDeselected(number) {
   return !!(state.manageDeselected && state.manageDeselected.has(number));
 }
 
-function manageAnyDeselected() {
-  return !!(state.manageDeselected && state.manageDeselected.size > 0);
-}
-
 function setManageRowSelected(number, checked) {
   if (!state.manageDeselected) state.manageDeselected = new Set();
   if (checked) state.manageDeselected.delete(number);
   else state.manageDeselected.add(number);
 }
 
-function toggleManageSelectAll(checked) {
-  document.querySelectorAll('#manage-table-wrap tbody .mf-select').forEach(cb => { cb.checked = checked; });
-  if (!state.manageDeselected) state.manageDeselected = new Set();
-  if (checked) {
-    state.manageDeselected.clear();
-  } else {
-    (state.manageRows || []).forEach(r => state.manageDeselected.add(r.number));
-  }
-}
-
-// Selected AND currently visible -- a filtered-out row's checkbox stays
-// checked under the hood (applyManageFilters only toggles tr.style.display,
-// see its own code), so without the display check here a hidden row
-// would silently get swept into every bulk action even though the human
-// can't currently see it's selected. Also naturally excludes unloaded
-// rows, since state.manageRows only ever contains what's actually loaded.
 function manageSelectedRows() {
   return state.manageRows.filter(r => {
-    const tr = document.querySelector(`tr[data-number="${r.number}"]`);
-    if (!tr || tr.style.display === 'none') return false;
-    const cb = tr.querySelector('.mf-select');
+    const cb = document.querySelector(`tr[data-number="${r.number}"] .mf-select`);
     return cb && cb.checked;
   });
 }
-
-function applyManageFilters() {
-  const filters = {};
-  document.querySelectorAll('#manage-table-wrap .mf-filter').forEach(el => {
-    filters[el.dataset.col] = el.value.trim().toLowerCase();
-  });
-  document.querySelectorAll('#manage-table-wrap tbody tr').forEach(tr => {
-    const values = {
-      number: tr.dataset.number,
-      title: getCellValue(tr, 'title').toLowerCase(),
-      premise: getCellValue(tr, 'premise').toLowerCase(),
-      positive_prompt: getCellValue(tr, 'positive_prompt').toLowerCase(),
-      negative_prompt: getTagsValue(tr, 'negative_prompt').toLowerCase(),
-      description: getCellValue(tr, 'description').toLowerCase(),
-      tags: getTagsValue(tr, 'tags').toLowerCase(),
-      type: rowWorkflow(tr).id.toLowerCase(),
-      note: getCellValue(tr, 'note').toLowerCase(),
-    };
-    const visible = Object.keys(filters).every(col => {
-      if (!filters[col]) return true;
-      return col === 'type' ? values[col] === filters[col] : (values[col] || '').includes(filters[col]);
-    });
-    tr.style.display = visible ? '' : 'none';
-  });
-}
-
-// On a phone each row is a card that shows number and title until it is
-// opened (app.css's phone block). Kept outside the rows so a reload after
-// a save or a new picture doesn't close the one being worked on.
-const manageOpenRows = new Set();
-function setManageRowOpen(number, open) {
-  if (open) manageOpenRows.add(number); else manageOpenRows.delete(number);
-  const tr = document.querySelector(`#manage-table-wrap tr[data-number="${number}"]`);
-  if (!tr) return;
-  tr.classList.toggle('mf-open', open);
-  const btn = tr.querySelector('.mf-row-toggle');
-  btn.textContent = open ? 'Close' : 'Open';
-  btn.setAttribute('aria-expanded', open);
-}
-// A tap anywhere on a closed card opens it; without this a tap on the
-// title would start editing it. Capture phase, to run before the cell's
-// own onclick.
-document.addEventListener('click', (ev) => {
-  if (!phoneLayout.matches) return;
-  const tr = ev.target.closest('#manage-table-wrap tbody tr:not(.mf-open)');
-  if (!tr || ev.target.closest('input, button, label')) return;
-  ev.stopPropagation();
-  setManageRowOpen(Number(tr.dataset.number), true);
-}, true);
 
 // How this video's script is laid out. The pill that is on is the format the
 // script in the box is in, which is what gets sent to the video model. Another
@@ -11854,7 +11307,7 @@ function manageRowHtml(row) {
   const n = row.number;
   const badges = `${!row.exists ? '<span class="badge">new</span>' : ''}${row.from_concept_list ? '<span class="badge" title="title/premise pre-filled from the master concept list">from list</span>' : ''}${row.rendered ? '<span class="badge">rendered</span>' : ''}${row.uploaded ? '<span class="badge">uploaded</span>' : ''}`;
   return `
-    <tr data-number="${n}" class="${manageOpenRows.has(n) ? 'mf-open' : ''}">
+    <tr data-number="${n}" class="mf-open">
       <td><input type="checkbox" class="mf-select" aria-label="Select #${n}" ${manageIsDeselected(n) ? '' : 'checked'}
                   onchange="setManageRowSelected(${n}, this.checked)"></td>
       <td>#${n}<br>${badges}<br>
@@ -11862,11 +11315,10 @@ function manageRowHtml(row) {
                 title="Save what you typed in THIS row, exactly as it is. Never calls the AI and never renders.">Save text</button>
         <button type="button" class="mf-revert-btn" data-number="${n}" style="font-size:0.7em;padding:0 0.35em;margin-top:0.2rem;display:${state.manageRowSnapshots && state.manageRowSnapshots[n] ? '' : 'none'}" onclick="reloadManageRow(${n})"
                 title="Reload just THIS row from what's actually saved on disk, discarding any unsaved edits to it -- other rows are untouched. Use this to back out of a generate/edit you didn't want, without losing work on other rows.">Revert row</button>
-        <button type="button" class="mf-row-toggle" aria-expanded="${manageOpenRows.has(n)}" onclick="setManageRowOpen(${n}, !manageOpenRows.has(${n}))">${manageOpenRows.has(n) ? 'Close' : 'Open'}</button>
       </td>
       ${manageCellHtml('title', row.title)}
       ${manageCellHtml('premise', row.premise)}
-      ${state.view === 'tales' && inNewShell() && !row.uploaded ? scriptFormatCellHtml(row) : ''}
+      ${row.uploaded ? '' : scriptFormatCellHtml(row)}
       ${manageCellHtml('positive_prompt', row.positive_prompt)}
       ${manageTagsCellHtml('negative_prompt', row.negative_prompt, 'add term...')}
       ${manageCellHtml('description', row.description)}
@@ -11874,19 +11326,8 @@ function manageRowHtml(row) {
       <td><select class="mf-type" aria-label="Workflow" onchange="renderManageRowSlots(${n})">${wfOptionsHtml(workflowList(), row.workflow_id, state.videoSeconds)}</select></td>
       ${manageCellHtml('note', '')}
       <td class="mf-images">${manageSlotsHtml(row, workflowOfRow(row))}</td>
-      ${state.view === 'tales' && inNewShell() ? '<td class="tp-group-head">On YouTube</td>' : ''}
+      <td class="tp-group-head">On YouTube</td>
     </tr>`;
-}
-
-function applyBulkGraphType() {
-  const value = document.getElementById('mf-bulk-type').value;
-  let applied = 0;
-  document.querySelectorAll('#manage-table-wrap tbody tr').forEach(tr => {
-    const cb = tr.querySelector('.mf-select');
-    if (!cb || !cb.checked) return;
-    if (applyFieldToRow(tr, 'type', value)) applied++;
-  });
-  alert(`Set the workflow to "${wfName(workflowById(value) || { title: value })}" on ${applied} selected row(s). Click the button below (Auto-generate missing content / Render video) to write it.`);
 }
 
 // The workflows this project can use, as the server listed them with the
@@ -12115,7 +11556,6 @@ async function saveVideoSetting(el, key, value) {
 
 function manageSlotsHtml(row, wf) {
   const type = wf.type, how = type === 'fml' && wf.slots.length === 2 ? 'two' : type;
-  if (!(state.view === 'tales' && inNewShell())) return manageSlotsInnerHtml(row, wf);
   const locked = !!row.uploaded;   // changing an uploaded Tale's type does nothing
   const own = !locked && wf.id !== state.defaultWorkflow;
   const tabs = `<div class="mf-wf-choice"><select class="mf-wf-pick" aria-label="Workflow"${locked ? ' disabled' : ''}>${wfOptionsHtml(workflowList(), wf.id, state.videoSeconds)}</select>
@@ -13431,6 +12871,18 @@ async function resumeWriteJobs() {
   } catch (e) { /* tried again on the next load */ }
 }
 
+// The job that is being worked on now: the one ComfyUI has, else the first
+// that runs. Jobs that ended stay in the list until all have, so taking the
+// first with a number showed the number and time of the render before beside
+// the title of this one (28 December 2026). When all ended, the first.
+function jobAtWork(jobs) {
+  const active = jobs.filter(j => j.status === 'queued' || j.status === 'running');
+  const number = j => j.current_number ?? (j.subject || {}).number ?? null;
+  return active.find(j => comfyWork && number(j) !== null && number(j) === comfyWork.number && j.project === comfyWork.project)
+    || active.find(j => j.status === 'running' && number(j) !== null)
+    || active.find(j => j.subject) || active[0] || jobs.find(j => j.subject) || jobs[0] || {};
+}
+
 // A render's own status bar, like the one for writing: which number, how
 // long, how far the current stage is, and how it ended. Built from the
 // render jobs' status (Render video starts a generate and a rework job).
@@ -13440,15 +12892,13 @@ function renderBarFrom(jobs) {
   const failed = jobs.filter(j => j.status === 'failed');
   const nums = [...new Set(jobs.flatMap(j => j.numbers || []))].sort((a, b) => a - b);
   const which = nums.length ? `#${fmtRanges(nums)}` : 'the video';
-  // The job that is at it now; when all ended, the first.
-  const at = jobs.find(j => isActive(j) && j.subject) || jobs.find(j => j.subject) || {};
+  const at = jobAtWork(jobs);
   const subject = at.subject || {};
   const goTo = nums.length ? { project: (jobs[0] || {}).project, number: subject.number || nums[0] } : null;
   const title = nums.length === 1 ? subject.title || '' : '';
   if (active.length) {
-    const cur = jobs.map(j => j.current_number).find(n => n !== undefined && n !== null);
-    const el = jobs.find(j => j.elapsed_s !== undefined && j.elapsed_s !== null);
-    const time = el ? `, ${Math.floor(el.elapsed_s / 60)}:${String(el.elapsed_s % 60).padStart(2, '0')}` : '';
+    const cur = at.current_number ?? subject.number;
+    const time = (at.elapsed_s ?? null) !== null ? `, ${Math.floor(at.elapsed_s / 60)}:${String(at.elapsed_s % 60).padStart(2, '0')}` : '';
     const pj = jobs.find(j => j.comfyui === 'rendering' && j.percent !== undefined && j.percent !== null);
     const step = active.some(j => j.stage === 'waiting for ComfyUI') ? 'Waiting for the video server. '
       : pj ? `This stage ${pj.percent}% done. ` : jobs.some(j => j.node) ? 'Rendering. ' : active.every(j => j.status === 'queued') ? 'Queued. ' : 'Starting. ';
@@ -13900,8 +13350,7 @@ function logHtml(text, open = false) {
 // there's no one-click fix, since "go look here" is still real help.
 function jumpToManageRow(number) {
   const tr = document.querySelector(`tr[data-number="${number}"]`);
-  if (!tr) { alert(`#${number} isn't currently loaded in the table above -- load it first.`); return; }
-  if (phoneLayout.matches) setManageRowOpen(number, true);
+  if (!tr) { alert(`#${number} isn't open. Open its page first.`); return; }
   tr.scrollIntoView({behavior: 'smooth', block: phoneLayout.matches ? 'start' : 'center'});
   tr.classList.add('mf-row-flash');
   setTimeout(() => tr.classList.remove('mf-row-flash'), 2000);
@@ -13915,7 +13364,7 @@ function jumpToManageRow(number) {
 // told exactly what's needed.
 async function generateKeyframesForRow(number) {
   const tr = document.querySelector(`tr[data-number="${number}"]`);
-  if (!tr) { alert(`#${number} isn't currently loaded in the table above -- load it first.`); return; }
+  if (!tr) { alert(`#${number} isn't open. Open its page first.`); return; }
   tr.scrollIntoView({behavior: 'smooth', block: 'center'});
   const row = state.manageRows.find(r => r.number === number);
   if (!row) return;
@@ -13969,14 +13418,15 @@ function showJobsCard(jobs, note = '') {
   // something ever sets a stage; embedding it inline made the otherwise-
   // identical comfy strings differ by just this, so the same status
   // printed twice instead of deduping into one line.
-  const stage = jobs.map(j => j.stage).find(Boolean);
+  const at = jobAtWork(jobs);
+  const stage = at.stage || (active.length ? active : jobs).map(j => j.stage).find(Boolean);
   // current_number: which Tale in a multi-number batch is actually being
   // worked on right now (see _LiveLog.write()'s "[dream_step] rendering
   // #N via render_dream.py" parsing) -- j.numbers is the whole batch and
   // doesn't change as it works through them, so without this the status
   // line couldn't say which one was in flight.
-  const currentNumber = jobs.map(j => j.current_number).find(n => n !== undefined && n !== null);
-  const numberText = currentNumber !== undefined ? `#${currentNumber}: ` : '';
+  const currentNumber = at.current_number ?? null;
+  const numberText = currentNumber !== null ? `#${currentNumber}: ` : '';
   const comfy = [...new Set(jobs.map(j => {
     if (!j.comfyui || j.comfyui === 'idle' || j.comfyui === 'unknown') return '';
     const step = j.percent !== undefined ? `${j.percent}% (step ${j.step} of ${j.total_steps})` : '';
@@ -13999,7 +13449,7 @@ function showJobsCard(jobs, note = '') {
   const combinedError = jobs.map(j => j.error).filter(Boolean).join('\n');
   const spinner = active.length ? '<span class="mf-spinner"></span>' : '';
   const slow = active.map(j => j.slow).find(Boolean);
-  const elapsedJob = jobs.find(j => j.elapsed_s !== undefined && j.elapsed_s !== null);
+  const elapsedJob = (at.elapsed_s ?? null) !== null ? at : null;
   const elapsedText = elapsedJob
     ? `${Math.floor(elapsedJob.elapsed_s / 60)}m ${elapsedJob.elapsed_s % 60}s elapsed` : '';
   // Percent-filled for the CURRENT STAGE once we have a real step/max from
@@ -14067,7 +13517,7 @@ async function pollManageJobs(jobIds, btn, originalLabel) {
     await refreshStatusCounts();
     const numbers = jobs.flatMap(j => j.numbers || []);
     const open = state.tales && state.tales.open;
-    if (state.view === 'tales' && inNewShell()) {
+    if (state.view === 'tales') {
       try { await renderLanded(numbers, (jobs[0] || {}).project); } catch (e) { /* the next load shows it */ }
       // The editor shows what the render drew, unless it is another video's
       // by now, or holds an edit not saved yet.
@@ -14076,9 +13526,7 @@ async function pollManageJobs(jobIds, btn, originalLabel) {
       await loadManageTable({ quiet: true });
     } else {
       renderSidebar();
-      // loadManageTable() rebuilds #manage-results too -- reapply the final
-      // job outcome after the reload so it isn't wiped by it.
-      await loadManageTable();
+      return;
     }
     const finalEl = document.getElementById('manage-results');
     applyResultsHtmlFollowingLogTail(finalEl, html);
@@ -14266,7 +13714,7 @@ async function handleUploadMismatch(pc) {
       await runUploadNumbers(remaining, false);
     } else {
       showResult(`<pre>The video for #${pc.number} is missing and may need to ` +
-        `be regenerated. Address by moving video "${d.found}" out of the Reviewed folder and ` +
+        `be regenerated. Address by moving video "${d.found}" out of the folder Reviewed and ` +
         `reworking, or uploading the correct video to ${d.folder}/${d.expected}.</pre>`);
     }
   } else if (d.status === 'ambiguous') {
@@ -16206,7 +15654,7 @@ async function openConceptListModal() {
           <button type="button" class="cl-remove" data-number="${e.number}">Remove</button></td>
       </tr>` : `
       <tr>
-        <td>#${e.number}${e.has_spec ? ' <span class="badge badge-ok" title="A spec already exists for this number -- editing this list entry has no effect on it.">used</span>' : ''}</td>
+        <td>#${e.number}${e.has_spec ? ' <span class="badge badge-ok" title="This one has its script. Changing the idea here does not change it.">used</span>' : ''}</td>
         <td>
           <input type="text" class="w-full cl-raw" data-number="${e.number}" value="${esc(e.raw)}"${e.empty ? ' placeholder="Empty: type an idea"' : ''}>
         </td>
@@ -16215,21 +15663,21 @@ async function openConceptListModal() {
       </tr>`).join('');
     overlay.innerHTML = `
       <div class="max-w-44r card mf-confirm-card">
-        <p class="mf-confirm-message">Manage concept list</p>
-        <p class="text-sm muted">Ideas from concepts.md, one per number. Numbers are publish
+        <p class="mf-confirm-message">The list of ideas</p>
+        <p class="text-sm muted">One idea per number. Numbers are publish
           dates, so removing an idea leaves its number empty until a new idea fills it.</p>
         ${stray.length ? `<div class="cl-stray-note"><p class="text-sm">${stray.length === 1 ? '1 idea sits' : `${stray.length} ideas sit`}
           on numbers your channel's videos already use, so ${stray.length === 1 ? 'it' : 'they'} can't be made there.
           Move ${stray.length === 1 ? 'it' : 'them'} to the end of the plan, or remove ${stray.length === 1 ? 'it' : 'them'}.</p>
           ${stray.length > 1 ? `<button type="button" id="cl-move-all">Move all ${stray.length} to the end</button>` : ''}</div>` : ''}
-        <label class="items-center gap-4 row"><input type="checkbox" id="cl-show-used" ${showUsed ? 'checked' : ''}> Show already-specced entries too</label>
+        <label class="items-center gap-4 row"><input type="checkbox" id="cl-show-used" ${showUsed ? 'checked' : ''}> Show the ones with a script too</label>
         ${loading ? '<p class="muted"><span class="mf-spinner"></span>Loading...</p>' : (visible.length ? `
         <div style="max-height:50vh;overflow-y:auto;margin-top:0.4rem">
           <table class="w-full">
             <thead><tr><th>#</th><th>Idea</th><th></th></tr></thead>
             <tbody>${rows}</tbody>
           </table>
-        </div>` : `<p class="muted">${entries.length ? 'Nothing to show (all entries are already specced -- check the box above to see them).' : 'No concept-list entries for this project yet.'}</p>`)}
+        </div>` : `<p class="muted">${entries.length ? 'Every idea has its script. Tick the box above to see them.' : 'No ideas yet.'}</p>`)}
         <div class="mt-8 row row-end">
           <button type="button" id="cl-close" class="btn-primary">Close</button>
         </div>

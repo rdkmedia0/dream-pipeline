@@ -1184,7 +1184,7 @@ def _draw_checked(spec, role, dest_path, draw, check, tries=MAX_IMAGE_RETRIES + 
             print(f"[generate_dream] {ROLE_NAMES[role]} did not pass the check, drawing it again...", flush=True)
             dream_step.keep_earlier_picture(spec["number"], role, dest_path)
     print(f"[generate_dream] >>> {ROLE_NAMES[role]} is used although the check had doubts (see above). "
-          f"Look at it in Manage.", flush=True)
+          f"Look at it on the video's page.", flush=True)
     return dest_path
 
 

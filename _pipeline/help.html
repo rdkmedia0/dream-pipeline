@@ -14,26 +14,33 @@
 </script>
 </head>
 <body>
-<!-- v1.35.0: one part per page of the tool, as numbered steps with
-     screenshots. The tool is mostly used at a desktop, so the pictures are
-     a 1440 px wide window, cropped to the part a step is about; phone-*
-     pictures show only what a phone does differently. They show a
-     made-up project, never a real channel. sandbox/help_shots.mjs takes
-     them all from the sandbox, in light and dark: take them again when a
-     screen changes. Settings links to #setup-comfyui, #setup-gemini
-     and #setup-youtube, so keep those ids. -->
+<!-- One part per page of the tool: numbered steps with screenshots, then
+     its controls by name for who knows the way. The box at the top finds any
+     of them. The tool is mostly used at a desktop, so the pictures are a
+     1440 px wide window, cropped to the part a step is about; phone-*
+     pictures show only what a phone does differently. They show a made-up
+     project, never a real channel. sandbox/help_shots.mjs takes them all
+     from the sandbox, in light and dark: take them again when a screen
+     changes. Settings links to #setup-comfyui, #setup-gemini and
+     #setup-youtube, so keep those ids. -->
 <header class="top">
   <h1>Help</h1>
-  <p>How to make a video, from the idea to YouTube.</p>
+  <div class="find">
+    <input type="search" id="find" placeholder="Find a setting or a question" aria-label="Find a setting or a question" autocomplete="off" aria-controls="found">
+    <div id="found" class="found" role="region" aria-label="What was found" hidden></div>
+  </div>
   <nav aria-label="Parts of Help">
     <a href="#start">Start here</a>
     <a href="#videos">Videos</a>
+    <a href="#ideas">Ideas</a>
     <a href="#creative">Creative</a>
     <a href="#publish">Publish</a>
     <a href="#numbers">Numbers</a>
     <a href="#chat">Chat</a>
+    <a href="#projects">Projects</a>
     <a href="#settings">Settings</a>
     <a href="#fails">When something fails</a>
+    <a href="#faq">Questions</a>
   </nav>
 </header>
 
@@ -42,28 +49,47 @@
   <h2>Start here</h2>
   <p class="lead">Dream Pipeline turns an idea into a short video and sends it to YouTube on its day. Each project is one channel.</p>
   <ol class="steps">
-    <li><b>Connect the tool once.</b> Open More, then Settings. The card at the top says what needs you. See <a href="#settings">Settings</a>.</li>
-    <li><b>Set up the channel.</b> More, then Creative: what the channel is, how long its videos are, and its rules. Ideas and scripts follow them.</li>
-    <li><b>Make each video on its own page.</b> The first button in the bar lists them by number. The number sets the day it goes out.</li>
-    <li><b>Publish.</b> Approved videos wait on Publish until you upload them.</li>
+    <li><b>Connect the tool once.</b> Open More, then Settings. The card at the top says what is missing. See <a href="#settings">Settings</a>.</li>
+    <li><b>Make a project for the channel.</b> See <a href="#projects">Projects</a>.</li>
+    <li><b>Describe the channel.</b> Open More, then Creative. Ideas and scripts follow what you write there. See <a href="#creative">Creative</a>.</li>
+    <li><b>Get ideas.</b> Click Ideas and choose where they come from. See <a href="#ideas">Ideas</a>.</li>
+    <li><b>Make each video.</b> Write the script, render, watch, approve. See <a href="#videos">Videos</a>.</li>
+    <li><b>Upload.</b> Approved videos wait on Publish until you send them. See <a href="#publish">Publish</a>.</li>
   </ol>
-  <figure class="shot">
-    <picture><source srcset="/help/tales-dark.webp" media="(prefers-color-scheme: dark)"><img src="/help/tales-light.webp" width="1440" height="900" loading="lazy" alt="The tool: the bar on the left, the video list with Needs you and the plan, and video #26 open beside it."></picture>
-    <figcaption>The video list with a video open beside it. This project calls its videos Recipes.</figcaption>
-  </figure>
-  <div class="know">
-    <h3>Good to know</h3>
-    <ul>
-      <li>The bar on the left holds the video list, Ideas, Numbers, Publish, Chat and More. On a phone it sits at the bottom, with Chat under More.</li>
-      <li>Click the first button while its list is open to switch project. More, then Switch project, does the same.</li>
-      <li>The dot at the top turns red when something stops answering. Click it to see what.</li>
-      <li>The first button shows the project's initials and its own word for its videos, such as Recipes.</li>
-    </ul>
+  <figure class="shot"><picture><source srcset="/help/tales-dark.webp" media="(prefers-color-scheme: dark)"><img src="/help/tales-light.webp" width="1440" height="900" loading="lazy" alt="The tool: the bar on the left, the video list with Needs you and the plan, and video #26 open beside it."></picture><figcaption>The video list with a video open beside it. This project calls its videos Recipes.</figcaption></figure>
+  <h3 id="uses">What do you want to do?</h3>
+  <dl class="ref uses">
+    <div><dt>Start a new channel</dt><dd><a href="#projects">New project</a>, then <a href="#creative">Creative</a>, then <a href="#ideas">Ideas</a>.</dd></div>
+    <div><dt>Look after a channel you already have</dt><dd>Bring in its videos and numbers with <a href="#from-channel">Start from a channel</a>.</dd></div>
+    <div><dt>Make a video from your own idea</dt><dd>Open an empty number and <a href="#own-idea">type it in</a>.</dd></div>
+    <div><dt>Fill several weeks at once</dt><dd>Research ideas, then <a href="#several">write and render several</a>.</dd></div>
+    <div><dt>Follow a video that did well</dt><dd>Pick one from <a href="#idea-top">the top videos</a>, or <a href="#idea-link">paste a link</a>.</dd></div>
+    <div><dt>Improve a script</dt><dd><a href="#rewrite">Rewrite it</a> and compare both versions.</dd></div>
+    <div><dt>Fix one fault and keep the rest</dt><dd><a href="#again">Render again</a> with the same motion.</dd></div>
+    <div><dt>Go back to an earlier render</dt><dd><a href="#earlier">Restore it</a> under the player.</dd></div>
+    <div><dt>Use your own pictures</dt><dd><a href="#pictures">Choose a file</a> under a picture.</dd></div>
+    <div><dt>Move a video to another day</dt><dd><a href="#change-number">Change its number</a>.</dd></div>
+    <div><dt>Correct a title that is on YouTube</dt><dd>Change it here, then <a href="#update-youtube">Update YouTube</a>.</dd></div>
+    <div><dt>See what works</dt><dd>Open <a href="#numbers">Numbers</a>.</dd></div>
+    <div><dt>Pay for nothing</dt><dd>Use <a href="#ai-services">ComfyUI and Ollama</a> for every job.</dd></div>
+  </dl>
+  <h3 id="around">Find your way around</h3>
+  <dl class="ref">
+    <div><dt>First button</dt><dd>The video list. It shows the project's initials and its own word for its videos. Click it again to switch project.</dd></div>
+    <div><dt>Ideas, Numbers, Publish</dt><dd>One page each for new ideas, results and uploads.</dd></div>
+    <div><dt>Chat</dt><dd>Opens beside the page.</dd></div>
+    <div><dt>More</dt><dd>Creative, Settings, Help and Switch project.</dd></div>
+    <div><dt>The dot at the top</dt><dd>Green when everything answers, red when something doesn't. Click it to see what.</dd></div>
+    <div><dt>?</dt><dd>Says what the field beside it does.</dd></div>
+    <div><dt>The card at the top right</dt><dd>What is being written, drawn or rendered. Click it to open that video, or the line to fold the card away.</dd></div>
+  </dl>
+  <h3 id="phone">On a phone</h3>
+  <p>The bar sits at the bottom, with Chat under More. A video opens in place of the list, and the arrow at the top goes back. In full screen, swipe up or down for the next video.</p>
+  <div class="phones">
+  <figure class="shot phone"><picture><source srcset="/help/phone-tales-dark.webp" media="(prefers-color-scheme: dark)"><img src="/help/phone-tales-light.webp" width="780" height="1688" loading="lazy" alt="The video list on a phone, with the bar at the bottom."></picture><figcaption>The list.</figcaption></figure>
+  <figure class="shot phone"><picture><source srcset="/help/phone-video-dark.webp" media="(prefers-color-scheme: dark)"><img src="/help/phone-video-light.webp" width="780" height="1688" loading="lazy" alt="A video's page on a phone."></picture><figcaption>A video.</figcaption></figure>
+  <figure class="shot phone"><picture><source srcset="/help/phone-more-dark.webp" media="(prefers-color-scheme: dark)"><img src="/help/phone-more-light.webp" width="780" height="1688" loading="lazy" alt="The More menu on a phone, with Chat, Creative, Settings, Help and Switch project."></picture><figcaption>More.</figcaption></figure>
   </div>
-  <figure class="shot phone">
-    <picture><source srcset="/help/phone-tales-dark.webp" media="(prefers-color-scheme: dark)"><img src="/help/phone-tales-light.webp" width="780" height="1688" loading="lazy" alt="The video list on a phone, with the bar at the bottom."></picture>
-    <figcaption>On a phone, a video opens in place of the list.</figcaption>
-  </figure>
   <p class="next"><a href="#videos">Videos &rsaquo;</a></p>
 </section>
 
@@ -71,133 +97,264 @@
   <h2>Videos</h2>
   <p class="lead">Each video has its own page, in four steps: Script, Video, Watch, Publish. The blue button by the title is always the next step.</p>
   <ol class="steps">
-    <li><b>Open a video.</b> Click it in the list, or find it by number or title.</li>
-    <li><b>Write the script.</b> A new one is an idea: a title and a sentence. Click Write the script. The AI writes the script, description and tags from the idea and the Creative rules.</li>
+    <li><b>Open a video.</b> Click it in the list, or find it by number or title. Needs you, at the top, lists what is waiting.</li>
+    <li><b>Write the script.</b> A new video is an idea: a title and a sentence. Click Write the script. The AI writes the script, description and tags. What you typed yourself stays.</li>
   </ol>
-  <figure class="shot">
-    <picture><source srcset="/help/idea-dark.webp" media="(prefers-color-scheme: dark)"><img src="/help/idea-light.webp" width="924" height="1320" loading="lazy" alt="A video's page at the Script step: the four steps, Write the script, the idea, and the Workflow box."></picture>
-    <figcaption>A video at its first step.</figcaption>
-  </figure>
+  <figure class="shot"><picture><source srcset="/help/idea-dark.webp" media="(prefers-color-scheme: dark)"><img src="/help/idea-light.webp" width="924" height="1326" loading="lazy" alt="A video's page at the Script step: the four steps, Write the script, the idea, and the Workflow box."></picture><figcaption>A video at its first step.</figcaption></figure>
   <ol class="steps" start="3">
-    <li><b>Choose the workflow.</b> The workflow decides which pictures a video takes: none, one it starts from, or two or three that guide it. The menu lists the video workflows saved in ComfyUI.</li>
-    <li><b>Draw them.</b> Under a picture, switch on Draw, and Write prompt if the AI should write the prompt. Then click Generate now, or choose a file. Draw with picks who draws: ComfyUI, or Gemini, which is billed. Draw F first: M and L are drawn from it. In a narrow box, as on a phone, click a picture first to show its buttons.</li>
+    <li><b>Read the script.</b> Click a part to change it. Blue lines are spoken.</li>
   </ol>
-  <figure class="shot">
-    <picture><source srcset="/help/frames-dark.webp" media="(prefers-color-scheme: dark)"><img src="/help/frames-light.webp" width="924" height="1012" loading="lazy" alt="The Workflow box: the workflow, the three pictures First, Middle and Last side by side, each with its buttons, and Generate now."></picture>
-    <figcaption>Three pictures, each with its own buttons.</figcaption>
-  </figure>
-  <ol class="steps" start="5">
-    <li><b>Render the video.</b> Click Render video. A card at the top right shows how far it is, on every page. Empty pictures are drawn first.</li>
-    <li><b>Watch it.</b> The player steps frame by frame, plays slowly and loops. The speech bubble adds a note at that moment.</li>
-    <li><b>Approve it.</b> Approve moves the video to Publish and locks its script and pictures. If you saved a newer script since, the one this video was made with comes back. Nothing is uploaded yet. To change something, move the video back to Active. Delete asks: this version, and the one before it comes back, or all of them.</li>
+  <figure class="shot"><picture><source srcset="/help/script-dark.webp" media="(prefers-color-scheme: dark)"><img src="/help/script-light.webp" width="924" height="612" loading="lazy" alt="A script as a timeline: the scene, then each step with its time, what happens, and what is heard or said."></picture><figcaption>A script in the timeline format.</figcaption></figure>
+  <ol class="steps" start="4">
+    <li><b>Choose the workflow.</b> It decides which pictures the video takes: none, one it starts from, or two or three that guide it. The menu lists the video workflows saved in ComfyUI.</li>
+    <li><b>Draw the pictures.</b> Under a picture, switch on Draw, then click Generate now. Draw F first: M and L are drawn from it.</li>
   </ol>
-  <figure class="shot">
-    <picture><source srcset="/help/player-dark.webp" media="(prefers-color-scheme: dark)"><img src="/help/player-light.webp" width="356" height="789" loading="lazy" alt="The player: the video, a time bar, play, frame steps, speed, loop, note and full screen, then Approve and Delete."></picture>
-    <figcaption>The player, with Approve and Delete.</figcaption>
-  </figure>
-  <div class="know">
-    <h3>Good to know</h3>
-    <ul>
-      <li>On a picture: top left, the pictures it replaced, to use one again. Top right, remove it. The arrows swap it with the one beside it.</li>
-      <li>Reference on a picture: every new picture is drawn from that one.</li>
-      <li>Weight sets how closely the video follows each picture.</li>
-      <li>Rendering again replaces the video. Before it starts you can keep the current one, listed under the player to go back to. Settings, Previous renders kept, sets how many.</li>
-      <li>Save text keeps your edits. It calls no AI and renders nothing.</li>
-      <li>Clear script deletes the script. The idea stays.</li>
-      <li>The script can be a timeline, a paragraph or a screenplay. Change the format above it; what is written stays.</li>
-      <li>Tap the script to change it. In a timeline or screenplay, Add a section asks for what happens and what is said, and Remove takes a part out.</li>
-      <li>Change number moves a video to another number, and so to another day. A number whose day has passed is fixed.</li>
-      <li>A render that takes much longer than usual says so, and what may help.</li>
-      <li>Several at once: Select, on Ideas, writes their scripts. Render several, on To render, renders them.</li>
-      <li>On a phone the progress card sits just above the bar.</li>
-    </ul>
-  </div>
+  <figure class="shot"><picture><source srcset="/help/frames-dark.webp" media="(prefers-color-scheme: dark)"><img src="/help/frames-light.webp" width="924" height="1012" loading="lazy" alt="The Workflow box: the workflow, the three pictures First, Middle and Last side by side, each with its buttons, and Generate now."></picture><figcaption>Three pictures, each with its own buttons.</figcaption></figure>
+  <ol class="steps" start="6">
+    <li><b>Render the video.</b> Click Render video. A card shows how far it is, on every page. Empty pictures are drawn first.</li>
+  </ol>
+  <figure class="shot"><picture><source srcset="/help/rendering-dark.webp" media="(prefers-color-scheme: dark)"><img src="/help/rendering-light.webp" width="580" height="240" loading="lazy" alt="A card at the top right: Rendering #27, the workflow, the step and the time."></picture><figcaption>You can leave the page while it renders.</figcaption></figure>
+  <ol class="steps" start="7">
+    <li><b>Watch it.</b> Step frame by frame, play it slowly, or loop it. The speech bubble adds a note at that moment.</li>
+    <li><b>Approve it.</b> The video moves to Publish, and its script and pictures are locked. Nothing is uploaded yet.</li>
+  </ol>
+  <figure class="shot"><picture><source srcset="/help/player-dark.webp" media="(prefers-color-scheme: dark)"><img src="/help/player-light.webp" width="356" height="789" loading="lazy" alt="The player: the video, a time bar, play, frame steps, speed, loop, note and full screen, then Approve and Delete."></picture><figcaption>The player, with Approve and Delete.</figcaption></figure>
 
-  <h3 id="ideas">Get new ideas</h3>
-  <p>Click Ideas. Choose where the ideas come from. New ideas fill the empty numbers first, then go at the end.</p>
+  <h3 id="own-idea">Type your own idea</h3>
+  <p>Open a number marked Empty. Give it a title and a sentence that says what happens. Line is optional: a sentence somebody says in the video. Then click Save idea.</p>
+  <figure class="shot"><picture><source srcset="/help/empty-dark.webp" media="(prefers-color-scheme: dark)"><img src="/help/empty-light.webp" width="924" height="1257" loading="lazy" alt="An empty number: Title, Idea, Line and Save idea on the left, the Workflow box on the right."></picture><figcaption>An empty number, ready for an idea.</figcaption></figure>
+
+  <h3 id="pictures">Pictures</h3>
+  <p>F is the first picture, M the middle one, L the last. In a narrow box, as on a phone, click a picture first to show its buttons.</p>
+  <dl class="ref">
+    <div><dt>Draw</dt><dd>Generate now draws this picture.</dd></div>
+    <div><dt>Write prompt</dt><dd>The AI writes the picture's description first.</dd></div>
+    <div><dt>Reference</dt><dd>New pictures are drawn from this one, so a character keeps its look.</dd></div>
+    <div><dt>The text box</dt><dd>What the picture shows. You can write it yourself.</dd></div>
+    <div><dt>Weight</dt><dd>How closely the video keeps to the picture. Higher is closer.</dd></div>
+    <div><dt>Choose a file</dt><dd>Use a picture of your own.</dd></div>
+    <div><dt>Copy F, Copy M, Copy L</dt><dd>Use the same picture here as in that place.</dd></div>
+    <div><dt>Arrows on a picture</dt><dd>Swap it with the one beside it.</dd></div>
+    <div><dt>Bin on a picture</dt><dd>Take it out.</dd></div>
+    <div><dt>Clock on a picture</dt><dd>The pictures it replaced, to use one again.</dd></div>
+    <div><dt>Draw with</dt><dd>ComfyUI is free. Gemini is billed.</dd></div>
+    <div><dt>Generate now</dt><dd>Does everything switched on, F first.</dd></div>
+  </dl>
+
+  <h3 id="again">Render again</h3>
   <ol class="steps">
-    <li><b>The web.</b> Say how many, then click Research &amp; add ideas. Your own best works the same, from the titles and tags of your best videos.</li>
-    <li><b>Top videos on YouTube.</b> Search, then tick up to 5. Click a picture to play its video. Each ticked video becomes one idea. Copy links and Save as CSV take the videos shown.</li>
-    <li><b>A YouTube link.</b> Paste a link and click Watch. Half an hour of video takes about 3 minutes.</li>
-    <li><b>Tick clips.</b> Click a time to see the clip on YouTube first: some descriptions are wrong. Then click Write ideas. Each clip becomes an idea, with a link back to it.</li>
+    <li><b>Change only what is wrong.</b> Edit the script, a picture or a weight, then click Render video.</li>
+    <li><b>Leave New motion off to keep the movement.</b> The render then uses the same seeds, so only your change differs. Tick it for different movement.</li>
+    <li><b>Keep the current video when asked.</b> It goes to the list under the player.</li>
   </ol>
-  <figure class="shot">
-    <picture><source srcset="/help/clips-dark.webp" media="(prefers-color-scheme: dark)"><img src="/help/clips-light.webp" width="619" height="523" loading="lazy" alt="A YouTube link: a link and Watch, then the clips found, each with a tick, what happens in it and its time, and Write 2 ideas."></picture>
-    <figcaption>Two clips ticked, to make two ideas.</figcaption>
-  </figure>
-  <p>Watching a video needs a Gemini key, in Settings. Each video is one billed call.</p>
+  <h3 id="earlier">Go back to an earlier render</h3>
+  <p>Earlier versions are listed under the player. Play shows one, Restore brings it back with its script and pictures, and Remove deletes it. Settings, Previous renders kept, sets how many are kept.</p>
 
   <h3 id="rewrite">Rewrite a video</h3>
   <ol class="steps">
-    <li><b>Open the video and click Rewrite.</b> Ask for a new joke, follow a YouTube video, or say what to change.</li>
-    <li><b>Compare.</b> The new script shows beside the old one. The number, date and title stay.</li>
+    <li><b>Open Rewrite, under the title.</b> Ask for a new joke on the same idea, follow a YouTube video, or say what to change in your own words.</li>
+    <li><b>Compare.</b> The new script shows beside yours. The number, date and title stay.</li>
     <li><b>Choose.</b> Use the new version replaces your script. It doesn't render.</li>
   </ol>
+  <figure class="shot"><picture><source srcset="/help/rewrite-dark.webp" media="(prefers-color-scheme: dark)"><img src="/help/rewrite-light.webp" width="924" height="677" loading="lazy" alt="Rewrite: the script as it is now beside the new version, with Keep mine and Use the new version."></picture><figcaption>Both scripts, side by side.</figcaption></figure>
   <p>An approved or uploaded video can't be rewritten.</p>
-  <p class="next"><a href="#start">&lsaquo; Start here</a><a href="#creative">Creative &rsaquo;</a></p>
+
+  <h3 id="several">Several at once</h3>
+  <ol class="steps">
+    <li><b>Write scripts.</b> In the list, open Ideas and click Select. Tick the ones you want, then Write scripts. New ideas swaps the ticked ones, and Remove takes them out.</li>
+    <li><b>Render.</b> Open To render and click Render several. All of them show on one page, to read before you start.</li>
+  </ol>
+  <figure class="shot"><picture><source srcset="/help/several-dark.webp" media="(prefers-color-scheme: dark)"><img src="/help/several-light.webp" width="400" height="818" loading="lazy" alt="The list on Ideas with two ticked, and None, New ideas, Remove and Write 2 scripts below."></picture><figcaption>Two ideas ticked.</figcaption></figure>
+
+  <h3 id="change-number">Change number</h3>
+  <p>The number sets the day a video goes out. Click Change number, then choose New for a number at the end, or another video to exchange with. A number whose day has passed is fixed.</p>
+  <figure class="shot"><picture><source srcset="/help/number-dark.webp" media="(prefers-color-scheme: dark)"><img src="/help/number-light.webp" width="924" height="156" loading="lazy" alt="The top of a video's page with a menu to choose another number, and Move."></picture><figcaption>Choose where it goes, then Move.</figcaption></figure>
+
+  <h3 id="advanced">Advanced</h3>
+  <p>The settings of the workflow itself, for this video only. Each one starts at the project's value. Change one at a time, so you can see what it does.</p>
+  <figure class="shot"><picture><source srcset="/help/advanced-dark.webp" media="(prefers-color-scheme: dark)"><img src="/help/advanced-light.webp" width="894" height="808" loading="lazy" alt="Advanced: Memory with frames and tiles, Look with guidance, sampler and picture weight for each pass, and More."></picture><figcaption>What is listed depends on the workflow.</figcaption></figure>
+  <dl class="ref">
+    <div><dt>Memory: frames at a time, tile size</dt><dd>Lower needs less GPU memory. Try these when a render runs out of memory.</dd></div>
+    <div><dt>Memory: frames shared, tile overlap</dt><dd>Raise the first if brightness jumps every few seconds, the second if you see seams.</dd></div>
+    <div><dt>LoRAs</dt><dd>Small add-ons to the model. Switch one off, or set how much it counts.</dd></div>
+    <div><dt>Model</dt><dd>The file that draws the video. A smaller one needs less memory and can lose detail.</dd></div>
+    <div><dt>Steps</dt><dd>Rounds of drawing. More takes longer. Distilled models are made for few.</dd></div>
+    <div><dt>Guidance</dt><dd>How strictly the video follows the script. Too high looks harsh. At 1 the negative prompt does nothing.</dd></div>
+    <div><dt>Sampler, scheduler, shift</dt><dd>How the drawing steps are taken. They change movement and detail.</dd></div>
+    <div><dt>Picture weight</dt><dd>How closely the video keeps to your picture.</dd></div>
+    <div><dt>Picture compression</dt><dd>Higher often gives more movement and follows the picture less.</dd></div>
+  </dl>
+
+  <h3 id="keys">Keyboard</h3>
+  <p>Click the player first.</p>
+  <dl class="ref keys">
+    <div><dt><kbd>Space</kbd> <kbd>K</kbd></dt><dd>Play or pause</dd></div>
+    <div><dt><kbd>&larr;</kbd> <kbd>&rarr;</kbd></dt><dd>One frame back or on</dd></div>
+    <div><dt><kbd>J</kbd> <kbd>L</kbd></dt><dd>One second back or on</dd></div>
+    <div><dt><kbd>&uarr;</kbd> <kbd>&darr;</kbd></dt><dd>Previous or next video</dd></div>
+    <div><dt><kbd>N</kbd></dt><dd>Add a note</dd></div>
+    <div><dt><kbd>M</kbd></dt><dd>Sound on or off</dd></div>
+    <div><dt><kbd>F</kbd></dt><dd>Full screen</dd></div>
+    <div><dt><kbd>Esc</kbd></dt><dd>Leave full screen</dd></div>
+  </dl>
+
+  <details class="all"><summary>Every control on a video's page and in the list</summary>
+  <dl class="ref">
+    <div><dt>To do, To render, Ideas, Uploaded, All</dt><dd>What the list shows.</dd></div>
+    <div><dt>Needs you</dt><dd>What waits for you: videos to watch, render, write or upload.</dd></div>
+    <div><dt>The plan</dt><dd>The next videos in date order.</dd></div>
+    <div><dt>Add ideas</dt><dd>Opens Ideas.</dd></div>
+    <div><dt>Import from YouTube</dt><dd>In a project that looks after a channel. Brings in the videos it doesn't have yet.</dd></div>
+    <div><dt>Fill missing links</dt><dd>Under Uploaded. Finds the YouTube link of videos that have none here.</dd></div>
+    <div><dt>Set up</dt><dd>Turns a project that looks after a channel into one that also makes new videos.</dd></div>
+    <div><dt>Script format</dt><dd>Timeline, Paragraph or Screenplay, for this video. What is written stays.</dd></div>
+    <div><dt>Show as text</dt><dd>The script as it is sent to the video model.</dd></div>
+    <div><dt>Add a section, Remove</dt><dd>Add a part with what happens and what is said, or take one out.</dd></div>
+    <div><dt>Negative prompt</dt><dd>What the video should leave out. Keep it short. Some workflows ignore it.</dd></div>
+    <div><dt>AI direction</dt><dd>A wish for the AI when it writes the empty fields. It isn't saved.</dd></div>
+    <div><dt>Description, tags</dt><dd>What YouTube shows and stores with the video.</dd></div>
+    <div><dt>Use the default</dt><dd>Goes back to the project's workflow.</dd></div>
+    <div><dt>Show the generated text</dt><dd>Opens the fields the AI fills in. On an uploaded video it is Show the workflow and script.</dd></div>
+    <div><dt>Save text</dt><dd>Keeps what you typed. It calls no AI and renders nothing.</dd></div>
+    <div><dt>Revert</dt><dd>Drops the changes you haven't saved.</dd></div>
+    <div><dt>Clear script</dt><dd>Deletes the script. The idea and any video stay.</dd></div>
+    <div><dt>New motion</dt><dd>Renders again with new seeds, so the movement differs.</dd></div>
+    <div><dt>1&times;, &frac12;&times;, &frac14;&times;</dt><dd>How fast the player plays.</dd></div>
+    <div><dt>Note</dt><dd>Say what is wrong at this moment. The AI changes the script and the video is rendered again.</dd></div>
+    <div><dt>Move back to Active</dt><dd>Takes the approval back, so you can change the video.</dd></div>
+    <div><dt>Delete</dt><dd>Asks whether to delete this version, so the one before it comes back, or all of them.</dd></div>
+    <div><dt>Rename, Renumber</dt><dd>Shown when a video no longer fits its number: give it the new title, or another number.</dd></div>
+    <div><dt>Update YouTube</dt><dd>Sends this video's text again. The video and its date stay.</dd></div>
+    <div><dt>Change link</dt><dd>Corrects which YouTube video this one is.</dd></div>
+    <div><dt>Delete server copy</dt><dd>Frees the space of an uploaded video. YouTube keeps it, and it plays from there.</dd></div>
+  </dl></details>
+  <p class="next"><a href="#start">&lsaquo; Start here</a><a href="#ideas">Ideas &rsaquo;</a></p>
+</section>
+
+<section id="ideas">
+  <h2>Ideas</h2>
+  <p class="lead">Choose where ideas come from. New ones fill the empty numbers first, then go at the end.</p>
+  <figure class="shot"><picture><source srcset="/help/ideas-dark.webp" media="(prefers-color-scheme: dark)"><img src="/help/ideas-light.webp" width="1440" height="900" loading="lazy" alt="Ideas: four sources to choose from, How many with Research and add ideas, and the ideas waiting for a script."></picture><figcaption>Four sources, and the ideas waiting for a script.</figcaption></figure>
+  <h3 id="idea-web">The web</h3>
+  <p>Say how many ideas you want, then click Research &amp; add ideas. The AI looks up what works in your genre. It takes a minute or two.</p>
+  <h3 id="idea-top">Top videos on YouTube</h3>
+  <ol class="steps">
+    <li><b>Search.</b> Words is optional. Published and Length narrow it down, and Same category keeps to your channel's kind of video.</li>
+    <li><b>Tick up to 5.</b> Click a picture to play its video first.</li>
+    <li><b>Click Watch and write ideas.</b> The button counts the ticked ones. Each ticked video becomes one idea of your own. This is one billed Gemini call per video.</li>
+  </ol>
+  <figure class="shot"><picture><source srcset="/help/top-videos-dark.webp" media="(prefers-color-scheme: dark)"><img src="/help/top-videos-light.webp" width="1291" height="505" loading="lazy" alt="A search with four videos found, two of them ticked, each with its channel, length, views and likes."></picture><figcaption>Made-up results, two ticked.</figcaption></figure>
+  <h3 id="idea-link">A YouTube link</h3>
+  <ol class="steps">
+    <li><b>Paste a link and click Watch.</b> Half an hour of video takes about 3 minutes. It is one billed Gemini call.</li>
+    <li><b>Tick clips.</b> Click a time to see the clip on YouTube first, as some descriptions are wrong.</li>
+    <li><b>Click Write ideas.</b> Each clip becomes an idea with a link back to it.</li>
+  </ol>
+  <figure class="shot"><picture><source srcset="/help/clips-dark.webp" media="(prefers-color-scheme: dark)"><img src="/help/clips-light.webp" width="619" height="523" loading="lazy" alt="A YouTube link: a link and Watch, then the clips found, each with a tick, what happens in it and its time, and Write 2 ideas."></picture><figcaption>Two clips ticked, to make two ideas.</figcaption></figure>
+  <h3 id="idea-best">Your own best</h3>
+  <p>Writes more like what worked here, from the titles and tags of your best videos. You can include the best ones of your other projects. It needs numbers, so click Refresh on <a href="#numbers">Numbers</a> first.</p>
+  <h3 id="idea-list">Edit the list</h3>
+  <p>Change an idea's text and click Save, or Remove it. Its number stays, empty, until a new idea fills it.</p>
+  <figure class="shot"><picture><source srcset="/help/idea-list-dark.webp" media="(prefers-color-scheme: dark)"><img src="/help/idea-list-light.webp" width="720" height="572" loading="lazy" alt="The list of ideas: one per number, each with its text, Save and Remove."></picture><figcaption>The ideas without a script.</figcaption></figure>
+  <p class="next"><a href="#videos">&lsaquo; Videos</a><a href="#creative">Creative &rsaquo;</a></p>
 </section>
 
 <section id="creative">
   <h2>Creative</h2>
   <p class="lead">What the channel is, what its videos are like, and its rules. It is sent with every idea and script of this project.</p>
   <ol class="steps">
-    <li><b>Describe the channel.</b> Its genre, its looks (each video gets one at random) and what every idea must have.</li>
-    <li><b>Set the video.</b> Length, picture size, and the workflow new videos start with. Advanced has that workflow's own settings.</li>
-    <li><b>Write the rules.</b> Each one is optional. An empty rule sends nothing.</li>
-    <li><b>Save.</b> One Save, at the bottom, keeps it all.</li>
+    <li><b>Describe the channel.</b> Its genre, its looks and what every idea must have.</li>
   </ol>
-  <figure class="shot">
-    <picture><source srcset="/help/creative-dark.webp" media="(prefers-color-scheme: dark)"><img src="/help/creative-light.webp" width="1000" height="900" loading="lazy" alt="The Creative page: The channel with Genre, Looks and Every idea must have, then Video with Length and Picture size, and the Save bar."></picture>
-    <figcaption>Creative, with Save at the bottom.</figcaption>
-  </figure>
-  <div class="know">
-    <h3>Good to know</h3>
-    <ul>
-      <li>Draft from a sentence fills the parts you tick. It saves nothing: check them, then Save.</li>
-      <li>Check the rules finds rules that clash or are missing.</li>
-      <li>Find the joke first is for funny channels: the AI thinks of six jokes, picks one and writes the script around it. Kinds of joke sets which ones it may use.</li>
-      <li>Use for all unapproved gives the default workflow to every video not yet approved.</li>
-      <li>Each ? says what its field does and what it is sent with.</li>
-      <li>Leaving with changes not saved asks first.</li>
-    </ul>
-  </div>
-  <p class="next"><a href="#videos">&lsaquo; Videos</a><a href="#publish">Publish &rsaquo;</a></p>
+  <figure class="shot"><picture><source srcset="/help/creative-channel-dark.webp" media="(prefers-color-scheme: dark)"><img src="/help/creative-channel-light.webp" width="896" height="960" loading="lazy" alt="The channel: Genre, Find the joke first with six kinds of joke, Looks, and Every idea must have."></picture><figcaption>The channel.</figcaption></figure>
+  <dl class="ref">
+    <div><dt>Genre</dt><dd>The kind of channel in a word or two, such as comedy or cooking.</dd></div>
+    <div><dt>Find the joke first</dt><dd>For funny channels. The AI thinks of six jokes, picks one and writes the script around it. That is two more short requests per script.</dd></div>
+    <div><dt>Kinds of joke</dt><dd>Which ones it may use: Denial, Mix-up, Backfire, Late reveal, Wrong size, Turned tables.</dd></div>
+    <div><dt>Looks</dt><dd>How the videos look. Each video gets one of them at random.</dd></div>
+    <div><dt>Every idea must have</dt><dd>What no idea may miss, such as one animal and one problem.</dd></div>
+  </dl>
+  <ol class="steps" start="2">
+    <li><b>Set the video.</b> Length, format, size and the workflow new videos start with.</li>
+  </ol>
+  <figure class="shot"><picture><source srcset="/help/creative-video-dark.webp" media="(prefers-color-scheme: dark)"><img src="/help/creative-video-light.webp" width="896" height="613" loading="lazy" alt="Video: Length, Script format, Picture size, Default workflow and Picture weights."></picture><figcaption>The video.</figcaption></figure>
+  <dl class="ref">
+    <div><dt>Length</dt><dd>15 seconds to 90 minutes, or Custom. The whole video is one render, so a long one needs a GPU that can do it.</dd></div>
+    <div><dt>Script format</dt><dd>Timeline has timed steps, Paragraph is one flowing text, Screenplay reads like a film script. If a video mixes up the order or the voices, try another one.</dd></div>
+    <div><dt>Picture size</dt><dd>Width and height in pixels. Tall suits Shorts. Bigger takes longer.</dd></div>
+    <div><dt>Default workflow</dt><dd>What new videos are made with. Use for all unapproved gives it to the ones you have.</dd></div>
+    <div><dt>Advanced</dt><dd>The workflow's own settings, for every video here. See <a href="#advanced">Advanced</a>.</dd></div>
+    <div><dt>Picture weights</dt><dd>How closely videos keep to the first, middle and last picture.</dd></div>
+  </dl>
+  <ol class="steps" start="3">
+    <li><b>Write the rules.</b> Each one is optional, and an empty rule sends nothing. All of them together can have 1000 words.</li>
+  </ol>
+  <figure class="shot"><picture><source srcset="/help/creative-rules-dark.webp" media="(prefers-color-scheme: dark)"><img src="/help/creative-rules-light.webp" width="896" height="670" loading="lazy" alt="Rules: seven of them, the first one open to write in, with the word count at the top."></picture><figcaption>Seven rules, one open.</figcaption></figure>
+  <dl class="ref">
+    <div><dt>Premise, atmosphere &amp; tone</dt><dd>What makes a good video here: tone, humour, what is off limits.</dd></div>
+    <div><dt>Variety &amp; exclusions</dt><dd>What changes from video to video, and what is never used.</dd></div>
+    <div><dt>Dialogue &amp; audio</dt><dd>Who speaks and how they sound.</dd></div>
+    <div><dt>Structure, action &amp; timing</dt><dd>Shots, camera and ending.</dd></div>
+    <div><dt>Anatomy accuracy</dt><dd>How characters look, and keep looking.</dd></div>
+    <div><dt>fml2v prompt structure</dt><dd>How the pictures of a three-picture video are described.</dd></div>
+    <div><dt>Negative-prompt baseline</dt><dd>Words every negative prompt starts with.</dd></div>
+  </dl>
+  <ol class="steps" start="4">
+    <li><b>Save.</b> One Save at the bottom keeps it all. Undo goes back to what was saved.</li>
+  </ol>
+  <h3 id="creative-help">Let the AI help</h3>
+  <p>Draft from a sentence fills the parts you tick. Nothing is saved until you click Save. Check the rules finds rules that clash or are missing.</p>
+  <figure class="shot"><picture><source srcset="/help/creative-ai-dark.webp" media="(prefers-color-scheme: dark)"><img src="/help/creative-ai-light.webp" width="528" height="545" loading="lazy" alt="Draft with AI: a box for the channel in a sentence or two, what to fill in, and Draft."></picture><figcaption>Describe the channel, then Draft.</figcaption></figure>
+  <p class="next"><a href="#ideas">&lsaquo; Ideas</a><a href="#publish">Publish &rsaquo;</a></p>
 </section>
 
 <section id="publish">
   <h2>Publish</h2>
   <p class="lead">Sends approved videos to YouTube. Each one goes out on its own day, in number order.</p>
   <ol class="steps">
-    <li><b>Tick the videos to send.</b> Each shows the day it goes out. An orange line is an earlier video not approved yet. Its day comes first, so click Open to finish it.</li>
+    <li><b>Tick the videos to send.</b> Each shows the day it goes out. An orange line is an earlier video that isn't approved yet. Its day comes first, so click Open to finish it.</li>
   </ol>
-  <figure class="shot">
-    <picture><source srcset="/help/publish-dark.webp" media="(prefers-color-scheme: dark)"><img src="/help/publish-light.webp" width="1000" height="900" loading="lazy" alt="Publish: Ready to upload with one video to tick, On YouTube below, and the Upload bar."></picture>
-    <figcaption>Publish, with one video ready to tick.</figcaption>
-  </figure>
+  <figure class="shot"><picture><source srcset="/help/publish-dark.webp" media="(prefers-color-scheme: dark)"><img src="/help/publish-light.webp" width="1000" height="900" loading="lazy" alt="Publish: Ready to upload with one video to tick, On YouTube below, and the Upload bar."></picture><figcaption>Publish, with one video ready to tick.</figcaption></figure>
   <ol class="steps" start="2">
-    <li><b>Click Upload.</b> Check the list and the dates, then click Upload again. Each goes up private, and YouTube makes it public at its time. The bar at the bottom shows how far it is, with a log to open. You can close the page meanwhile.</li>
+    <li><b>Click Upload.</b> Check the list and the dates, then click Upload again. Each video goes up private, and YouTube makes it public at its time. You can close the page meanwhile.</li>
   </ol>
-  <figure class="shot">
-    <picture><source srcset="/help/upload-dark.webp" media="(prefers-color-scheme: dark)"><img src="/help/upload-light.webp" width="1000" height="900" loading="lazy" alt="The upload question over Publish: the video and its date, with Cancel and Upload 1."></picture>
-    <figcaption>Nothing is sent before this second Upload.</figcaption>
-  </figure>
-  <ol class="steps" start="3">
-    <li><b>Set it up once.</b> The rows under Settings, at the foot of Publish: Channel, Schedule, Video details and Description. Click one to change it.</li>
-  </ol>
-  <figure class="shot">
-    <picture><source srcset="/help/publish-settings-dark.webp" media="(prefers-color-scheme: dark)"><img src="/help/publish-settings-light.webp" width="896" height="367" loading="lazy" alt="Publish settings: Channel, Schedule, Video details and Description, each with what it is set to."></picture>
-    <figcaption>Each row shows what it is set to.</figcaption>
-  </figure>
-  <div class="know">
-    <h3>Good to know</h3>
-    <ul>
-      <li>Videos already on YouTube keep their day.</li>
-      <li>Update details sends the title, description, tags and labels again. The video and its date stay.</li>
-      <li>Move to the schedule's dates gives scheduled videos new dates from the schedule. Public ones stay.</li>
-      <li>Compare with YouTube lists where the tool and the channel differ, and can put them in step.</li>
-      <li>Correct text in the tool, then Update details. A change made only in YouTube Studio is lost the next time the tool sends its text.</li>
-    </ul>
-  </div>
+  <figure class="shot"><picture><source srcset="/help/upload-dark.webp" media="(prefers-color-scheme: dark)"><img src="/help/upload-light.webp" width="1000" height="900" loading="lazy" alt="The upload question over Publish: the video and its date, with Cancel and Upload 1."></picture><figcaption>Nothing is sent before this second Upload.</figcaption></figure>
+  <h3 id="update-youtube">Change what is already on YouTube</h3>
+  <p>Correct the text here, then send it. A change made only in YouTube Studio is lost the next time the tool sends its text.</p>
+  <dl class="ref">
+    <div><dt>Update YouTube</dt><dd>On one video's page. Sends its title, description, tags and labels.</dd></div>
+    <div><dt>Update details</dt><dd>On Publish, for several videos. The videos and their dates stay.</dd></div>
+    <div><dt>Move to the schedule's dates</dt><dd>Gives scheduled videos the dates the schedule has now. Public ones stay.</dd></div>
+    <div><dt>Compare with YouTube</dt><dd>Lists where the tool and the channel differ.</dd></div>
+  </dl>
+  <h3 id="publish-settings">Set it up once</h3>
+  <p>The rows under Settings, at the foot of Publish, open these four parts. They belong to this project.</p>
+  <figure class="shot"><picture><source srcset="/help/publish-settings-dark.webp" media="(prefers-color-scheme: dark)"><img src="/help/publish-settings-light.webp" width="896" height="367" loading="lazy" alt="Publish settings: Channel, Schedule, Video details and Description, each with what it is set to."></picture><figcaption>Each row shows what it is set to.</figcaption></figure>
+  <figure class="shot"><picture><source srcset="/help/publish-channel-dark.webp" media="(prefers-color-scheme: dark)"><img src="/help/publish-channel-light.webp" width="896" height="247" loading="lazy" alt="Channel: the connection, Connect, and Channel handle."></picture><figcaption>Channel</figcaption></figure>
+  <dl class="ref">
+    <div><dt>Connect</dt><dd>Signs in with Google and links this project to its channel.</dd></div>
+    <div><dt>Channel handle</dt><dd>The channel this project uploads to. An upload to any other is refused.</dd></div>
+  </dl>
+  <figure class="shot"><picture><source srcset="/help/publish-schedule-dark.webp" media="(prefers-color-scheme: dark)"><img src="/help/publish-schedule-light.webp" width="896" height="432" loading="lazy" alt="Schedule: a switch, the days, the time and time zone, and which number goes out on which date."></picture><figcaption>Schedule</figcaption></figure>
+  <dl class="ref">
+    <div><dt>Schedule</dt><dd>Off, each video goes up at once with the privacy you choose: Private, Unlisted or Public.</dd></div>
+    <div><dt>Goes out on</dt><dd>The days a video goes out. Each takes the next free day, in number order.</dd></div>
+    <div><dt>Time, Time zone</dt><dd>When each video goes public.</dd></div>
+    <div><dt>Counts from</dt><dd>A number and its date. Every later date is counted from here.</dd></div>
+  </dl>
+  <figure class="shot"><picture><source srcset="/help/publish-details-dark.webp" media="(prefers-color-scheme: dark)"><img src="/help/publish-details-light.webp" width="896" height="373" loading="lazy" alt="Video details: what each video is called, Category, Language, Made for kids and AI label."></picture><figcaption>Video details</figcaption></figure>
+  <dl class="ref">
+    <div><dt>Each video is called</dt><dd>The word before the number, such as Recipe #12. The tool uses it too.</dd></div>
+    <div><dt>Category, Language</dt><dd>What YouTube is told for every upload.</dd></div>
+    <div><dt>Made for kids</dt><dd>YouTube's own setting, required by law. It turns off comments and personalised ads.</dd></div>
+    <div><dt>AI label</dt><dd>YouTube's label for realistic AI video. The ? says when it is needed.</dd></div>
+  </dl>
+  <figure class="shot"><picture><source srcset="/help/publish-description-dark.webp" media="(prefers-color-scheme: dark)"><img src="/help/publish-description-light.webp" width="896" height="393" loading="lazy" alt="Description: Footer, Credit Dream Pipeline, Model in the credit and Extra tags."></picture><figcaption>Description</figcaption></figure>
+  <dl class="ref">
+    <div><dt>Footer</dt><dd>Added to the end of every description.</dd></div>
+    <div><dt>Credit Dream Pipeline</dt><dd>Adds a line naming the tool and the video model. You can switch it off.</dd></div>
+    <div><dt>Model in the credit</dt><dd>Empty names the model of the workflow.</dd></div>
+    <div><dt>Extra tags</dt><dd>Added to every video's own tags.</dd></div>
+  </dl>
   <p class="next"><a href="#creative">&lsaquo; Creative</a><a href="#numbers">Numbers &rsaquo;</a></p>
 </section>
 
@@ -206,24 +363,28 @@
   <p class="lead">How the channel's videos are doing, from YouTube.</p>
   <ol class="steps">
     <li><b>Click Refresh.</b> It fetches the latest numbers. The date beside it turns orange when they are old.</li>
-    <li><b>Read the cards.</b> Stay rate: viewers who stayed to watch, out of all views. 7-day and 30-day views: what each video got in its first 7 or 30 days, so new and old videos compare fairly.</li>
-    <li><b>Look at the days.</b> Bars are each day's views; the line is the 7-day average. Click a bar for its day.</li>
+    <li><b>Read the cards.</b> Each shows the middle value of your videos, so one hit barely moves it.</li>
+    <li><b>Click a bar or a dot.</b> It shows that day or that video.</li>
   </ol>
-  <figure class="shot">
-    <picture><source srcset="/help/numbers-dark.webp" media="(prefers-color-scheme: dark)"><img src="/help/numbers-light.webp" width="1440" height="900" loading="lazy" alt="Numbers: Refresh, the cards Stay rate, 7-day views, 30-day views and Public, and the Daily views chart."></picture>
-    <figcaption>Numbers, just refreshed.</figcaption>
-  </figure>
-  <div class="know">
-    <h3>Good to know</h3>
-    <ul>
-      <li>Compare with the top videos on YouTube puts the most watched videos of any channel beside yours. Nothing found there is saved.</li>
-      <li>Look closer has Gemini watch the ticked videos and your top one, and say how each is made. Each is one billed call.</li>
-      <li>The cards show medians, so one hit barely moves them.</li>
-      <li>Scheduled and private videos are left out.</li>
-      <li>Stay rate counts only videos with 30 or more views.</li>
-      <li>Each card says how many videos it is drawn from. Under 5 is too few to go by.</li>
-    </ul>
-  </div>
+  <figure class="shot"><picture><source srcset="/help/numbers-dark.webp" media="(prefers-color-scheme: dark)"><img src="/help/numbers-light.webp" width="1440" height="900" loading="lazy" alt="Numbers: Refresh, the cards Stay rate, 7-day views, 30-day views and Public, and the Daily views chart."></picture><figcaption>Numbers, just refreshed.</figcaption></figure>
+  <dl class="ref">
+    <div><dt>Stay rate</dt><dd>Viewers who stayed to watch, out of all views. It counts videos with 30 or more views.</dd></div>
+    <div><dt>7-day views, 30-day views</dt><dd>What each video got in its first 7 or 30 days, so new and old ones compare fairly.</dd></div>
+    <div><dt>Public</dt><dd>How many videos are out. Scheduled and private ones are left out of every figure.</dd></div>
+    <div><dt>Daily views</dt><dd>Bars are days, the line is the 7-day average. Choose 28 days, 90 days or All, or load other dates.</dd></div>
+    <div><dt>First 30 days</dt><dd>How views grew after each upload.</dd></div>
+    <div><dt>Stay rate and views</dt><dd>One dot per video, to find the ones people watch but YouTube doesn't show, and the reverse.</dd></div>
+    <div><dt>Stay rate over time</dt><dd>Whether newer videos hold people better.</dd></div>
+  </dl>
+  <figure class="shot"><picture><source srcset="/help/numbers-list-dark.webp" media="(prefers-color-scheme: dark)"><img src="/help/numbers-list-light.webp" width="1291" height="679" loading="lazy" alt="The list of videos, sorted by stay rate, with their views and likes."></picture><figcaption>Sort by stay rate, first 7 days, views or date.</figcaption></figure>
+  <h3 id="what-works">What works</h3>
+  <p>Compares groups of 5 or more videos by workflow and by tag. A tag on nearly every video is left out.</p>
+  <figure class="shot"><picture><source srcset="/help/numbers-works-dark.webp" media="(prefers-color-scheme: dark)"><img src="/help/numbers-works-light.webp" width="1291" height="435" loading="lazy" alt="What works: a table by workflow and a table by tag, each with stay rate, 7 days and views."></picture><figcaption>By workflow and by tag.</figcaption></figure>
+  <h3 id="ai-review">AI review</h3>
+  <p>Get AI review reads the numbers and suggests what to try next. Judge best by decides what counts as good: stay rate, reach, or both.</p>
+  <figure class="shot"><picture><source srcset="/help/numbers-review-dark.webp" media="(prefers-color-scheme: dark)"><img src="/help/numbers-review-light.webp" width="1291" height="171" loading="lazy" alt="AI review: Get AI review, and Judge best by with Stay rate, Reach and Both."></picture><figcaption>AI review</figcaption></figure>
+  <h3 id="compare-top">Compare with the top videos on YouTube</h3>
+  <p>Puts the most watched videos of any channel beside yours. Look closer has Gemini watch the ticked ones and your top one, and say how each is made. Each is one billed call. Use as guides takes the ticked ones to Ideas. Nothing found is saved.</p>
   <p class="next"><a href="#publish">&lsaquo; Publish</a><a href="#chat">Chat &rsaquo;</a></p>
 </section>
 
@@ -231,61 +392,92 @@
   <h2>Chat</h2>
   <p class="lead">Ask about the tool, or have it draft text for a video.</p>
   <ol class="steps">
-    <li><b>Click Chat.</b> It opens on the right, beside the page. On a phone it is under More and covers the page: tap a button in the bar to go back.</li>
-    <li><b>Ask.</b> For example, a new description for #27.</li>
-    <li><b>Check what it proposes.</b> It asks before it renders or deletes anything.</li>
+    <li><b>Click Chat.</b> It opens beside the page. On a phone it is under More: tap a button in the bar to go back.</li>
+    <li><b>Ask.</b> For example, "Write a shorter description for #27".</li>
+    <li><b>Check what it proposes.</b> Apply puts the text into the open video. It asks before it renders or deletes anything.</li>
   </ol>
-  <figure class="shot">
-    <picture><source srcset="/help/chat-dark.webp" media="(prefers-color-scheme: dark)"><img src="/help/chat-light.webp" width="1440" height="900" loading="lazy" alt="Chat open on the right of the window, with its model and a box to ask in, beside the video list and an open video."></picture>
-    <figcaption>Chat, with its model above the box.</figcaption>
-  </figure>
-  <div class="know">
-    <h3>Good to know</h3>
-    <ul>
-      <li>Chat uses the service that writes your scripts. You can choose another model above the box. Gemini is billed.</li>
-      <li>It can look things up on the web.</li>
-    </ul>
-  </div>
-  <p class="next"><a href="#numbers">&lsaquo; Numbers</a><a href="#settings">Settings &rsaquo;</a></p>
+  <figure class="shot"><picture><source srcset="/help/chat-dark.webp" media="(prefers-color-scheme: dark)"><img src="/help/chat-light.webp" width="1440" height="900" loading="lazy" alt="Chat open on the right of the window, with its model and a box to ask in, beside the video list and an open video."></picture><figcaption>Chat, with its model above the box.</figcaption></figure>
+  <p>Chat can look things up on the web, and read and change this project's Creative page. It can't upload. It uses the service that writes your scripts, and the menu above the box picks another model.</p>
+  <p class="next"><a href="#numbers">&lsaquo; Numbers</a><a href="#projects">Projects &rsaquo;</a></p>
+</section>
+
+<section id="projects">
+  <h2>Projects</h2>
+  <p class="lead">One project per channel. Each has its own videos, rules, schedule and YouTube sign-in.</p>
+  <ol class="steps">
+    <li><b>Switch.</b> Click the first button while its list is open, or More, then Switch project.</li>
+  </ol>
+  <figure class="shot"><picture><source srcset="/help/projects-dark.webp" media="(prefers-color-scheme: dark)"><img src="/help/projects-light.webp" width="720" height="420" loading="lazy" alt="The project menu: two projects and Manage projects."></picture><figcaption>Pick a project, or Manage projects.</figcaption></figure>
+  <ol class="steps" start="2">
+    <li><b>Make a new one.</b> Click Manage projects, then New project.</li>
+  </ol>
+  <figure class="shot"><picture><source srcset="/help/new-project-dark.webp" media="(prefers-color-scheme: dark)"><img src="/help/new-project-light.webp" width="576" height="551" loading="lazy" alt="New project: Start a channel or Start from a channel, then the channel, name, word for each video, first date and days."></picture><figcaption>A new project.</figcaption></figure>
+  <dl class="ref">
+    <div><dt>Start a channel</dt><dd>A new series from scratch. The tool then opens Creative, to describe it.</dd></div>
+    <div><dt>YouTube channel</dt><dd>Its address or @handle. You can add it later, on Publish.</dd></div>
+    <div><dt>What to call each video</dt><dd>Such as Episode. The tool uses this word everywhere.</dd></div>
+    <div><dt>First upload date, days</dt><dd>When #1 goes out, and on which days the next ones follow.</dd></div>
+    <div><dt>Rename, Delete</dt><dd>On Manage projects. Delete asks for the name, and removes the project's videos from this server.</dd></div>
+  </dl>
+  <h3 id="from-channel">Start from a channel</h3>
+  <p>For a channel that already has videos.</p>
+  <ol class="steps">
+    <li><b>Type the channel's address.</b> Then click Continue.</li>
+    <li><b>Click Start.</b> You sign in to YouTube. The tool then brings in the videos, fetches their numbers and drafts a premise from the best ones. Nothing on YouTube changes.</li>
+    <li><b>Check what it suggests.</b> Say what to change and click Redraft for another premise.</li>
+    <li><b>Click Set up project.</b> Switch off Make new videos here too if you only want to look after the ones there are.</li>
+  </ol>
+  <p class="next"><a href="#chat">&lsaquo; Chat</a><a href="#settings">Settings &rsaquo;</a></p>
 </section>
 
 <section id="settings">
   <h2>Settings</h2>
-  <p class="lead">The tool's own settings, shared by every project. Each row says what it is set to.</p>
+  <p class="lead">The tool's own settings, shared by every project. Each change is saved as you make it.</p>
   <ol class="steps">
-    <li><b>Open More, then Settings.</b> Settings opens over the page. The card at the top says what to fix first.</li>
+    <li><b>Open More, then Settings.</b> The card at the top says what to fix first.</li>
     <li><b>Click a row with a red dot.</b> It says what is wrong and what to do.</li>
-    <li><b>Change what you need.</b> Each change is saved as you make it.</li>
   </ol>
-  <figure class="shot">
-    <picture><source srcset="/help/settings-dark.webp" media="(prefers-color-scheme: dark)"><img src="/help/settings-light.webp" width="608" height="868" loading="lazy" alt="Settings over the page: the card saying 2 connections need you, then Connections with Ollama open, and AI services."></picture>
-    <figcaption>Settings. Rows with a dot are connections.</figcaption>
-  </figure>
+  <figure class="shot"><picture><source srcset="/help/settings-dark.webp" media="(prefers-color-scheme: dark)"><img src="/help/settings-light.webp" width="608" height="868" loading="lazy" alt="Settings over the page: the card saying 2 connections need you, then Connections with Ollama open, and AI services."></picture><figcaption>Settings. Rows with a dot are connections.</figcaption></figure>
 
   <h3 id="ai-services">Choose the AI services</h3>
-  <p>Each job has one default. ComfyUI and Ollama are free and run on your own machines. Gemini is billed.</p>
-  <ol class="steps">
-    <li><b>Write with.</b> Ollama or Gemini writes ideas and scripts and answers in Chat. The same one checks pictures, unless you choose another.</li>
-    <li><b>Draw with.</b> ComfyUI or Gemini draws the pictures. On a video's page you can choose the other for one picture.</li>
-    <li><b>Render with.</b> The workflow new videos start with. The list is the video workflows saved in ComfyUI: save one there, then click Check again.</li>
-  </ol>
+  <p>ComfyUI and Ollama are free and run on your own machines. Gemini is Google's, and billed per call.</p>
+  <figure class="shot"><picture><source srcset="/help/settings-write-dark.webp" media="(prefers-color-scheme: dark)"><img src="/help/settings-write-light.webp" width="532" height="523" loading="lazy" alt="Write with: Ollama or Gemini and its model, who checks the pictures, and Learn from top videos."></picture><figcaption>Write with</figcaption></figure>
+  <dl class="ref">
+    <div><dt>Write with</dt><dd>Ollama or Gemini writes ideas and scripts, and answers in Chat. Model picks which one.</dd></div>
+    <div><dt>Pictures checked by</dt><dd>Who looks at each picture before the render. It needs a model that can see pictures.</dd></div>
+    <div><dt>Learn from top videos</dt><dd>Ideas and scripts borrow style from your best titles and tags. Include their scripts reads those too.</dd></div>
+    <div><dt>Draw with</dt><dd>ComfyUI or Gemini draws the pictures. On a video's page you can choose the other for one picture.</dd></div>
+    <div><dt>Render with</dt><dd>The model and workflow new videos start with. Use for all unapproved gives it to the ones you have.</dd></div>
+  </dl>
+  <figure class="shot"><picture><source srcset="/help/settings-render-dark.webp" media="(prefers-color-scheme: dark)"><img src="/help/settings-render-light.webp" width="532" height="388" loading="lazy" alt="Render with: Default model, Default workflow, whether it is installed, and Use for all unapproved."></picture><figcaption>Render with</figcaption></figure>
 
   <h3 id="setup-comfyui">Connect ComfyUI</h3>
-  <p>ComfyUI runs on the GPU machine. It draws the pictures and renders the videos.</p>
+  <p>ComfyUI runs on the machine with the graphics card. It draws the pictures and renders the videos.</p>
   <ol class="steps">
-    <li><b>Start ComfyUI on the GPU machine.</b></li>
-    <li><b>Type its address.</b> In Settings, ComfyUI, for example <code>http://gpu-machine:8188</code>. Then click Check.</li>
-    <li><b>Read the file list.</b> It names any model file the workflow needs that ComfyUI doesn't have, with a link where there is one. Click Check again after adding them.</li>
+    <li><b>Start ComfyUI.</b> If the tool runs on another machine, start ComfyUI with <code>--listen</code> so it can be reached.</li>
+    <li><b>Type its address.</b> For example <code>http://gpu-machine:8188</code>. Then click Check.</li>
+    <li><b>Save a video workflow in ComfyUI.</b> The tool lists the ones saved there. In Render with, click Check again after saving one.</li>
+    <li><b>Read the file list.</b> It names any model file the workflow needs that ComfyUI doesn't have, with a link where there is one.</li>
+  </ol>
+  <figure class="shot"><picture><source srcset="/help/settings-comfyui-dark.webp" media="(prefers-color-scheme: dark)"><img src="/help/settings-comfyui-light.webp" width="532" height="296" loading="lazy" alt="The ComfyUI row: Address with Check, and Check files again."></picture><figcaption>The ComfyUI row.</figcaption></figure>
+
+  <h3 id="setup-ollama">Connect Ollama</h3>
+  <ol class="steps">
+    <li><b>Install Ollama.</b> It is at <code>ollama.com</code>. Any machine on your network will do.</li>
+    <li><b>Download a model.</b> One that writes, and one that can see pictures. Some do both.</li>
+    <li><b>Type the address.</b> For example <code>http://gpu-machine:11434</code>. Then click Check.</li>
   </ol>
 
   <h3 id="setup-gemini">Get a Gemini key</h3>
-  <p>Gemini is Google's online AI. It can write, check pictures and draw them. Each call is billed.</p>
+  <p>Gemini can write, check pictures, draw them and watch YouTube videos. Each call is billed by Google.</p>
   <ol class="steps">
     <li><b>Open Google AI Studio.</b> It is at <code>aistudio.google.com</code>. Sign in with your Google account.</li>
     <li><b>Create an API key.</b> Copy it.</li>
-    <li><b>Paste it into Settings.</b> Use the Gemini row, then click Save key and Test.</li>
-    <li><b>Set a spend limit.</b> Gemini stops drawing for the rest of the month at that number of pictures. Pictures are then drawn locally.</li>
+    <li><b>Paste it into the Gemini row.</b> Click Save key, then Test.</li>
+    <li><b>Set a spend limit.</b> Gemini stops drawing at that number of pictures a month, and pictures are drawn locally. Writing and watching aren't counted.</li>
   </ol>
+  <figure class="shot"><picture><source srcset="/help/settings-gemini-dark.webp" media="(prefers-color-scheme: dark)"><img src="/help/settings-gemini-light.webp" width="532" height="490" loading="lazy" alt="The Gemini row: API key, Save key, Test, and Spend limit in pictures a month."></picture><figcaption>The Gemini row.</figcaption></figure>
+  <p>Use Gemini, at the top of the row, switches it off without removing the key.</p>
 
   <h3 id="setup-youtube">Get the YouTube file</h3>
   <p>Uploads and Numbers need an app file from Google, <code>client_secret.json</code>. One file serves every project.</p>
@@ -293,42 +485,78 @@
     <li><b>Make a Google Cloud project.</b> The console is at <code>console.cloud.google.com</code>.</li>
     <li><b>Turn on two APIs.</b> YouTube Data API v3 and YouTube Analytics API.</li>
     <li><b>Create a client.</b> Under Google Auth Platform, open Clients. Its type is Web application.</li>
-    <li><b>Add the tool's address.</b> Under Authorized redirect URIs, add the address shown in Settings, YouTube app file. It ends in <code>/youtube-sign-in</code>.</li>
-    <li><b>Save the file in Settings.</b> Download the client's JSON file. In the YouTube app file row, choose it, click Save, then Sign in with Google.</li>
-    <li><b>Connect each project to its channel.</b> On Publish, in the Channel row. The tool refuses another channel than the one the project names.</li>
+    <li><b>Add the tool's address.</b> Under Authorized redirect URIs, add the address shown in the YouTube app file row. It ends in <code>/youtube-sign-in</code>.</li>
+    <li><b>Save the file in Settings.</b> Download the client's JSON file, choose it in the row and click Save.</li>
+    <li><b>Connect each project to its channel.</b> On Publish, in the Channel row.</li>
   </ol>
+  <figure class="shot"><picture><source srcset="/help/settings-youtube-dark.webp" media="(prefers-color-scheme: dark)"><img src="/help/settings-youtube-light.webp" width="532" height="273" loading="lazy" alt="The YouTube app file row: Choose the file."></picture><figcaption>The YouTube app file row.</figcaption></figure>
   <p>If the tool has no https address, make a Desktop app client instead. After you allow access, copy the address the sign-in ends on back into the tool.</p>
   <p>While the app's status at Google is Testing, every sign-in ends after 7 days. Publish app, under Audience, stops that.</p>
-  <div class="know">
-    <h3>Good to know</h3>
-    <ul>
-      <li>An address outside your network gets your prompts and pictures.</li>
-      <li>Colour is kept on each device. Light or dark follows the device.</li>
-      <li>Reset settings puts back the defaults. The Gemini key and the YouTube file stay.</li>
-    </ul>
-  </div>
-  <p class="next"><a href="#chat">&lsaquo; Chat</a><a href="#fails">When something fails &rsaquo;</a></p>
+
+  <h3 id="other-settings">Other settings</h3>
+  <figure class="shot"><picture><source srcset="/help/settings-tool-dark.webp" media="(prefers-color-scheme: dark)"><img src="/help/settings-tool-light.webp" width="566" height="670" loading="lazy" alt="Previous renders kept, Wait for the GPU, Colour, Projects folder and Reset settings."></picture><figcaption>Videos, and This tool.</figcaption></figure>
+  <dl class="ref">
+    <div><dt>Previous renders kept</dt><dd>How many earlier versions each video keeps. 0 keeps none.</dd></div>
+    <div><dt>Wait for the GPU</dt><dd>Before a render, Ollama and ComfyUI are asked to free the GPU. The render waits up to this many seconds.</dd></div>
+    <div><dt>Colour</dt><dd>Ocean, Forest, Sunset, Grape, Rose or Slate, kept on this device. Light or dark follows the device.</dd></div>
+    <div><dt>Projects folder</dt><dd>Where new projects are made. Changing it doesn't move the ones you have.</dd></div>
+    <div><dt>Reset settings</dt><dd>Puts back the defaults. The Gemini key and the YouTube file stay.</dd></div>
+    <div><dt>Check again</dt><dd>Tests every connection once more.</dd></div>
+  </dl>
+  <p class="next"><a href="#projects">&lsaquo; Projects</a><a href="#fails">When something fails &rsaquo;</a></p>
 </section>
 
 <section id="fails">
   <h2>When something fails</h2>
-  <p class="lead">The tool says what stopped and what to do.</p>
-  <ol class="steps">
-    <li><b>The dot at the top is red.</b> Something stopped answering. Click the dot to see what, and since when. A banner says the same, with a button for the fix.</li>
-  </ol>
-  <figure class="shot">
-    <picture><source srcset="/help/banner-dark.webp" media="(prefers-color-scheme: dark)"><img src="/help/banner-light.webp" width="1328" height="70" loading="lazy" alt="A banner: The YouTube sign-in has expired, with Reconnect and Hide."></picture>
-    <figcaption>Hide puts it away until the same thing breaks again.</figcaption>
-  </figure>
-  <ol class="steps" start="2">
-    <li><b>ComfyUI is not answering.</b> Drawing and rendering wait for it. Check that the GPU machine is on.</li>
-    <li><b>The YouTube sign-in expired.</b> Click Reconnect. Until then uploads fail and the numbers stand still.</li>
-    <li><b>A render failed.</b> The card says why, and the video's page has the log. If the GPU ran out of memory, it names the Advanced settings that may help.</li>
-    <li><b>ComfyUI is still busy after a cancel.</b> A banner says so. Wait until it is done, or restart ComfyUI if it stays.</li>
-    <li><b>Writing failed.</b> The card says why. Change the idea or the Creative rules, then write it again.</li>
-    <li><b>Nothing answers at all.</b> The dot says the tool is not answering. It may be restarting, or this device is offline.</li>
-  </ol>
-  <p class="next"><a href="#settings">&lsaquo; Settings</a><a href="#start">Start here &rsaquo;</a></p>
+  <p class="lead">The tool says what stopped and what to do. Click the dot at the top to see what isn't answering, and since when.</p>
+  <figure class="shot"><picture><source srcset="/help/banner-dark.webp" media="(prefers-color-scheme: dark)"><img src="/help/banner-light.webp" width="1328" height="70" loading="lazy" alt="A banner: The YouTube sign-in has expired, with Reconnect and Hide."></picture><figcaption>Hide puts it away until the same thing breaks again.</figcaption></figure>
+  <dl class="ref">
+    <div><dt>ComfyUI is not answering</dt><dd>Drawing and rendering wait for it. Check that the GPU machine is on and ComfyUI is running.</dd></div>
+    <div><dt>The YouTube sign-in expired</dt><dd>Click Reconnect. Until then uploads fail and the numbers stand still.</dd></div>
+    <div><dt>A render failed</dt><dd>The card says why, and the video's page has the log.</dd></div>
+    <div><dt>The GPU ran out of memory</dt><dd>The message names the settings that may help. They are in the video's <a href="#advanced">Advanced</a>, under Memory.</dd></div>
+    <div><dt>A render takes much longer than usual</dt><dd>The card says so. The model may not fit in the GPU's memory.</dd></div>
+    <div><dt>ComfyUI is still busy after a cancel</dt><dd>Wait until it is done, or restart ComfyUI if it stays.</dd></div>
+    <div><dt>Model files are missing</dt><dd>Settings, ComfyUI lists them with links. Put them in ComfyUI's folders, then click Check files again.</dd></div>
+    <div><dt>Writing failed</dt><dd>The card says why. Change the idea or the Creative rules, then write it again.</dd></div>
+    <div><dt>An upload stopped</dt><dd>Publish shows which video, and a button to answer or try again. Log has the details.</dd></div>
+    <div><dt>Nothing answers at all</dt><dd>The tool may be restarting, or this device is offline.</dd></div>
+  </dl>
+  <p class="next"><a href="#settings">&lsaquo; Settings</a><a href="#faq">Questions &rsaquo;</a></p>
+</section>
+
+<section id="faq">
+  <h2>Questions and answers</h2>
+  <h3>Before you start</h3>
+  <details class="faq"><summary>What do I need?</summary><p>ComfyUI on a machine with an NVIDIA graphics card, and Ollama or a Gemini key for the writing. YouTube is only needed to upload and to see numbers.</p></details>
+  <details class="faq"><summary>What does it cost?</summary><p>The tool, ComfyUI and Ollama are free. Gemini is billed by Google for each call, and the tool says so before a call you start yourself. Without a Gemini key nothing is billed.</p></details>
+  <details class="faq"><summary>Does this computer need a graphics card?</summary><p>No. Only the machine that runs ComfyUI does, and the tool can reach it over your network.</p></details>
+  <details class="faq"><summary>Can I use my own ComfyUI workflow?</summary><p>Yes. Save it in ComfyUI. If it makes a video, it shows in Render with after you click Check again.</p></details>
+  <details class="faq"><summary>Why isn't my workflow in the list?</summary><p>Only workflows saved in ComfyUI that make a video are listed. Save it there, then click Check again. If it needs model files that aren't there, the list names them.</p></details>
+  <details class="faq"><summary>Can other people use it?</summary><p>There is no login. Anyone who can open the page can render, delete and upload to your channel, so keep it on your own network.</p></details>
+  <h3>Making videos</h3>
+  <details class="faq"><summary>What are F, M and L?</summary><p>The first, middle and last picture of a video. A workflow takes three, two, one or none of them.</p></details>
+  <details class="faq"><summary>Which script format should I use?</summary><p>Start with Timeline. If the video mixes up the order of things or who speaks, switch it to Paragraph and render again.</p></details>
+  <details class="faq"><summary>Will the AI overwrite what I typed?</summary><p>No. It fills empty fields only. Rewrite shows its version beside yours, and you choose.</p></details>
+  <details class="faq"><summary>How do I change one thing and keep the rest of the video?</summary><p>Change only that, leave New motion off and render again. The movement stays close to the last one.</p></details>
+  <details class="faq"><summary>How long can a video be?</summary><p>Up to 90 minutes in Creative, but each video is one render. In practice the video model and the GPU's memory set the limit, often well under a minute.</p></details>
+  <details class="faq"><summary>Can I close the page while it works?</summary><p>Yes. Writing, drawing, rendering and uploading go on without it.</p></details>
+  <details class="faq"><summary>Why is a video locked?</summary><p>It is approved, so its script and pictures stay as they were when it was made. Move back to Active unlocks it.</p></details>
+  <details class="faq"><summary>I deleted a video. Is the script gone?</summary><p>No. Deleting a video keeps the script and the pictures. Clear script is what deletes the script.</p></details>
+  <details class="faq"><summary>Can I get an old version back?</summary><p>Yes, if it was kept. It is listed under the player, with Restore. A replaced picture is under the clock on that picture.</p></details>
+  <h3>YouTube</h3>
+  <details class="faq"><summary>When does a video go public?</summary><p>On the date of its number, at the time set in the schedule. Until then it is private on YouTube.</p></details>
+  <details class="faq"><summary>Why can't I change a video's number?</summary><p>Its day has passed. Other numbers can move or exchange places.</p></details>
+  <details class="faq"><summary>What if an earlier video isn't ready?</summary><p>You can still upload later ones. The gap keeps its date, and Publish marks it orange.</p></details>
+  <details class="faq"><summary>Why was my upload refused?</summary><p>The signed-in channel isn't the one the project names. Check Channel handle on Publish, then Connect with the right account.</p></details>
+  <details class="faq"><summary>Why do I have to sign in every week?</summary><p>Your Google app is still in Testing. Publish it at Google, under Audience, and the sign-in stays.</p></details>
+  <details class="faq"><summary>Can I edit a title in YouTube Studio?</summary><p>Edit it here instead, then click Update YouTube. The next update from the tool would replace what you typed in Studio.</p></details>
+  <details class="faq"><summary>Why do the numbers differ from YouTube Studio?</summary><p>Views, likes and comments are live. Stay rate, the first days and the charts come from YouTube's reports, which are 1 to 3 days behind.</p></details>
+  <details class="faq"><summary>Why does a video have no stay rate?</summary><p>It has fewer than 30 views, or the report hasn't caught up.</p></details>
+  <h3>Your data</h3>
+  <details class="faq"><summary>What leaves my network?</summary><p>What you upload to YouTube, and what you send to Gemini. Web searches for ideas go to Wikipedia and a search engine. ComfyUI and Ollama get your prompts and pictures wherever their address points.</p></details>
+  <details class="faq"><summary>What should I back up?</summary><p>The projects folder, with every video, script and picture, and the settings folder, with the keys. Never share the second one.</p></details>
+  <p class="next"><a href="#fails">&lsaquo; When something fails</a><a href="#start">Start here &rsaquo;</a></p>
 </section>
 </main>
 
@@ -370,6 +598,53 @@
     function room() { document.documentElement.style.scrollPaddingTop = (header.offsetHeight + 16) + 'px'; }
     room();
     window.addEventListener('resize', room);
+
+    // Find: every heading, step, control and question by name. The names
+    // that match come first, then the ones whose text does.
+    var finder = document.getElementById('find'), found = document.getElementById('found');
+    var things = [].map.call(document.querySelectorAll('main h2, main h3, .steps > li, .ref > div, details.faq'), function(el) {
+      var name = el.matches('h2, h3') ? el : el.querySelector('b, dt, summary');
+      var part = el.closest('section').querySelector('h2').textContent;
+      return { el: el, name: name.textContent.replace(/\.$/, ''), part: name.textContent === part ? '' : part, text: el.textContent.toLowerCase() };
+    });
+    var hits = [];
+    function look() {
+      var words = finder.value.toLowerCase().split(/\s+/).filter(Boolean);
+      var all = function(text) { return words.every(function(w) { return text.indexOf(w) >= 0; }); };
+      hits = !words.length ? [] : things.filter(function(t) { return all(t.name.toLowerCase()); })
+        .concat(things.filter(function(t) { return !all(t.name.toLowerCase()) && all(t.text); })).slice(0, 12);
+      found.hidden = !words.length;
+      found.textContent = hits.length || !words.length ? '' : 'Nothing found. Try another word.';
+      hits.forEach(function(t) {
+        var b = document.createElement('button'), s = document.createElement('span');
+        b.type = 'button'; b.textContent = t.name; s.textContent = t.part; b.appendChild(s);
+        b.onclick = function() { show(t.el); };
+        found.appendChild(b);
+      });
+    }
+    // Opens what it is folded into, goes there and marks it for a moment.
+    function show(el) {
+      for (var d = el.closest('details'); d; d = d.parentNode.closest('details')) d.open = true;
+      found.hidden = true; finder.blur();
+      el.scrollIntoView();
+      el.classList.remove('is-found'); void el.offsetWidth; el.classList.add('is-found');
+    }
+    finder.addEventListener('input', look);
+    finder.addEventListener('focus', look);
+    finder.addEventListener('keydown', function(e) {
+      if (e.key === 'Enter' && hits.length) { e.preventDefault(); show(hits[0].el); }
+      if (e.key === 'ArrowDown' && hits.length) { e.preventDefault(); found.firstChild.focus(); }
+    });
+    found.addEventListener('keydown', function(e) {
+      var to = e.key === 'ArrowDown' ? document.activeElement.nextSibling : e.key === 'ArrowUp' ? document.activeElement.previousSibling || finder : null;
+      if (to) { e.preventDefault(); to.focus(); }
+    });
+    document.addEventListener('keydown', function(e) {
+      if (e.key === '/' && document.activeElement !== finder) { e.preventDefault(); finder.focus(); finder.select(); }
+      if (e.key === 'Escape') { found.hidden = true; finder.blur(); }
+    });
+    document.addEventListener('click', function(e) { if (!e.target.closest('.find')) found.hidden = true; });
+
     var target = location.hash && document.getElementById(location.hash.slice(1));
     if (target) target.scrollIntoView({ behavior: 'instant' });
     update();

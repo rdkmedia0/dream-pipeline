@@ -237,31 +237,6 @@ class VideoListTest(ProjectFixture):
     def index(self):
         return {e["number"]: e for e in json.loads((self.data / "index.json").read_text(encoding="utf-8"))}
 
-    def test_check_names_every_kind_of_drift(self):
-        self.folder("Dream #146 The Horse's Weather Complaint", "reviewed")
-        self.folder("Dream #146 The Horse's Weather Complaint")
-        r = ds.check_video_list()
-        self.assertEqual([x["number"] for x in r["listed_no_video"]], [145])
-        self.assertEqual([x["number"] for x in r["video_no_line"]], [146])
-        self.assertEqual([(x["folder"], x["owner"]) for x in r["number_taken"]], [(OLD, NEW_OWNER)])
-        self.assertEqual([x["number"] for x in r["same_name_twice"]], [146])
-        self.assertEqual(r["fixable"], 2)
-
-    def test_sync_fixes_lines_but_never_an_uploaded_one(self):
-        self.folder("Dream #146 The Horse's Weather Complaint")
-        index = list(self.index().values()) + [{"number": 150, "title": "Gone", "folder": "x", "published": True}]
-        self.write_index(index)
-        result = ds.sync_video_list()
-        self.assertEqual(result["changed"], 2)
-        lines = self.index()
-        self.assertNotIn(145, lines)
-        self.assertEqual(lines[146]["folder"], "Dream #146 The Horse's Weather Complaint")
-        self.assertEqual(lines[146]["title"], "The Horse's Weather Complaint")
-        self.assertTrue(lines[150]["published"])
-        self.assertEqual(result["report"]["fixable"], 0)
-        self.assertEqual([x["number"] for x in result["report"]["uploaded_no_video"]], [150])
-        self.assertEqual(len(list((self.data / "replaced").glob("index_*.json"))), 1)
-
     def test_delete_removes_its_line_unless_uploaded(self):
         ds.delete_media_folder(f"Dream #141 {NEW_OWNER}", "reviewed")
         self.assertNotIn(141, self.index())
@@ -274,7 +249,7 @@ class VideoListTest(ProjectFixture):
     def test_render_stops_while_another_video_holds_the_number(self):
         spec = self.spec(141)
         reasons = " ".join(ds.render_blockers(141, spec))
-        self.assertIn(f"{OLD!r} in Active", reasons)
+        self.assertIn(f"{OLD!r} (waiting for you)", reasons)
         self.assertIn("Renumber", reasons)
         self.assertIn("Move it back to Active", reasons)
         with self.assertRaises(ds.RenderFailed) as failed:

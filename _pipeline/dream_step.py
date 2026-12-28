@@ -3396,9 +3396,8 @@ def build_keyframes_request_payload(number, slots):
     }
 
 
-CHAT_TOOL_BRIEFING = """This is the manage table's built-in help chat. Answer questions about
-how the tool works, and where relevant, propose field content for numbers the human already
-has loaded in the table.
+CHAT_TOOL_BRIEFING = """This is the tool's built-in chat. Answer questions about how the
+tool works, and where relevant, propose field content for the video the human has open.
 
 CONCEPTS:
 - A "spec" (spec_NNN.json) is one video's full content: title, premise (internal summary),
@@ -3418,23 +3417,31 @@ CONCEPTS:
   editing it, describe only what should be seen and heard, simply. Never write "no X",
   "without X" or corrections into it -- unwanted things go in negative_prompt, kept short.
 
-TABLE MECHANICS (field-locking -- the most important rule to explain if asked):
+WHERE THINGS ARE:
+- Videos (the first place): the list, with the filters To do, To render, Ideas, Uploaded and
+  All. A video's own page has its script, pictures, workflow, player and approval.
+- Ideas: finds new ideas (the web, top videos on YouTube, a YouTube link, this channel's own
+  best videos) and holds the ones waiting for a script.
+- Publish: uploads approved videos, and has the channel, schedule and description settings.
+- Numbers: the channel's results.
+- More: Chat, Creative (what every video has in common: genre, length, picture size, rules),
+  Settings (ComfyUI, Ollama, Gemini, YouTube, colours, folder), Help, switching projects.
+
+HOW A VIDEO'S PAGE WORKS (field-locking -- the most important rule to explain if asked):
 - Any field the human typed content into is used VERBATIM, always -- never touched by AI,
   never inferred to be "probably fine to overwrite." Any field still blank is AI-composed
   automatically -- no manual on/off switch, this is unconditional.
-- The Manage tab has ONE primary button whose label/action depends on the current selection:
-  "Auto-generate missing content" while any selected row still has a blank field (writes
-  spec/keyframe content -- never renders anything), or "Render video" once every selected row
-  is fully filled in (the separate, explicit, GPU-spending step -- renders for the first time
-  if a number has no video yet, or RE-RENDERS/overwrites if it does). Always asks for
-  confirmation before either action.
-- "Clear content" wipes a selected row's spec content back to blank for a fresh generation --
-  never touches an already-rendered video.
-- Uploading to YouTube is its own separate tab, never bundled into the above.
+- The page has ONE main button that follows the video's stage: "Write the script" while a
+  field is blank (writes text and pictures' descriptions -- never renders), "Render video" once
+  everything is filled in (the separate, explicit, GPU-spending step), "Approve video" once
+  there is a video to watch, then "Go to Publish". Writing and rendering ask first.
+- An approved video is locked. "Move back to Active" takes the approval back.
+- "Clear script" wipes the script for a fresh one -- never touches a rendered video.
+- Uploading to YouTube is on Publish, never bundled into the above.
 
 YOUR OWN TOOLS -- use a REAL tool call for these, never just describe the action in prose or
 put it in "proposals" (proposals are ONLY for spec field content, per-number, applied to the
-loaded table -- e.g. title/positive_prompt/etc, never "delete" or any other action):
+open page -- e.g. title/positive_prompt/etc, never "delete" or any other action):
 - get_spec_content(number): read one row's actual saved spec content.
 - get_creative_fields() / save_creative_fields(...): read/save this project's Creative-tab
   fields (genre, style, duration, resolution, concept directive). Saves take effect
@@ -3451,12 +3458,12 @@ loaded table -- e.g. title/positive_prompt/etc, never "delete" or any other acti
   NEVER say the action is done, queued, or "initiated" -- it has not happened until they click
   Confirm themselves.
 If asked to do something none of these tools cover (e.g. YouTube upload), say so plainly and
-point to the relevant tab instead of inventing a proposal for it."""
+point to the relevant place instead of inventing a proposal for it."""
 
 
 def build_chat_payload(project_name, message, history, numbers):
-    """One turn of the manage table's help chat. numbers is the list of
-    numbers CURRENTLY loaded in the human's table -- field proposals are
+    """One turn of the tool's chat. numbers is the list of numbers
+    CURRENTLY open in the human's editor -- field proposals are
     only meaningful for those (a number that isn't loaded has no row for
     the UI to drop a proposal into), so the model is told to stick to
     that set rather than guess at ones it can't see. Reading an existing
@@ -3878,7 +3885,7 @@ def build_concepts_request_payload(project_name, count, web_search_available,
                 "[dream_step] trend mode is on but no performance data is available yet.\n"
                 "EXPECTED: this project (or another project explicitly selected to "
                 "include) needs a YouTube Analytics cache that's actually been refreshed.\n"
-                "TO FIX: open that project's Analytics tab and click Refresh, or turn off "
+                "TO FIX: open that project's Numbers and click Refresh, or turn off "
                 "trend mode for this request.")
 
     trend_clause = (
@@ -5813,7 +5820,7 @@ def renumber_positions(folder_name, location):
         else:
             staged = [s for s in ("image", "first", "middle", "last") if staged_upload_path(n, s)]
             if staged:
-                blocked = "pictures waiting in Manage"
+                blocked = "new pictures waiting on its page"
         rows.append({"number": n, "title": row_title, "blocked": blocked})
     usable = [r["number"] for r in rows if not r["blocked"]]
     suggested = next((n for n in usable if n > old_number), end)
@@ -5873,7 +5880,7 @@ def renumber_media_folder(folder_name, location, new_number):
     staged = [s for s in ("image", "first", "middle", "last") if staged_upload_path(new_number, s)]
     if staged:
         raise SystemExit(f"[dream_step] #{new_number} has pictures waiting in its "
-                          f"{', '.join(staged)} slot(s); clear them in Manage first")
+                          f"{', '.join(staged)} slot(s); clear them on its page first")
 
     sidecar_path = src / f"{folder_name}.txt"
     script = parse_render_sidecar(sidecar_path.read_text(encoding="utf-8")) if sidecar_path.is_file() else {}
@@ -6424,72 +6431,6 @@ def sync_with_youtube(gone, links, fetch=None):
     return {"changed": len(drop) + len(fill)}
 
 
-def check_video_list():
-    """Compare the video list (index.json: one line per rendered number,
-    which status, Manage's "rendered" badges, Render's "all not yet
-    rendered" and upload all read) with the videos really in Active and
-    Reviewed. The two drifted apart on ChatAiMals without anyone noticing:
-    19 numbers listed as rendered with no video, and three old videos with
-    no line at all. Read-only; sync_video_list applies the safe fixes.
-
-    Groups: listed_no_video and video_no_line are fixable; the rest need a
-    human's choice in Videos (uploaded_no_video is only reported -- that
-    line holds the YouTube link and must never be dropped)."""
-    videos = [v for v in list_media_folders(None) if v["number"] is not None]
-    own = {}
-    report = {"listed_no_video": [], "video_no_line": [], "uploaded_no_video": [],
-              "number_taken": [], "same_name_twice": []}
-    for v in videos:
-        if v["number_owner"]:
-            report["number_taken"].append({"number": v["number"], "folder": v["folder"],
-                                           "location": v["location"], "owner": v["number_owner"]})
-        else:
-            own.setdefault(v["number"], []).append(v)
-    lines = {e["number"]: e for e in _index_lines() if e.get("number") is not None}
-    for n, line in sorted(lines.items()):
-        if n not in own:
-            group = "uploaded_no_video" if line.get("published") else "listed_no_video"
-            report[group].append({"number": n, "title": line.get("title", ""), "folder": line.get("folder", "")})
-    for n, vs in sorted(own.items()):
-        if len(vs) > 1:
-            report["same_name_twice"].append({"number": n, "folder": vs[0]["folder"],
-                                              "locations": [v["location"] for v in vs]})
-        line = lines.get(n)
-        if not line or (line.get("folder") != vs[0]["folder"] and not line.get("published")):
-            report["video_no_line"].append({"number": n, "folder": vs[0]["folder"], "location": vs[0]["location"],
-                                            "line_folder": line.get("folder") if line else None})
-    report["fixable"] = len(report["listed_no_video"]) + len(report["video_no_line"])
-    return report
-
-
-def sync_video_list():
-    """Apply the fixes check_video_list marks as safe: drop lines for
-    numbers with no video, and write lines for videos that have none (or
-    whose line names another folder). Never touches a line that records a
-    YouTube upload. Keeps a copy of the old list in _data/replaced/."""
-    report = check_video_list()
-    if not report["fixable"]:
-        return {"changed": 0, "kept": None, "report": report}
-    kept = _keep_copy(INDEX_PATH, "index") if INDEX_PATH.exists() else None
-    drop = {e["number"] for e in report["listed_no_video"]}
-    add = {e["number"]: e for e in report["video_no_line"]}
-    index = [e for e in _index_lines()
-             if e.get("published") or e.get("number") not in drop | set(add)]
-    for n, v in sorted(add.items()):
-        spec = load_json(DATA_DIR / f"spec_{n:03d}.json", {})
-        folder = _media_base(v["location"]) / v["folder"]
-        mp4 = folder / f"{v['folder']}.mp4"
-        made = datetime.fromtimestamp((mp4 if mp4.exists() else folder).stat().st_mtime)
-        index.append({"number": n, "title": spec.get("title") or v["folder"].split(" ", 2)[-1],
-                      "folder": v["folder"], "published": False, "premise": spec.get("premise", ""),
-                      "workflow": spec.get("workflow"), "seeds": None,
-                      "created_at": made.strftime("%Y-%m-%dT%H:%M:%S")})
-    _write_index(index)
-    print(f"[dream_step] video list: dropped {len(drop)} line(s) with no video, wrote {len(add)} "
-          f"line(s) for videos" + (f"; old list kept at {kept}" if kept else ""), flush=True)
-    return {"changed": len(drop) + len(add), "kept": kept.name if kept else None, "report": check_video_list()}
-
-
 def render_blockers(number, spec):
     """Why rendering #number now would leave two videos under one number,
     the older one with no line in the video list -- exactly how the old
@@ -6503,13 +6444,13 @@ def render_blockers(number, spec):
     for v in list_media_folders(None):
         if v["number"] != number:
             continue
-        where = "Active" if v["location"] == "active" else "Reviewed"
+        where = "waiting for you" if v["location"] == "active" else "approved"
         if v["folder"] != expected:
-            reasons.append(f"{v['folder']!r} in {where} is a video of another title under #{number}. "
-                           f"In Videos, Rename it if it is the same Tale, Renumber it if it is another "
+            reasons.append(f"{v['folder']!r} ({where}) is a video of another title under #{number}. "
+                           f"Rename it if it is the same video, Renumber it if it is another "
                            f"idea, or Delete it.")
         elif v["location"] == "reviewed":
-            reasons.append("its video is in Reviewed. Move it back to Active first, so the new render "
+            reasons.append("its video is approved. Move it back to Active first, so the new render "
                            "replaces it instead of sitting next to it.")
     return reasons
 
@@ -6897,7 +6838,7 @@ def restore_reserve(folder_name, location, take_id):
         raise SystemExit(f"[dream_step] #{number} is already on YouTube. Restoring another video here "
                           f"would leave the tool showing one video and YouTube another.")
     if any(staged_upload_path(number, slot) for slot in IMAGE_SLOT_STEMS):
-        raise SystemExit(f"[dream_step] #{number} has new pictures waiting in Manage, which the next "
+        raise SystemExit(f"[dream_step] #{number} has new pictures waiting on its page, which the next "
                           f"render would use instead of the restored ones. Clear them first.")
 
     info = load_json(take / "take.json", {})
@@ -7058,7 +6999,7 @@ def check_image_prerequisites(number, spec):
         if spec.get("i2v_generate_image_prompt"):
             return  # generate_dream.py auto-generates it via T2I
         raise RenderFailed("no first image found, and no description to draw one from. Choose a picture "
-                           "in Manage or describe it there.")
+                           "on its page or describe it there.")
 
     if workflow == "fml2v":
         slots = frame_slots(spec)
@@ -7073,7 +7014,7 @@ def check_image_prerequisites(number, spec):
         if described:
             return  # generate_dream.py auto-generates all three via T2I/I2I
         raise RenderFailed("no keyframe images found, and no descriptions to draw them from. Choose the "
-                           "pictures in Manage or describe them there.")
+                           "pictures on its page or describe them there.")
 
 
 def current_video_seeds(number, spec):
@@ -7425,7 +7366,7 @@ def _rework_one(number, randomize_seeds, type_arg, verbose, cancel_check, keep_r
     """One number of do_rework."""
     spec_path = DATA_DIR / f"spec_{number:03d}.json"
     if not spec_path.exists():
-        raise RenderFailed("it has no script yet. Write one in Manage first.")
+        raise RenderFailed("it has no script yet. Write one on its page first.")
     spec = json.loads(spec_path.read_text(encoding="utf-8"))
 
     if type_arg:
@@ -7518,8 +7459,8 @@ def _rework_one(number, randomize_seeds, type_arg, verbose, cancel_check, keep_r
                   f"that no longer exists) -- auto-updated to the real file found in "
                   f"its Dream folder: {spec['image_path']}", flush=True)
         elif not configured_for_this_image:
-            raise RenderFailed(f"there is a picture ({ref_image.name}) in its folder, but its graph type "
-                               f"doesn't use one. Set the type to i2v in Manage to use the picture, or "
+            raise RenderFailed(f"there is a picture ({ref_image.name}) in its folder, but its workflow "
+                               f"doesn't use one. Choose a workflow with a first picture on its page, or "
                                f"remove it.")
     elif len(ref_images) == 3 and {p.stem for p in ref_images} == {"1", "2", "3"}:
         # First-Middle-Last multi-keyframe i2v (fml2v workflow): the user
@@ -7571,8 +7512,8 @@ def _rework_one(number, randomize_seeds, type_arg, verbose, cancel_check, keep_r
         # description changed has already been taken out of its slot, see
         # _settle_changed_prompts.)
         if not configured_for_fml2v and not is_auto_generated:
-            raise RenderFailed("there are three pictures (1, 2 and 3) in its folder, but its graph type "
-                               "doesn't use them. Set the type to fml in Manage to use them, or remove them.")
+            raise RenderFailed("there are three pictures (1, 2 and 3) in its folder, but its workflow "
+                               "doesn't use them. Choose a workflow with three pictures on its page, or remove them.")
     elif (len(ref_images) == 2 and spec.get("workflow") == "fml2v"
           and {p.stem for p in ref_images} <= {"1", "2", "3"}
           and all((spec.get("fml2v_keyframe_prompts") or {}).get(r) for r in ("first", "middle", "last"))):
@@ -9254,8 +9195,8 @@ def do_status(project_name):
           "anything not listed here:")
     opt = 1
     print(f"  {opt}. Gen/Regen spec -- AI-composed or direct spec content, one or "
-          f"more numbers. This is done through the web UI's manage table (Run "
-          f"updates), not a CLI flag -- run:")
+          f"more numbers. This is done on a video's page (Write the script, Save "
+          f"text), not a CLI flag -- run:")
     print(f"       python dream_step.py --project {project_name} --web")
     print("     (--write-spec --spec-json-stdin is also available for direct/"
           "scripted single-number writes, no AI involved.)")
@@ -9277,7 +9218,7 @@ def do_status(project_name):
     if s["image_workflow_specs"]:
         print(f"  {opt}. Gen keyframe images -- (re)generate reference image(s) for "
               f"i2v/fml specs: {format_number_ranges(s['image_workflow_specs'])}. Done "
-              f"through the web UI's manage table (Auto-generate missing content) -- run:")
+              f"on a video's page (Write the script) -- run:")
         print(f"       python dream_step.py --project {project_name} --web")
         opt += 1
     if s["rendered_not_uploaded"]:
@@ -9326,7 +9267,7 @@ def do_generate(numbers, type_arg, verbose=False, cancel_check=None):
     def render_one(number):
         spec_path = DATA_DIR / f"spec_{number:03d}.json"
         if not spec_path.exists():
-            raise RenderFailed("it has no script yet. Write one in Manage first.")
+            raise RenderFailed("it has no script yet. Write one on its page first.")
         if type_arg:
             ensure_workflow_type(number, json.loads(spec_path.read_text(encoding="utf-8")), type_arg)
         run_render(number, event_type="origin", randomize_seeds=True, verbose=verbose, cancel_check=cancel_check)
@@ -9345,8 +9286,8 @@ def ensure_workflow_type(number, spec, type_arg):
     target_workflow = TYPE_TO_WORKFLOW[type_arg]
     needed_fields = TYPE_SPECIFIC_FIELDS.get(target_workflow, [])
     if spec.get("workflow") != target_workflow or not all(spec.get(f) for f in needed_fields):
-        raise RenderFailed(f"it isn't set up as {type_arg}. Load it in Manage, choose {type_arg}, fill in what "
-                           f"is missing (or let Auto-generate missing content do it), then render again.")
+        raise RenderFailed(f"it isn't set up as {type_arg}. Open its page, choose that workflow, fill in what "
+                           f"is missing (or let Write the script do it), then render again.")
 
 
 def _merge_and_validate_spec(number, updates):
@@ -10076,8 +10017,8 @@ def main():
                               "spec's own workflow for just this call, or omit/'keep'/'default' "
                               "to use whatever the spec's 'workflow' field already says (the "
                               "default -- decided when the spec itself was written). If the "
-                              "target type's fields aren't set yet, compose them first via the "
-                              "manage table's Auto-generate missing content.")
+                              "target type's fields aren't set yet, compose them first on the "
+                              "video's page, with Write the script.")
     parser.add_argument("--rework", type=str, default=None,
                          help="Number(s) to re-render from their CURRENT spec content -- 'x', "
                               "'x-y', comma-mix, or 'all' (all rendered numbers). Does NOT "
@@ -10173,7 +10114,7 @@ def main():
             raise SystemExit(
                 "[dream_step] --write-spec needs --spec-json or --spec-json-stdin.\n"
                 "EXPECTED: direct spec content for scripted/manual writes -- for "
-                "AI-composed content, use the manage table's Auto-generate missing content instead.\n"
+                "AI-composed content, use Write the script on the video's page instead.\n"
                 "TO FIX: add --spec-json-stdin with a heredoc, or --spec-json '<json>'.")
         numbers = parse_number_spec(args.write_spec)
         if numbers is ALL_NUMBERS or len(numbers) != 1:
